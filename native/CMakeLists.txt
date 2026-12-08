@@ -434,6 +434,11 @@ if(H3_TESTS)
     add_executable(test_${name} "${_full_src}")
     target_link_libraries(test_${name} PRIVATE h3_test_support ${ARGN})
     h3_apply_warnings(test_${name})
+    if(MSVC)
+      # A test that cannot unwind cannot catch its own assertion, so a failing
+      # expect_err() kills the process instead of printing the reason.
+      target_compile_options(test_${name} PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:/EHsc>")
+    endif()
     if(label STREQUAL "l0" AND NOT MSVC)
       target_compile_options(test_${name} PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:-fno-fast-math;-ffp-contract=off>")
     endif()

@@ -1,0 +1,1215 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>tela WebUI</title>
+<style>
+  :root {
+    --bg: #0e1014; --panel: #161a21; --panel-2: #1c2129; --line: #262c36;
+    --text: #dfe4ec; --dim: #8b95a5; --accent: #4ea1ff; --ok: #3ddc97;
+    --warn: #ffb454; --bad: #ff5f6d; --radius: 10px;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 14px/1.55 "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+    display: flex; min-height: 100vh;
+  }
+  a { color: var(--accent); }
+  code, pre, .mono { font-family: "Cascadia Mono", Consolas, monospace; }
+
+  nav { width: 200px; flex: 0 0 200px; background: var(--panel); border-right: 1px solid var(--line);
+        padding: 18px 12px; position: sticky; top: 0; height: 100vh; overflow-y: auto; }
+  nav h1 { font-size: 15px; margin: 0 0 4px 8px; letter-spacing: .5px; }
+  nav .sub { font-size: 11px; color: var(--dim); margin: 0 0 16px 8px; }
+  nav button { display: block; width: 100%; text-align: left; padding: 9px 12px; margin-bottom: 3px;
+               background: transparent; border: 0; border-radius: 8px; color: var(--dim);
+               font: inherit; cursor: pointer; }
+  nav button:hover { background: var(--panel-2); color: var(--text); }
+  nav button.on { background: rgba(78,161,255,.14); color: var(--accent); }
+  nav .dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--dim); margin-right: 8px; }
+  nav .dot.ok { background: var(--ok); } nav .dot.bad { background: var(--bad); }
+  nav .sep { height: 1px; background: var(--line); margin: 10px 6px; }
+
+  main { flex: 1; padding: 22px 28px 70px; max-width: 1240px; }
+  section { display: none; } section.on { display: block; }
+  h2 { font-size: 17px; margin: 0 0 4px; }
+  .hint { color: var(--dim); font-size: 12.5px; margin: 0 0 14px; }
+
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius);
+          padding: 14px 16px; margin-bottom: 14px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(158px, 1fr)); gap: 10px 12px; }
+  label { display: block; font-size: 12px; color: var(--dim); margin-bottom: 4px; }
+  label .req { color: var(--bad); }
+  input, select, textarea {
+    width: 100%; background: var(--panel-2); border: 1px solid var(--line); color: var(--text);
+    border-radius: 8px; padding: 7px 9px; font: inherit; outline: none;
+  }
+  input:focus, select:focus, textarea:focus { border-color: var(--accent); }
+  textarea { resize: vertical; min-height: 56px; }
+  input[type=file] { padding: 5px; font-size: 12px; }
+  .fhint { font-size: 11px; color: #6f7a8b; margin-top: 3px; }
+
+  details.group { border: 1px solid var(--line); border-radius: 8px; margin-bottom: 8px; background: var(--panel-2); }
+  details.group > summary { cursor: pointer; padding: 8px 12px; font-size: 12.5px; color: var(--dim);
+                            user-select: none; list-style: none; display: flex; justify-content: space-between; }
+  details.group > summary::-webkit-details-marker { display: none; }
+  details.group > summary::after { content: "展开"; font-size: 11px; color: #5a6373; }
+  details.group[open] > summary::after { content: "收起"; }
+  details.group > .body { padding: 4px 12px 12px; }
+
+  button.act { background: var(--accent); color: #06121f; border: 0; border-radius: 8px;
+               padding: 9px 20px; font: inherit; font-weight: 600; cursor: pointer; }
+  button.act:hover { filter: brightness(1.08); }
+  button.act:disabled { opacity: .5; cursor: not-allowed; }
+  button.ghost { background: transparent; border: 1px solid var(--line); color: var(--text);
+                 border-radius: 8px; padding: 6px 12px; font: inherit; cursor: pointer; font-size: 12.5px; }
+  button.ghost:hover { border-color: var(--accent); color: var(--accent); }
+  .actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .status { font-size: 12.5px; color: var(--dim); }
+  .status.err { color: var(--bad); } .status.ok { color: var(--ok); } .status.warn { color: var(--warn); }
+
+  .kv { display: grid; grid-template-columns: 118px 1fr; gap: 6px 14px; font-size: 13px; }
+  .kv > div:nth-child(odd) { color: var(--dim); }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--line); }
+  th { color: var(--dim); font-weight: 500; }
+  td .mono { font-size: 12px; }
+
+  .out { margin-top: 14px; }
+  .out img, .out video { max-width: 100%; max-height: 62vh; border-radius: 8px;
+                         border: 1px solid var(--line); display: block; }
+  .chips { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 10px; }
+  .chip { font-size: 11.5px; padding: 2px 9px; border-radius: 20px;
+          background: var(--panel-2); border: 1px solid var(--line); color: var(--dim); }
+  .chip b { color: var(--text); font-weight: 600; }
+  .bar { height: 6px; background: var(--panel-2); border-radius: 4px; overflow: hidden; margin: 10px 0 6px; }
+  .bar > i { display: block; height: 100%; width: 0; background: var(--accent); transition: width .3s; }
+  .bar.indet > i { width: 35%; animation: slide 1.6s ease-in-out infinite; }
+  @keyframes slide { 0% { margin-left: -35%; } 100% { margin-left: 100%; } }
+  .pill { display: inline-block; padding: 1px 8px; border-radius: 20px; font-size: 11px; border: 1px solid var(--line); }
+  .pill.completed { color: var(--ok); border-color: rgba(61,220,151,.4); }
+  .pill.failed { color: var(--bad); border-color: rgba(255,95,109,.4); }
+  .pill.in_progress, .pill.queued { color: var(--warn); border-color: rgba(255,180,84,.4); }
+  details.raw > summary { cursor: pointer; font-size: 12px; color: var(--dim); margin-top: 10px; }
+  .cmd { margin-top: 12px; border: 1px solid rgba(78,161,255,.35); border-radius: 8px;
+         background: rgba(78,161,255,.06); padding: 10px 12px; }
+  .cmd-head { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+  .cmd-head .title { font-size: 12px; color: var(--accent); flex: 1; }
+  .cmd pre { margin: 0; max-height: 160px; background: #0b0d11; border-color: #1e242e;
+             white-space: pre-wrap; word-break: normal; overflow-wrap: anywhere; color: #cfe3ff; }
+  .cmd .note { font-size: 11px; color: #6f7a8b; margin-top: 6px; }
+  pre { background: var(--panel-2); border: 1px solid var(--line); border-radius: 8px;
+        padding: 10px; font-size: 11.5px; overflow: auto; max-height: 300px; margin: 8px 0 0; }
+  #docs pre { max-height: none; white-space: pre-wrap; word-break: break-word; }
+  .hist { display: flex; gap: 8px; overflow-x: auto; padding-bottom: 4px; }
+  .hist img { height: 76px; border-radius: 6px; border: 1px solid var(--line); display: block; }
+</style>
+</head>
+<body>
+
+<nav>
+  <h1>tela WebUI</h1>
+  <p class="sub"><span id="navDot" class="dot"></span><span id="navState">连接中…</span></p>
+  <button data-tab="status" class="on">服务状态</button>
+  <div class="sep"></div>
+  <button data-tab="t2i">文生图</button>
+  <button data-tab="edit">图生图 / 编辑</button>
+  <button data-tab="t2v">文生视频</button>
+  <button data-tab="i2v">图生视频</button>
+  <div class="sep"></div>
+  <button data-tab="jobs">任务列表</button>
+  <button data-tab="docs">参数速查</button>
+</nav>
+
+<main>
+
+<section id="status" class="on">
+  <h2>服务状态</h2>
+  <p class="hint"><span class="mono">GET /health</span> · <span class="mono">GET /v1/models</span> · <span class="mono">POST /free</span></p>
+  <div class="card">
+    <div class="actions" style="margin-bottom:12px">
+      <button class="ghost" id="btnHealth">刷新</button>
+      <button class="ghost" id="btnFree">释放显存</button>
+      <span class="status" id="healthMsg"></span>
+    </div>
+    <div class="bar"><i id="vramBar"></i></div>
+    <div class="kv" id="healthKv"><div>状态</div><div>—</div></div>
+  </div>
+  <div class="card">
+    <h2 style="font-size:14px;margin-bottom:10px">可用 checkpoint</h2>
+    <table>
+      <thead><tr><th>id</th><th>格式</th><th>大小</th></tr></thead>
+      <tbody id="modelsBody"><tr><td colspan="3" class="status">加载中…</td></tr></tbody>
+    </table>
+  </div>
+</section>
+
+<section id="t2i">
+  <h2>文生图</h2>
+  <p class="hint"><span class="mono">POST /v1/images/generations</span> · 同步返回；挂参考图即为图生图。</p>
+  <div class="card"><div class="form" data-mode="t2i"></div><div class="out" data-out="t2i"></div></div>
+</section>
+
+<section id="edit">
+  <h2>图生图 / 编辑</h2>
+  <p class="hint"><span class="mono">POST /v1/images/edits</span> · 必须带参考图，可选 mask（白色为编辑区域）。</p>
+  <div class="card"><div class="form" data-mode="edit"></div><div class="out" data-out="edit"></div></div>
+</section>
+
+<section id="t2v">
+  <h2>文生视频</h2>
+  <p class="hint"><span class="mono">POST /v1/videos</span> → 202 异步任务，前端轮询 <span class="mono">GET /v1/videos/&lt;id&gt;</span>。24 fps。</p>
+  <div class="card"><div class="form" data-mode="t2v"></div><div class="out" data-out="t2v"></div></div>
+</section>
+
+<section id="i2v">
+  <h2>图生视频</h2>
+  <p class="hint">首帧走 <span class="mono">input_reference</span>，末帧走 <span class="mono">ref</span>；也可直接填服务器本地路径（<span class="mono">first_frame</span> / <span class="mono">last_frame</span>）。</p>
+  <div class="card"><div class="form" data-mode="i2v"></div><div class="out" data-out="i2v"></div></div>
+</section>
+
+<section id="jobs">
+  <h2>任务列表</h2>
+  <p class="hint"><span class="mono">GET /v1/videos</span> · 每 3 秒刷新 · <span class="mono">DELETE /v1/videos/&lt;id&gt;</span>
+    · 只列出本浏览器提交的任务（局域网多人共用时互不可见）</p>
+  <div class="card">
+    <div class="actions" style="margin-bottom:12px">
+      <button class="ghost" id="btnJobs">刷新</button>
+      <button class="ghost" id="btnPurge">清理已完成</button>
+      <span class="status" id="jobsMsg"></span>
+    </div>
+    <table>
+      <thead><tr><th>id</th><th>状态</th><th>进度</th><th>尺寸</th><th>帧</th><th>耗时</th><th></th></tr></thead>
+      <tbody id="jobsBody"><tr><td colspan="7" class="status">加载中…</td></tr></tbody>
+    </table>
+  </div>
+</section>
+
+<section id="docs">
+  <h2>参数速查</h2>
+  <p class="hint">表单覆盖引擎 HTTP 层的全部字段；<span class="mono">options</span> 通道还能直接传 CLI 键值对。</p>
+  <div class="card">
+    <h2 style="font-size:14px">一、HTTP 一等字段</h2>
+    <pre id="docsHttp"></pre>
+  </div>
+  <div class="card">
+    <h2 style="font-size:14px">二、options 可传的 CLI 键</h2>
+    <pre id="docsCli"></pre>
+  </div>
+  <div class="card">
+    <h2 style="font-size:14px">三、终端复现</h2>
+    <pre>每条生成命令下方都会给出等价的 tela render 命令行，可直接复制或下载 .bat 运行。
+
+  非 ASCII 提示词   自动落盘为 UTF-8 文件，命令里是 --prompt @&lt;file&gt;。
+                    把中文内联进命令行（手敲或批处理）会被 cmd 的 ANSI 代码页
+                    破坏，且不报错——画面会跑偏。
+  .bat 编码         服务端按 GBK 生成并写死项目绝对路径。cmd 按控制台代码页
+                    读批处理，UTF-8 会读坏；批处理里加 chcp 65001 会让 cmd
+                    的文件偏移错位，把后面几行读乱。
+  显存独占          引擎一次要占 21 GB / 25.8 GB。CLI 渲染和 tela serve 不能
+                    同时跑，会把先起的那个挤掉（表现为 /health 连不上）。
+  输出路径          -o 的扩展名决定格式（.png / .mp4），与 response_format 无关。</pre>
+  </div>
+</section>
+
+</main>
+
+<script>
+"use strict";
+
+/* ============================================================================
+   参数 schema：一处定义，四个页面共用，字段名与 serve.h 的解析严格对应。
+   t: textarea | text | number | select | models | lines
+   modes: 缺省 = 所有页面
+   ========================================================================== */
+
+const QUANT_DIT = ["", "bf16", "int8", "w4a4", "w4a8", "nvfp4", "nvfp4a8"];
+
+const SCHEMA = [
+  {
+    name: "提示词", open: true, fields: [
+      { k: "prompt", t: "textarea", label: "prompt", rows: 3, req: true,
+        ph: "描述画面内容 / 镜头运动" },
+      { k: "negative_prompt", t: "textarea", label: "negative_prompt（负提示词）", rows: 2,
+        ph: "blurry, low quality, watermark, extra fingers",
+        hint: "服务端同时接受别名 prompt_neg；留空则用引擎默认" },
+    ],
+  },
+  {
+    name: "模型与尺寸", open: true, fields: [
+      { k: "model", t: "models", label: "model（checkpoint）",
+        hint: "对应 /v1/models 的 id，留空走预设默认" },
+      { k: "size", t: "text", label: "size", list: "sizes", ph: "1024x1024 / 0.92mp / auto",
+        hint: "宽高须为 32 的倍数；填了 width+height 时 size 不再生效" },
+      { k: "width", t: "number", label: "width", ph: "覆盖 size", hint: "需与 height 同时填写" },
+      { k: "height", t: "number", label: "height", ph: "覆盖 size", hint: "需与 width 同时填写" },
+    ],
+  },
+  {
+    name: "采样", open: true, fields: [
+      { k: "steps", t: "number", label: "steps", val: 8, min: 1 },
+      { k: "seed", t: "number", label: "seed（-1 = 随机）", val: 42 },
+      { k: "cfg", t: "number", label: "cfg / guidance_scale", step: "0.1", ph: "默认" },
+      { k: "sampler", t: "select", label: "sampler", opts: ["", "lcm", "euler", "piflow"] },
+    ],
+  },
+  {
+    name: "量化 quant（7 个部件）", open: false, fields: [
+      { k: "q:dit", t: "select", label: "dit", opts: QUANT_DIT },
+      { k: "q:vae-video-dec", t: "select", label: "vae-video-dec", opts: ["", "int8", "int8:bf16", "int4"] },
+      { k: "q:vae-video-enc", t: "select", label: "vae-video-enc", opts: ["", "int8", "fp16"] },
+      { k: "q:text", t: "select", label: "text", opts: ["", "int8", "int4"] },
+      { k: "q:attn", t: "select", label: "attn", opts: ["", "fp4", "fp8", "int8"] },
+      { k: "q:attn-dense", t: "select", label: "attn-dense", opts: ["", "f16", "fp4", "fp8", "int8"] },
+      { k: "q:attn-sparse", t: "select", label: "attn-sparse", opts: ["", "fp4", "fp8", "int8"] },
+    ],
+    note: "多项合并成 quant 数组，例如 [\"dit=int8\",\"vae-video-dec=int8\"]；全空则由权重元数据自动判定。",
+  },
+  {
+    name: "图像输出", open: true, modes: ["t2i", "edit"], fields: [
+      { k: "output_format", t: "select", label: "output_format", opts: ["", "png", "jpeg", "webp"] },
+      { k: "response_format", t: "select", label: "response_format", opts: ["b64_json", "url"],
+        hint: "url 模式返回 /v1/images/<id>/content，已由本代理转发" },
+      { k: "n", t: "number", label: "n", val: 1, min: 1, max: 1, hint: "引擎只支持 1，其他值返回 400" },
+      { k: "image_vae", t: "text", label: "image_vae", list: "imageVae", ph: "auto / off / 路径",
+        hint: "静帧解码器选择" },
+    ],
+  },
+  {
+    name: "视频输出", open: true, modes: ["t2v", "i2v"], fields: [
+      { k: "seconds", t: "number", label: "seconds", step: "0.5", val: 1.5,
+        hint: "帧数 = seconds × 24；与 frames 同时给时以 frames 为准" },
+      { k: "frames", t: "number", label: "frames", min: 5, ph: "≥ 5，覆盖 seconds" },
+      { k: "audio", t: "select", label: "audio", opts: ["", "generate", "forced", "none"] },
+      { k: "crf", t: "number", label: "crf", min: 0, max: 51, ph: "0–51，越小越清晰" },
+      { k: "pix_fmt", t: "select", label: "pix_fmt", opts: ["", "yuv420p", "yuv444p"] },
+      { k: "keyframe_until", t: "number", label: "keyframe_until", step: "0.05", min: 0, max: 1,
+        hint: "0–1，参考帧作用区间" },
+      { k: "pins", t: "text", label: "pins", ph: "0,45", hint: "钉住的帧索引；每个参考图一个，多图时数量必须一致" },
+      { k: "remake", t: "select", label: "remake", opts: ["", "on", "off"] },
+    ],
+  },
+  {
+    name: "参考与控制", open: false, fields: [
+      { k: "refs", t: "lines", label: "refs（服务器本地路径，每行一个；可带 :0.92mp / :640x768）",
+        ph: "D:/AI/convert/minimaxnative/output/a.png:0.92mp\nD:/AI/convert/minimaxnative/output/b.png",
+        hint: "多图参考的另一条通道：顺序即引擎的 refs 顺序，与 pins 一一对应；上传框里的图排在它们之后" },
+      { k: "ref_mask", t: "text", label: "ref_mask（路径）", ph: "D:/.../mask.png" },
+      { k: "ref_cache", t: "text", label: "ref_cache", list: "refCache", ph: "off / auto / dna / dna:0,3" },
+      { k: "first_frame", t: "text", label: "first_frame（路径）", ph: "D:/.../a.png", modes: ["t2v", "i2v"] },
+      { k: "last_frame", t: "text", label: "last_frame（路径）", ph: "D:/.../b.png", modes: ["t2v", "i2v"] },
+      { k: "dwd_adapter", t: "text", label: "dwd_adapter（路径）" },
+    ],
+  },
+  {
+    name: "显存与窗口", open: false, fields: [
+      { k: "vram_budget", t: "text", label: "vram_budget", list: "vram", ph: "8gb / auto" },
+      { k: "window_frames", t: "number", label: "window_frames", min: 0 },
+      { k: "window_overlap", t: "number", label: "window_overlap", min: 0 },
+      { k: "window_rope", t: "select", label: "window_rope", opts: ["", "local", "global"] },
+      { k: "window_blend", t: "select", label: "window_blend", opts: ["", "auto", "average", "pin"] },
+    ],
+  },
+  {
+    name: "扩展（options / preset）", open: false, fields: [
+      { k: "options", t: "lines", label: "options（每行一个 key=value）",
+        ph: "lora=none\nspark=off\nknots=1,0.5,0", hint: "直接透传给引擎 CLI 解析，见「参数速查」" },
+      { k: "preset", t: "text", label: "preset", ph: "viggle-remake / 路径",
+        hint: "会重置 knots 等预设项，一般留空" },
+    ],
+  },
+];
+
+/* 每个页面额外允许的参考图上传；field 即 multipart 字段名。
+   multiple: 可多选 —— 1 张仍是单图参考，多张走 images[]（JSON）/ 多个同名部件（multipart），
+   顺序即引擎的 refs 顺序，也就是 pins 的顺序。 */
+const MODES = {
+  t2i: { endpoint: "/api/image", kind: "image", defaults: { size: "1024x1024" }, files: [
+    { key: "image", field: "image", label: "参考图（可选，1 张=图生图，多张=多图参考）", multiple: true },
+    { key: "mask", field: "mask", label: "mask（可选）" },
+  ]},
+  edit: { endpoint: "/api/edit", kind: "image", files: [
+    { key: "image", field: "image", label: "参考图（必填，可多选）", required: true, multiple: true },
+    { key: "mask", field: "mask", label: "mask（可选，白色为编辑区）" },
+  ]},
+  t2v: { endpoint: "/api/video", kind: "video", files: [
+    { key: "image", field: "image", label: "参考图（可选，可多选）", multiple: true },
+  ], defaults: { size: "512x512" } },
+  i2v: { endpoint: "/api/video", kind: "video", defaults: { size: "512x512" }, files: [
+    { key: "image", field: "input_reference", label: "首帧 / 参考图（必填，可多选，第一张当首帧）", required: true, multiple: true },
+    { key: "ref", field: "ref", label: "末帧（可选）" },
+    { key: "mask", field: "mask", label: "mask（可选）" },
+  ]},
+};
+
+const DATALISTS = {
+  sizes: ["512x512", "768x768", "1024x1024", "1024x768", "1280x736", "736x1280", "0.92mp", "1.5mp", "auto"],
+  imageVae: ["auto", "off"],
+  refCache: ["off", "auto", "dna", "dna:0,3"],
+  vram: ["auto", "8gb", "12gb", "16gb"],
+};
+
+/* options 通道能传的全部 CLI 键（engine/options.cpp + plan/make.cpp） */
+const CLI_KEYS = [
+  "act-scales", "audio", "audio-vae", "canvas", "capture-hessians", "checkpoint", "cfg",
+  "denoise", "device", "diff-diffusion", "dwd-adapter", "encode-cache", "facefix",
+  "first-frame", "format", "guide-megapixels", "hadamard", "hessians", "image-vae",
+  "keyframe-until", "knots", "last-frame", "lora", "mask", "megapixels", "models", "pins",
+  "preload-codecs", "preset", "preview", "prompt-neg", "quant", "ref-mask", "ref-tokens",
+  "ref-vlm-drop", "refmod", "remake", "residency", "sampler", "sheet-megapixels", "shift",
+  "spark", "steps", "text-encoder", "tokenizer", "video-vae", "video-vae-decode",
+  "vram-budget", "window-blend", "window-frames", "window-overlap", "window-rope",
+];
+
+const HTTP_FIELDS = [
+  ["prompt", "string", "必填，画面描述"],
+  ["negative_prompt / prompt_neg", "string", "负提示词"],
+  ["model", "string", "/v1/models 的 id；空 = 预设默认"],
+  ["size", "string", "\"1024x1024\" / \"0.92mp\" / \"auto\""],
+  ["width, height", "int", "32 的倍数，覆盖 size"],
+  ["steps", "int >= 1", "采样步数"],
+  ["seed", "int", ">= 0，或 -1 随机"],
+  ["cfg / guidance_scale", "number >= 0", "CFG 强度"],
+  ["sampler", "enum", "lcm | euler | piflow"],
+  ["quant", "string | string[]", "dit|attn|attn-dense|attn-sparse|vae-video-enc|vae-video-dec|text"],
+  ["options", "string[]", "任意 CLI key=value（reset/device 除外）"],
+  ["frames", "int", "视频帧数，>= 5"],
+  ["seconds", "number", "(0, 120]，帧数 = seconds × 24"],
+  ["audio", "enum", "forced | generate | none"],
+  ["output_format", "enum", "png | jpeg | webp（图像）"],
+  ["response_format", "enum", "b64_json | url（图像）"],
+  ["n", "int", "仅支持 1"],
+  ["image_vae", "string", "\"auto\" | \"off\" | 路径"],
+  ["refs", "string[]", "参考图路径（可带 :mp / :WxH），顺序即 pins 顺序"],
+  ["image / ref / input_reference", "string | 文件", "单张参考图：路径、data: URI 或上传"],
+  ["images", "string[]", "多张参考图（等价于多个 --ref），顺序即 pins 顺序"],
+  ["mask", "string | 文件", "编辑区域"],
+  ["ref_mask", "string", "mask 路径（转发给 options）"],
+  ["ref_cache", "string", "off | auto | dna | dna:<steps>"],
+  ["first_frame / last_frame", "string", "首/末帧路径"],
+  ["dwd_adapter", "string", "适配器路径"],
+  ["remake", "bool | string", "on | off"],
+  ["pins", "string", "钉住的帧索引，如 \"0,45\""],
+  ["keyframe_until", "number", "0-1"],
+  ["vram_budget", "string", "\"8gb\" | \"auto\""],
+  ["window_frames / window_overlap", "int", "分窗长度 / 重叠"],
+  ["window_rope", "enum", "local | global"],
+  ["window_blend", "enum", "auto | average | pin"],
+  ["crf", "int", "0-51（视频）"],
+  ["pix_fmt", "enum", "yuv420p | yuv444p"],
+  ["preset", "string", "预设名或路径"],
+];
+
+/* ---------------------------------------------------------------- 工具函数 */
+
+const $ = (id) => document.getElementById(id);
+const state = { models: [], tab: "status" };
+
+const idOf = (key) => key.replace(/[^a-zA-Z0-9]/g, "_");
+const el = (tag, props = {}, children = []) => {
+  const node = Object.assign(document.createElement(tag), props);
+  for (const child of [].concat(children)) if (child) node.append(child);
+  return node;
+};
+
+const visible = (field, mode) => !field.modes || field.modes.includes(mode);
+const fmtBytes = (n) => (n ? (n / 1e9).toFixed(2) + " GB" : "—");
+
+function elapsed(start) {
+  const s = (Date.now() - start) / 1000;
+  return s < 60 ? `${s.toFixed(0)}s` : `${Math.floor(s / 60)}m${String(Math.round(s % 60)).padStart(2, "0")}s`;
+}
+
+async function api(path, options = {}) {
+  const response = await fetch(path, options);
+  const text = await response.text();
+  let body = null;
+  try { body = text ? JSON.parse(text) : null; } catch { body = { raw: text }; }
+  if (!response.ok) {
+    const error = body?.error ?? {};
+    const message = typeof error === "string" ? error : (error.message || body?.raw || `HTTP ${response.status}`);
+    const detail = [error.type, error.code].filter((v) => v != null).join(" / ");
+    throw new Error(detail ? `${message}  [${detail}]` : message);
+  }
+  return body;
+}
+
+/* ------------------------------------------------------------ 表单渲染器 */
+
+function buildField(mode, field) {
+  const id = `f_${mode}_${idOf(field.k)}`;
+  const wrap = el("div");
+  const label = el("label", { htmlFor: id });
+  label.append(field.label || field.k);
+  if (field.req) label.append(el("span", { className: "req", textContent: " *" }));
+  wrap.append(label);
+
+  let input;
+  if (field.t === "textarea" || field.t === "lines") {
+    input = el("textarea", { id, rows: field.rows || 2, placeholder: field.ph || "" });
+  } else if (field.t === "select") {
+    input = el("select", { id });
+    for (const option of field.opts) input.append(new Option(option === "" ? "默认" : option, option));
+  } else if (field.t === "models") {
+    input = el("select", { id });
+  } else {
+    input = el("input", { id, type: field.t === "number" ? "number" : "text", placeholder: field.ph || "" });
+    if (field.t === "number") {
+      if (field.step) input.step = field.step;
+      if (field.min != null) input.min = field.min;
+      if (field.max != null) input.max = field.max;
+    }
+    if (field.list) {
+      input.setAttribute("list", `dl_${field.list}`);
+      input.autocomplete = "off";
+    }
+  }
+  if (field.val != null) input.value = String(field.val);
+  wrap.append(input);
+  if (field.hint) wrap.append(el("div", { className: "fhint", textContent: field.hint }));
+  return wrap;
+}
+
+function buildForm(mode) {
+  const host = document.querySelector(`.form[data-mode="${mode}"]`);
+  host.innerHTML = "";
+
+  if (MODES[mode].files.length) {
+    const group = el("details", { className: "group", open: true });
+    group.append(el("summary", { textContent: "参考图上传" }));
+    const body = el("div", { className: "body grid" });
+    for (const spec of MODES[mode].files) {
+      const id = `file_${mode}_${spec.key}`;
+      const wrap = el("div");
+      const label = el("label", { htmlFor: id, textContent: spec.label });
+      if (spec.required) label.append(el("span", { className: "req", textContent: " *" }));
+      const input = el("input", { id, type: "file", accept: "image/*", multiple: !!spec.multiple });
+      wrap.append(label, input);
+      if (spec.multiple) {
+        const tip = "可多选；顺序即参考顺序（多图 + pins 时数量要对上）";
+        const note = el("div", { className: "fhint", textContent: tip });
+        input.onchange = () => {
+          const names = [...input.files].map((file) => file.name);
+          note.textContent = names.length ? `已选 ${names.length} 张：${names.join(" → ")}` : tip;
+        };
+        wrap.append(note);
+      }
+      body.append(wrap);
+    }
+    group.append(body);
+    host.append(group);
+  }
+
+  for (const group of SCHEMA) {
+    if (group.modes && !group.modes.includes(mode)) continue;
+    const fields = group.fields.filter((field) => visible(field, mode));
+    if (!fields.length) continue;
+    const details = el("details", { className: "group", open: group.open !== false });
+    details.append(el("summary", { textContent: group.name }));
+    const body = el("div", { className: "body" });
+    if (group.note) body.append(el("div", { className: "fhint", textContent: group.note }));
+    const grid = el("div", { className: "grid" });
+    for (const field of fields) {
+      const node = buildField(mode, field);
+      if (field.t === "textarea" || field.t === "lines") node.style.gridColumn = "1 / -1";
+      grid.append(node);
+    }
+    body.append(grid);
+    details.append(body);
+    host.append(details);
+  }
+
+  const footer = el("div", { className: "actions", style: "margin-top:12px" });
+  const transport = el("select", { id: `tr_${mode}`, style: "width:auto" });
+  transport.append(new Option("JSON + data-URI（参数完整）", "json"));
+  transport.append(new Option("multipart 上传（测上传通道）", "multipart"));
+  const transportWrap = el("div");
+  transportWrap.append(el("label", { textContent: "参考图传输方式" }), transport);
+
+  const submit = el("button", { className: "act", id: `go_${mode}`,
+    textContent: MODES[mode].kind === "video" ? "排队生成" : "生成" });
+  const reset = el("button", { className: "ghost", id: `rst_${mode}`, textContent: "恢复默认" });
+  const preview = el("button", { className: "ghost", id: `pv_${mode}`, textContent: "预览请求" });
+  const msg = el("span", { className: "status", id: `msg_${mode}` });
+
+  footer.append(transportWrap, submit, reset, preview, msg);
+  host.append(footer);
+
+  const bar = el("div", { className: "bar", id: `bar_${mode}` }, el("i"));
+  host.append(bar);
+
+  const cmdHost = el("div", { id: `cmd_${mode}` });
+  host.append(cmdHost);
+
+  const raw = el("details", { className: "raw" }, [
+    el("summary", { textContent: "请求 / 响应 JSON" }),
+    el("pre", { id: `json_${mode}` }),
+  ]);
+  host.append(raw);
+
+  submit.onclick = () => submitForm(mode);
+  reset.onclick = () => { localStorage.removeItem(storageKey(mode)); buildForm(mode); };
+  preview.onclick = () => {
+    const { payload, files, transport: mode2 } = collect(mode);
+    $("json_" + mode).textContent = JSON.stringify(
+      { endpoint: MODES[mode].endpoint, transport: mode2, files: files.map((f) => f.file.name), payload },
+      null, 2);
+    raw.open = true;
+  };
+  host.addEventListener("keydown", (event) => {
+    if ((event.ctrlKey || event.metaKey) && event.key === "Enter") submitForm(mode);
+  });
+
+  restore(mode);
+  for (const [key, value] of Object.entries(MODES[mode].defaults || {})) {
+    const input = $(`f_${mode}_${idOf(key)}`);
+    if (input && !input.value) input.value = value;
+  }
+}
+
+const storageKey = (mode) => `tela.webui.${mode}`;
+
+function restore(mode) {
+  let saved = null;
+  try { saved = JSON.parse(localStorage.getItem(storageKey(mode)) || "null"); } catch { saved = null; }
+  if (!saved) return;
+  if (Array.isArray(saved.quant)) {
+    for (const spec of saved.quant) {
+      const [part, type] = String(spec).split("=");
+      const input = $(`f_${mode}_q_${idOf(part)}`);
+      if (input) input.value = type;
+    }
+    delete saved.quant;
+  }
+  for (const [key, value] of Object.entries(saved)) {
+    const input = $(`f_${mode}_${idOf(key)}`);
+    if (!input) continue;
+    input.value = Array.isArray(value) ? value.join("\n") : String(value);
+  }
+}
+
+function persist(mode, payload) {
+  try { localStorage.setItem(storageKey(mode), JSON.stringify(payload)); } catch { /* quota */ }
+}
+
+function savedField(mode, key) {
+  try {
+    const saved = JSON.parse(localStorage.getItem(storageKey(mode)) || "null");
+    return saved && saved[key] != null ? String(saved[key]) : "";
+  } catch { return ""; }
+}
+
+/* -------------------------------------------------------------- 收集参数 */
+
+function collect(mode) {
+  const payload = {};
+  const quant = [];
+  for (const group of SCHEMA) {
+    if (group.modes && !group.modes.includes(mode)) continue;
+    for (const field of group.fields) {
+      if (!visible(field, mode)) continue;
+      const input = $(`f_${mode}_${idOf(field.k)}`);
+      if (!input) continue;
+      const raw = input.value.trim();
+      if (field.k.startsWith("q:")) {
+        if (raw) quant.push(`${field.k.slice(2)}=${raw}`);
+        continue;
+      }
+      if (raw === "") continue;
+      if (field.t === "number") {
+        const value = Number(raw);
+        if (Number.isFinite(value)) payload[field.k] = value;
+      } else if (field.t === "lines") {
+        const list = raw.split("\n").map((s) => s.trim()).filter(Boolean);
+        if (list.length) payload[field.k] = list;
+      } else {
+        payload[field.k] = raw;
+      }
+    }
+  }
+  if (quant.length) payload.quant = quant;
+
+  // width+height are the authoritative canvas: drop `size` so a leftover
+  // default (1024x1024 / 512x512) can never override the custom numbers.
+  if (payload.width > 0 && payload.height > 0) delete payload.size;
+
+  const files = [];
+  for (const spec of MODES[mode].files) {
+    const input = $(`file_${mode}_${spec.key}`);
+    for (const file of [...(input?.files ?? [])]) files.push({ field: spec.field, file, key: spec.key });
+  }
+  return { payload, files, transport: $(`tr_${mode}`).value };
+}
+
+function readAsDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = () => reject(new Error(`读取 ${file.name} 失败`));
+    reader.readAsDataURL(file);
+  });
+}
+
+/* ------------------------------------------------------- 终端复现命令 */
+
+/* HTTP 字段 -> tela render 的 flag；未列出的（response_format/n/output_format/seconds）
+   是 HTTP 层专有或由 -o 扩展名/帧数换算体现，不进命令行。 */
+const CLI_FLAGS = {
+  model: "--checkpoint", size: "--size", width: "--width", height: "--height",
+  steps: "--steps", seed: "--seed", cfg: "--cfg", sampler: "--sampler",
+  frames: "--frames", audio: "--audio", crf: "--crf", pix_fmt: "--pix-fmt",
+  keyframe_until: "--keyframe-until", pins: "--pins", remake: "--remake",
+  ref_cache: "--ref-cache", ref_mask: "--mask",
+  first_frame: "--first-frame", last_frame: "--last-frame",
+  dwd_adapter: "--dwd-adapter", vram_budget: "--vram-budget",
+  window_frames: "--window-frames", window_overlap: "--window-overlap",
+  window_rope: "--window-rope", window_blend: "--window-blend",
+  image_vae: "--image-vae", preset: "--preset",
+};
+
+function quoteArg(value) {
+  // 换行会把 cmd 拆成两条命令，先压成单行
+  const text = String(value).replace(/\s+/g, " ").trim();
+  return /^[A-Za-z0-9_\-.:/\\=,@]+$/.test(text) ? text : `"${text.replace(/"/g, '\\"')}"`;
+}
+
+function toCli(mode, payload, outPath) {
+  const args = ["render"];
+  const push = (flag, value) => {
+    if (value === "" || value == null) return;
+    args.push(flag, quoteArg(value));
+  };
+
+  push("--prompt", payload.prompt);
+  if (payload.negative_prompt) push("--prompt-neg", payload.negative_prompt);
+  for (const [key, flag] of Object.entries(CLI_FLAGS)) push(flag, payload[key]);
+  if (payload.seconds && payload.frames == null) {
+    push("--frames", Math.max(5, Math.round(Number(payload.seconds) * 24)));
+  }
+  for (const spec of payload.quant || []) push("--quant", spec);
+  for (const ref of payload.refs || []) push("--ref", ref);
+  for (const option of payload.options || []) {
+    const eq = option.indexOf("=");
+    if (eq > 0) push("--" + option.slice(0, eq), option.slice(eq + 1));
+    else push("--" + option, "on");
+  }
+  if (MODES[mode].kind === "image" && payload.frames == null) push("--frames", 1);
+  args.push("-o", quoteArg(outPath));
+  return "tela.bat " + args.join(" ");
+}
+
+async function saveFile(file) {
+  const response = await fetch("/api/savefile", {
+    method: "POST",
+    headers: {
+      "Content-Type": file.type || "application/octet-stream",
+      "X-Filename": encodeURIComponent(file.name),
+    },
+    body: file,
+  });
+  if (!response.ok) throw new Error(`保存 ${file.name} 失败`);
+  return (await response.json()).path;
+}
+
+/* 非 ASCII 提示词不能直接写进命令行：cmd 会按 ANSI 代码页转码，模型收到的是乱码。
+   落成 UTF-8 文件后用 --prompt @file 传入，引擎按字节读，内容原样保留。 */
+async function saveText(text, stem) {
+  const response = await fetch("/api/savefile", {
+    method: "POST",
+    headers: {
+      "Content-Type": "text/plain; charset=utf-8",
+      "X-Filename": encodeURIComponent(`${stem}.txt`),
+    },
+    body: new Blob([text], { type: "text/plain; charset=utf-8" }),
+  });
+  if (!response.ok) throw new Error(`保存 ${stem}.txt 失败`);
+  return (await response.json()).path;
+}
+
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    const area = el("textarea", { style: "position:fixed;left:-9999px" });
+    area.value = text;
+    document.body.append(area);
+    area.select();
+    const ok = document.execCommand("copy");
+    area.remove();
+    return ok;
+  }
+}
+
+async function downloadBat(command, name) {
+  // 交给服务端编码：cmd 按控制台 ANSI 代码页读 .bat，UTF-8 中文 prompt 会被读坏
+  try {
+    const response = await fetch("/api/reprobat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ command }),
+    });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const url = URL.createObjectURL(await response.blob());
+    const link = el("a", { href: url, download: name });
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
+  } catch (error) {
+    // 服务端不可用时退回纯文本，至少命令还在
+    const url = URL.createObjectURL(new Blob([command], { type: "text/plain" }));
+    window.open(url, "_blank");
+    console.warn(error);
+  }
+}
+
+function renderCommand(host, command, outPath, extra) {
+  host.innerHTML = "";
+  const card = el("div", { className: "cmd" });
+  const head = el("div", { className: "cmd-head" });
+  head.append(el("span", { className: "title", textContent: "终端复现" }));
+
+  const copy = el("button", { className: "ghost", textContent: "复制" });
+  copy.onclick = async () => {
+    copy.textContent = (await copyText(command)) ? "已复制" : "复制失败";
+    setTimeout(() => { copy.textContent = "复制"; }, 1500);
+  };
+  const bat = el("button", { className: "ghost", textContent: "下载 .bat" });
+  bat.onclick = () => downloadBat(command, "repro.bat");
+  head.append(copy, bat);
+
+  const note = `在项目根目录执行（tela.bat 已设好 TELA_MODELS / TELA_OUTPUT_DIR），输出到 ${outPath}`;
+  card.append(head, el("pre", { textContent: command }),
+             el("div", { className: "note", textContent: extra ? `${note}。${extra}` : note }));
+  host.append(card);
+}
+
+async function buildRequest(mode) {
+  const { payload, files, transport } = collect(mode);
+
+  for (const spec of MODES[mode].files) {
+    if (spec.required && !files.some((f) => f.field === spec.field)) {
+      throw new Error(`缺少必填文件：${spec.label}`);
+    }
+  }
+  if (!payload.prompt) throw new Error("prompt 不能为空");
+  if ((payload.width == null) !== (payload.height == null))
+    throw new Error("width 与 height 需要同时填写（或只填 size）");
+
+  const snapshot = JSON.parse(JSON.stringify(payload));   // 持久化用，不含文件内容
+  const cli = JSON.parse(JSON.stringify(snapshot));       // 命令行用：参考图换成真实路径
+
+  // 同一个字段可能有多张图：先按字段分组，顺序即用户选择顺序 = 引擎的 refs 顺序
+  const groups = new Map();
+  for (const item of files) {
+    const list = groups.get(item.field) ?? [];
+    list.push(item);
+    groups.set(item.field, list);
+  }
+  const refPaths = Array.isArray(cli.refs) ? [...cli.refs] : [];
+  for (const [field, list] of groups) {
+    const paths = [];
+    for (const item of list) {
+      try {
+        paths.push(await saveFile(item.file));
+      } catch (error) {
+        paths.push(`<${item.file.name}>`);
+        console.warn(error);
+      }
+    }
+    // 引擎把 mask 转成 options 里的 ref_mask，命令行对应 --mask
+    if (field === "mask") cli.ref_mask = paths[0];
+    else refPaths.push(...paths);
+  }
+  if (refPaths.length) cli.refs = refPaths;
+
+  for (const key of ["prompt", "negative_prompt"]) {
+    if (typeof cli[key] === "string" && /[^\x00-\x7F]/.test(cli[key])) {
+      try {
+        cli[key] = "@" + await saveText(cli[key], key === "prompt" ? "prompt" : "prompt-neg");
+      } catch (error) {
+        console.warn(error);
+      }
+    }
+  }
+
+  if (files.length && transport === "multipart") {
+    // multipart 里同名标量会被引擎按“后写覆盖”处理，数组字段只剩最后一个值
+    for (const [key, value] of Object.entries(payload)) {
+      if (Array.isArray(value) && key !== "quant") {
+        throw new Error(`multipart 下 '${key}' 会退化成单值（引擎按同名覆盖），请改用 JSON + data-URI`);
+      }
+    }
+    const form = new FormData();
+    for (const [key, value] of Object.entries(payload)) {
+      if (Array.isArray(value)) form.append(key, value.join(","));  // quant 支持逗号合并
+      else form.append(key, String(value));
+    }
+    for (const item of files) form.append(item.field, item.file, item.file.name);
+    return { body: form, headers: {}, payload, snapshot, cli };
+  }
+
+  // 多张同字段：JSON 走 images[]（引擎逐张 materialize，顺序 = 追加顺序）
+  const extra = [];
+  for (const [field, list] of groups) {
+    if (field === "mask") { payload.mask = await readAsDataUrl(list[0].file); continue; }
+    if (list.length === 1) payload[field] = await readAsDataUrl(list[0].file);
+    else extra.push(...await Promise.all(list.map((item) => readAsDataUrl(item.file))));
+  }
+  if (extra.length) payload.images = extra;
+  return { body: JSON.stringify(payload), headers: { "Content-Type": "application/json" }, payload, snapshot, cli };
+}
+
+/* ------------------------------------------------------------------ 提交 */
+
+async function submitForm(mode) {
+  const kind = MODES[mode].kind;
+  const msg = $(`msg_${mode}`);
+  const button = $(`go_${mode}`);
+  const bar = $(`bar_${mode}`);
+  const out = document.querySelector(`.out[data-out="${mode}"]`);
+  const jsonBox = $(`json_${mode}`);
+
+  let request;
+  try {
+    request = await buildRequest(mode);
+  } catch (error) {
+    msg.className = "status err";
+    msg.textContent = error.message;
+    return;
+  }
+
+  persist(mode, request.snapshot);
+  jsonBox.textContent = JSON.stringify(
+    { endpoint: MODES[mode].endpoint, transport: request.headers["Content-Type"] ? "json" : "multipart",
+      payload: request.snapshot }, null, 2);
+
+  const now = new Date();
+  const pad = (value) => String(value).padStart(2, "0");
+  const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}` +
+                `-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+  const rawFormat = String(request.cli.output_format || "png").toLowerCase();
+  const ext = kind === "image" ? (rawFormat === "jpeg" || rawFormat === "jpg" ? "jpg" : rawFormat) : "mp4";
+  const showCommand = (outPath, jobId) => {
+    const command = toCli(mode, request.cli, outPath);
+    const hint = request.cli.prompt?.startsWith("@")
+      ? "提示词含非 ASCII 字符，已落盘成 UTF-8 文件并用 --prompt @file 传入（命令行直传会被 ANSI 代码页破坏）"
+      : "";
+    renderCommand($(`cmd_${mode}`), command, outPath, hint);
+    if (jobId) {
+      try { localStorage.setItem("tela.webui.cmd." + jobId, command); } catch { /* quota */ }
+    }
+    return command;
+  };
+  // 先给一条按时间戳命名的命令，视频拿到 job id 后再换成实际输出路径
+  showCommand(`output/repro_${stamp}.${ext}`);
+
+  button.disabled = true;
+  bar.className = "bar indet";
+  out.innerHTML = "";
+  const started = Date.now();
+  const ticker = setInterval(() => {
+    msg.className = "status";
+    msg.textContent = `${kind === "video" ? "排队中" : "生成中"}… ${elapsed(started)}`;
+  }, 1000);
+  msg.className = "status";
+  msg.textContent = "请求中…";
+
+  try {
+    const body = await api(MODES[mode].endpoint, {
+      method: "POST", headers: request.headers, body: request.body,
+    });
+    if (kind === "image") {
+      renderImage(out, body, mode);
+      msg.className = "status ok";
+      msg.textContent = `完成 · ${elapsed(started)}`;
+    } else {
+      showCommand(`output/${body.id}.mp4`, body.id);
+      bar.className = "bar";
+      await pollJob(body.id, bar, out, msg, started);
+    }
+  } catch (error) {
+    msg.className = "status err";
+    msg.textContent = error.message;
+  } finally {
+    clearInterval(ticker);
+    button.disabled = false;
+    if (kind === "image") bar.className = "bar";
+  }
+}
+
+function chips(tela) {
+  const box = el("div", { className: "chips" });
+  const add = (label, value) => {
+    if (value == null || value === "") return;
+    const chip = el("span", { className: "chip" });
+    chip.append(`${label} `, el("b", { textContent: String(value) }));
+    box.append(chip);
+  };
+  if (tela) {
+    add("wall", tela.wall_ms != null ? (tela.wall_ms / 1000).toFixed(1) + "s" : null);
+    add("encode", tela.encode_ms != null ? (tela.encode_ms / 1000).toFixed(1) + "s" : null);
+    add("dit", tela.dit_ms != null ? (tela.dit_ms / 1000).toFixed(1) + "s" : null);
+    add("decode", tela.decode_ms != null ? (tela.decode_ms / 1000).toFixed(1) + "s" : null);
+    add("io", tela.io_ms != null ? (tela.io_ms / 1000).toFixed(1) + "s" : null);
+    add("size", tela.width ? `${tela.width}x${tela.height}` : null);
+    add("seed", tela.seed);
+    if (tela.cache_hit) add("cache", "hit");
+  }
+  return box;
+}
+
+function renderImage(out, body, mode) {
+  const item = (body.data || [])[0] || {};
+  let src = null;
+  if (item.b64_json) {
+    const format = ($(`f_${mode}_output_format`)?.value || "png").toLowerCase();
+    src = `data:image/${format === "jpg" ? "jpeg" : format};base64,${item.b64_json}`;
+  } else if (item.url) {
+    // /v1/images/<id>/content -> /api/image/<id>/content
+    src = item.url.replace(/^https?:\/\/[^/]+/, "").replace("/v1/images/", "/api/image/");
+  }
+  if (!src) { out.textContent = "响应里没有图片数据"; return; }
+
+  const image = el("img", { src, alt: "result" });
+  const link = el("a", { href: src, download: `tela-${Date.now()}.png`,
+                         textContent: "下载", style: "font-size:12.5px" });
+  out.append(image, chips(body.tela), el("div", { className: "actions", style: "margin-top:8px" }, link));
+  pushHistory(src);
+}
+
+function pushHistory(src) {
+  const strip = $("histStrip");
+  if (!strip) return;
+  const figure = el("figure", {}, el("img", { src, alt: "history" }));
+  strip.prepend(figure);
+  while (strip.children.length > 8) strip.lastChild.remove();
+}
+
+const jobPct = (job) => Math.max(0, Math.min(100, Math.round(Number(job.progress) || 0)));
+
+async function pollJob(id, bar, out, msg, started) {
+  let lastPct = -1;
+  while (true) {
+    const job = await api("/api/video/" + encodeURIComponent(id));
+    const pct = jobPct(job);
+    bar.className = "bar";
+    bar.firstChild.style.width = pct + "%";
+    if (pct !== lastPct || job.status !== "in_progress") {
+      lastPct = pct;
+      msg.className = "status";
+      msg.textContent = `${job.status} ${pct}%  ·  ${job.size}  ·  ${job.frames}f  ·  ${Number(job.elapsed_s || 0).toFixed(1)}s`;
+    }
+    if (job.status === "completed") {
+      const url = `/api/video/${encodeURIComponent(id)}/content`;
+      out.innerHTML = "";
+      out.append(el("video", { controls: true, src: url }),
+                 chips(job.tela),
+                 el("div", { className: "actions", style: "margin-top:8px" }, [
+                   el("a", { href: url, download: `${id}.mp4`, textContent: "下载 mp4", style: "font-size:12.5px" }),
+                   el("span", { className: "status mono", textContent: id }),
+                 ]));
+      msg.className = "status ok";
+      msg.textContent = `完成 · ${elapsed(started)}`;
+      return job;
+    }
+    if (job.status === "failed") throw new Error((job.error || {}).message || "渲染失败");
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+  }
+}
+
+/* ------------------------------------------------------------------ 状态 */
+
+async function loadHealth() {
+  const msg = $("healthMsg");
+  msg.className = "status";
+  msg.textContent = "查询中…";
+  try {
+    const health = await api("/api/health");
+    $("navDot").className = "dot ok";
+    $("navState").textContent = "在线";
+
+    const used = (health.vram_total_mb || 0) - (health.vram_free_mb || 0);
+    const ratio = health.vram_total_mb ? used / health.vram_total_mb : 0;
+    const bar = $("vramBar");
+    bar.style.width = (ratio * 100).toFixed(1) + "%";
+    bar.style.background = ratio > 0.92 ? "var(--bad)" : ratio > 0.75 ? "var(--warn)" : "var(--accent)";
+
+    const rows = [
+      ["状态", `${health.status}  ready=${health.ready}`],
+      ["版本", `${health.version}  abi=${health.abi_version}`],
+      ["GPU", health.gpu || "—"],
+      ["显存", `${used} MB 已用 / ${health.vram_total_mb} MB（空闲 ${health.vram_free_mb}）`],
+      ["渲染次数", health.renders],
+      ["队列", `排队 ${health.jobs_queued} · 运行中 ${health.jobs_in_progress}`],
+      ["预载 codec", String(health.preload_codecs)],
+    ];
+    $("healthKv").innerHTML = rows.map(([k, v]) => `<div>${k}</div><div class="mono">${v}</div>`).join("");
+    msg.className = "status ok";
+    msg.textContent = "正常";
+  } catch (error) {
+    $("navDot").className = "dot bad";
+    $("navState").textContent = "离线";
+    msg.className = "status err";
+    msg.textContent = error.message;
+  }
+}
+
+async function loadModels() {
+  try {
+    state.models = (await api("/api/models"))?.data || [];
+    $("modelsBody").innerHTML = state.models.map((m) =>
+      `<tr><td class="mono">${m.id}</td><td>${m.format || "—"}</td><td>${fmtBytes(m.bytes)}</td></tr>`).join("")
+      || `<tr><td colspan="3" class="status">无 checkpoint</td></tr>`;
+    for (const mode of Object.keys(MODES)) {
+      const select = $(`f_${mode}_model`);
+      if (!select) continue;
+      // 选项还没渲染时 restore() 赋不上值，这里用存档兜一次
+      const keep = select.value || savedField(mode, "model");
+      select.innerHTML = "";
+      select.append(new Option("默认（预设）", ""));
+      for (const model of state.models) select.append(new Option(`${model.id} · ${model.format}`, model.id));
+      select.value = [...select.options].some((option) => option.value === keep) ? keep : "";
+    }
+  } catch (error) {
+    $("modelsBody").innerHTML = `<tr><td colspan="3" class="status err">${error.message}</td></tr>`;
+  }
+}
+
+/* ------------------------------------------------------------------ 任务 */
+
+async function loadJobs() {
+  const body = $("jobsBody");
+  try {
+    const jobs = (await api("/api/videos"))?.data || [];
+    if (!jobs.length) {
+      body.innerHTML = `<tr><td colspan="7" class="status">还没有任务</td></tr>`;
+      return;
+    }
+    body.innerHTML = jobs.slice().reverse().map((job) => {
+      const error = (job.error || {}).message;
+      const hasCmd = !!localStorage.getItem("tela.webui.cmd." + job.id);
+      return `<tr>
+        <td class="mono">${job.id}</td>
+        <td><span class="pill ${job.status}">${job.status}</span></td>
+        <td>${jobPct(job)}%</td>
+        <td>${job.size || "—"}</td>
+        <td>${job.frames ?? "—"}</td>
+        <td>${Number(job.elapsed_s || 0).toFixed(1)}s${error ? `<div class="status err">${error}</div>` : ""}</td>
+        <td style="white-space:nowrap">
+          ${job.status === "completed" ? `<a href="/api/video/${encodeURIComponent(job.id)}/content" download="${job.id}.mp4">下载</a> · ` : ""}
+          ${hasCmd ? `<a href="#" data-copy="${job.id}">命令</a> · ` : ""}
+          <a href="#" data-del="${job.id}">删除</a>
+        </td></tr>`;
+    }).join("");
+    for (const link of body.querySelectorAll("[data-copy]")) {
+      link.onclick = async (event) => {
+        event.preventDefault();
+        const command = localStorage.getItem("tela.webui.cmd." + link.dataset.copy) || "";
+        link.textContent = (await copyText(command)) ? "已复制" : "失败";
+        setTimeout(() => { link.textContent = "命令"; }, 1500);
+      };
+    }
+    for (const link of body.querySelectorAll("[data-del]")) {
+      link.onclick = async (event) => {
+        event.preventDefault();
+        try {
+          await api("/api/video/" + encodeURIComponent(link.dataset.del), { method: "DELETE" });
+          loadJobs();
+        } catch (error) {
+          $("jobsMsg").className = "status err";
+          $("jobsMsg").textContent = error.message;
+        }
+      };
+    }
+    const active = jobs.filter((j) => j.status === "queued" || j.status === "in_progress").length;
+    $("jobsMsg").className = "status";
+    $("jobsMsg").textContent = `${jobs.length} 个任务${active ? `（${active} 个进行中）` : ""}`;
+  } catch (error) {
+    body.innerHTML = `<tr><td colspan="7" class="status err">${error.message}</td></tr>`;
+  }
+}
+
+/* ------------------------------------------------------------------ 导航 */
+
+function activate(tab) {
+  const button = document.querySelector(`nav button[data-tab="${tab}"]`);
+  const section = $(tab);
+  if (!button || !section) return false;
+  for (const other of document.querySelectorAll("nav button")) other.classList.remove("on");
+  for (const other of document.querySelectorAll("main > section")) other.classList.remove("on");
+  button.classList.add("on");
+  section.classList.add("on");
+  state.tab = tab;
+  if (location.hash.slice(1) !== tab) history.replaceState(null, "", "#" + tab);
+  if (tab === "jobs") loadJobs();
+  if (tab === "status") { loadHealth(); loadModels(); }
+  return true;
+}
+
+for (const button of document.querySelectorAll("nav button[data-tab]")) {
+  button.onclick = () => activate(button.dataset.tab);
+}
+
+/* ------------------------------------------------------------------ 启动 */
+
+for (const mode of Object.keys(MODES)) buildForm(mode);
+
+for (const [list, values] of Object.entries(DATALISTS)) {
+  const datalist = el("datalist", { id: `dl_${list}` });
+  for (const value of values) datalist.append(new Option(value, value));
+  document.body.append(datalist);
+}
+
+/* 本次会话的结果条：挂在生成页下方，切页不丢 */
+const stripCard = el("div", { className: "card", style: "margin-top:4px" }, [
+  el("div", { className: "hint", style: "margin:0 0 8px", textContent: "本次会话的生成结果" }),
+  el("div", { className: "hist", id: "histStrip" }),
+]);
+document.querySelector("main").append(stripCard);
+
+$("docsHttp").textContent = HTTP_FIELDS
+  .map(([name, type, note]) => `${name.padEnd(30)} ${type.padEnd(16)} ${note}`).join("\n");
+$("docsCli").textContent = CLI_KEYS.join("  ");
+
+$("btnHealth").onclick = loadHealth;
+$("btnFree").onclick = async () => {
+  const msg = $("healthMsg");
+  msg.className = "status";
+  msg.textContent = "释放中…";
+  try {
+    const result = await api("/api/free", { method: "POST" });
+    msg.className = "status ok";
+    msg.textContent = `已释放，空闲 ${result.vram_free_mb} MB`;
+    loadHealth();
+  } catch (error) {
+    msg.className = "status err";
+    msg.textContent = error.message;
+  }
+};
+
+$("btnJobs").onclick = loadJobs;
+$("btnPurge").onclick = async () => {
+  const jobs = (await api("/api/videos"))?.data || [];
+  let removed = 0;
+  for (const job of jobs) {
+    if (job.status === "completed" || job.status === "failed") {
+      try { await api("/api/video/" + encodeURIComponent(job.id), { method: "DELETE" }); removed++; } catch {}
+    }
+  }
+  $("jobsMsg").textContent = `已清理 ${removed} 个`;
+  loadJobs();
+};
+
+loadHealth();
+loadModels();
+if (location.hash.length > 1) activate(location.hash.slice(1));
+window.addEventListener("hashchange", () => { if (location.hash.length > 1) activate(location.hash.slice(1)); });
+setInterval(() => { if (state.tab === "jobs") loadJobs(); }, 3000);
+setInterval(() => { if (state.tab === "status") loadHealth(); }, 15000);
+</script>
+</body>
+</html>

@@ -292,6 +292,41 @@ void test_openai_router() {
     check::require(ok_16.status == 200 && last_job.size == "1008x1008", "non-32 positive size accepted at HTTP layer");
     const cli::HttpResponse bad_sz = router.dispatch(make_req("POST", "/v1/images/generations", R"({"prompt":"x","size":"0x100"})"));
     check::require(bad_sz.status == 400 && nlohmann::json::parse(bad_sz.body)["error"]["param"] == "size", "non-positive size rejected");
+
+    {
+      // width/height must beat a pre-filled `size` - the WebUI ships size="1024x1024"
+      // by default, which used to silently overwrite the custom boxes.
+      int w = 0, h = 0;
+      std::vector<std::string> opts;
+      cli::RenderJob job;
+      job.size = "1024x1024", job.width = 768, job.height = 384;
+      cli::apply_geometry(job, w, h, opts);
+      check::require(w == 768 && h == 384 && opts.empty(), "explicit width/height override size");
+
+      opts.clear(), w = h = 0;
+      job = cli::RenderJob{};
+      job.size = "0.92mp", job.width = 512, job.height = 512;
+      cli::apply_geometry(job, w, h, opts);
+      check::require(w == 512 && h == 512 && opts.empty(), "explicit width/height drop the size megapixels hint");
+
+      opts.clear(), w = h = 0;
+      job = cli::RenderJob{};
+      job.size = "1024x768";
+      cli::apply_geometry(job, w, h, opts);
+      check::require(w == 1024 && h == 768, "size still applies when width/height are absent");
+
+      opts.clear(), w = h = 0;
+      job = cli::RenderJob{};
+      job.width = 640;
+      expect_err([&] { cli::apply_geometry(job, w, h, opts); }, "together", "a lone width is rejected");
+      job.width = 650, job.height = 384;
+      expect_err([&] { cli::apply_geometry(job, w, h, opts); }, "multiples of 32", "non-32 explicit width rejected");
+
+      const cli::HttpResponse lone = router.dispatch(make_req("POST", "/v1/images/generations", R"({"prompt":"x","width":640})"));
+      check::require(lone.status == 400 && nlohmann::json::parse(lone.body)["error"]["param"] == "width",
+                     "HTTP rejects a lone width with param=width");
+    }
+
     const cli::HttpResponse bad_gl = router.dispatch(make_req("POST", "/v1/images/generations", R"({"prompt":"x","gpu_limit":5})"));
     check::require(bad_gl.status == 400 && nlohmann::json::parse(bad_gl.body)["error"]["param"] == "gpu_limit", "gpu_limit<10 rejected with 400");
     const cli::HttpResponse bad_gl2 = router.dispatch(make_req("POST", "/v1/videos", R"({"prompt":"x","gpu_limit":"bogus"})"));
@@ -496,6 +531,52 @@ void test_openai_router() {
     const cli::HttpResponse dep_err = router.dispatch(make_req("POST", "/render", "{bad"));
     check::require(dep_err.status == 400 && has_header(dep_err, "Deprecation", "true"),
                    "POST /render error keeps Deprecation: true header");
+  }
+
+  {
+    // LAN users share one engine: every job belongs to the X-Tela-Client that made it.
+    const auto as = [](std::string client, std::string method, std::string path, std::string body = {}) {
+      cli::HttpRequest r = make_req(std::move(method), std::move(path), std::move(body));
+      r.client = std::move(client);
+      return r;
+    };
+
+    const cli::HttpResponse created =
+        router.dispatch(as("alice", "POST", "/v1/videos", R"({"prompt":"alice clip","size":"256x256","frames":5})"));
+    check::require(created.status == 202, "client-tagged video job accepted");
+    const std::string vid = nlohmann::json::parse(created.body)["id"].get<std::string>();
+
+    nlohmann::json done;
+    for (int i = 0; i < 200; ++i) {
+      const cli::HttpResponse poll = router.dispatch(as("alice", "GET", "/v1/videos/" + vid));
+      if (poll.status != 200) break;
+      done = nlohmann::json::parse(poll.body);
+      if (done["status"] == "completed" || done["status"] == "failed") break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    check::require(done["status"] == "completed", "alice's own job completes");
+
+    check::require(nlohmann::json::parse(router.dispatch(as("bob", "GET", "/v1/videos")).body)["data"].empty(),
+                   "bob's job list stays empty");
+    check::require(nlohmann::json::parse(router.dispatch(as("alice", "GET", "/v1/videos")).body)["data"].size() == 1,
+                   "alice lists her own job");
+    check::require(router.dispatch(as("bob", "GET", "/v1/videos/" + vid)).status == 404, "bob cannot read alice's job");
+    check::require(router.dispatch(as("bob", "GET", "/v1/videos/" + vid + "/content")).status == 404,
+                   "bob cannot download alice's video");
+    check::require(router.dispatch(as("bob", "DELETE", "/v1/videos/" + vid)).status == 404,
+                   "bob cannot delete alice's job");
+    check::require(nlohmann::json::parse(router.dispatch(as("*", "GET", "/v1/videos")).body)["data"].size() == 1,
+                   "the operator wildcard still sees every job");
+    check::require(router.dispatch(as("alice", "DELETE", "/v1/videos/" + vid)).status == 200,
+                   "alice can delete her own job");
+
+    const cli::HttpResponse img = router.dispatch(
+        as("alice", "POST", "/v1/images/generations", R"({"prompt":"alice still","size":"512x512","response_format":"url"})"));
+    check::require(img.status == 200, "alice's image renders");
+    const std::string img_route = nlohmann::json::parse(img.body)["data"][0]["url"].get<std::string>();
+    check::require(img_route.starts_with("/v1/images/") && router.dispatch(as("alice", "GET", img_route)).status == 200,
+                   "alice can fetch her own image artifact");
+    check::require(router.dispatch(as("bob", "GET", img_route)).status == 404, "bob cannot fetch alice's image artifact");
   }
 
   check::require(router.dispatch(make_req("GET", "/v1/images/content")).status == 404,

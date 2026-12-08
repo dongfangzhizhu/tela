@@ -260,7 +260,7 @@ RenderResult execute_render(ServerState& st, const RenderJob& job, const Progres
   RefBundle refs;
   std::vector<std::string> job_opts;
   std::vector<std::string> eff_options;
-  int width = job.width, height = job.height;
+  int width = 0, height = 0;
   const fs::path out_path(job.out);
   const int frames = (job.frames == 0 && is_image_output_ext(out_path)) ? 1 : job.frames;
   engine::VideoEncodeOptions encode = st.video_encode;
@@ -269,9 +269,7 @@ RenderResult execute_render(ServerState& st, const RenderJob& job, const Progres
   try {
     engine::validate_video_encode(encode);
     for (const std::string& spec : job.refs) refs.add(spec);
-    if (!job.size.empty()) apply_size_spec(job.size, width, height, job_opts, "size");
-    if ((width != 0 || height != 0) && (width <= 0 || height <= 0))
-      throw std::runtime_error("width and height must both be positive");
+    apply_geometry(job, width, height, job_opts);
     if (!job.audio.empty()) job_opts.push_back("audio=" + job.audio);
     job_opts.insert(job_opts.end(), job.options.begin(), job.options.end());
 

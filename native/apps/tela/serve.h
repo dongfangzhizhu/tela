@@ -59,9 +59,18 @@ struct ServeConfig {
 
 struct HttpRequest {
   std::string method, path, content_type, host, body;
+  std::string client;  // X-Tela-Client: who owns the jobs this request creates
   std::size_t content_length = 0;
   bool has_content_length = false;
 };
+
+// One LAN user, one bucket: a job is only visible to the client that created it.
+// "*" is the operator view (the WebUI passes it with --shared) and sees everything.
+inline constexpr std::string_view k_client_all = "*";
+
+inline bool client_sees(std::string_view client, const std::string& owner) {
+  return client == k_client_all || owner == client;
+}
 
 struct HttpResponse {
   int status = 200;
@@ -412,6 +421,26 @@ inline void apply_size_spec(const std::string& value, int& width, int& height, s
   }
 }
 
+// Explicit width/height win over `size`. The old order let a pre-filled `size`
+// silently overwrite them, so the WebUI's width/height boxes did nothing.
+inline void apply_geometry(const RenderJob& job, int& width, int& height, std::vector<std::string>& options) {
+  width = 0, height = 0;
+  if (!job.size.empty()) {
+    try { apply_size_spec(job.size, width, height, options, "size"); }
+    catch (const std::exception& e) { throw BadRequest(e.what(), "size"); }
+  }
+  if (job.width == 0 && job.height == 0) return;
+  if (job.width <= 0 || job.height <= 0)
+    throw BadRequest("width and height must be given together (or use 'size')", "width");
+  if (job.width % 32 || job.height % 32)
+    throw BadRequest("width and height must both be positive multiples of 32", "width");
+  // A megapixels hint would fight the explicit canvas, so drop it.
+  options.erase(std::remove_if(options.begin(), options.end(),
+                               [](const std::string& o) { return o.starts_with("megapixels="); }),
+                options.end());
+  width = job.width, height = job.height;
+}
+
 inline std::string resolve_prompt_text(const std::string& value) {
   constexpr std::size_t k_max_prompt_bytes = 1u << 20;
   auto read_file = [&](const std::filesystem::path& file) {
@@ -736,6 +765,7 @@ inline HttpRequest parse_http_request(std::string_view raw) {
       req.has_content_length = true;
     } else if (name == "content-type") req.content_type = std::string(val);
     else if (name == "host") req.host = std::string(val);
+    else if (name == "x-tela-client") req.client = std::string(val);
   }
   req.body = std::string(raw.substr(hdr_end + 4));
   return req;
@@ -1289,14 +1319,9 @@ inline nlohmann::json parse_request_fields(const HttpRequest& req, const std::fi
 }
 
 inline void validate_job_geometry(const RenderJob& job) {
-  int w = job.width, h = job.height;
-  std::vector<std::string> dummy;
-  if (!job.size.empty()) {
-    try { apply_size_spec(job.size, w, h, dummy, "size"); }
-    catch (const std::exception& e) { throw BadRequest(e.what(), "size"); }
-  }
-  if ((w != 0 || h != 0) && (w <= 0 || h <= 0))
-    throw BadRequest("width and height must both be positive", "size");
+  int width = 0, height = 0;
+  std::vector<std::string> options;
+  apply_geometry(job, width, height, options);
 }
 
 }
@@ -1394,13 +1419,13 @@ class ApiRouter {
       if (req.method == "POST" && req.path == "/v1/images/generations") return handle_image(req, false);
       if (req.method == "POST" && req.path == "/v1/images/edits") return handle_image(req, true);
       if (req.method == "GET" && req.path.size() > 19 && req.path.starts_with("/v1/images/") && req.path.ends_with("/content"))
-        return handle_image_content(req.path.substr(11, req.path.size() - 19));
+        return handle_image_content(req.path.substr(11, req.path.size() - 19), req.client);
       if (req.method == "POST" && req.path == "/v1/videos") return handle_video_create(req);
-      if (req.method == "GET" && req.path == "/v1/videos") return handle_video_list();
+      if (req.method == "GET" && req.path == "/v1/videos") return handle_video_list(req.client);
       if (req.method == "GET" && req.path.size() > 19 && req.path.starts_with("/v1/videos/") && req.path.ends_with("/content"))
-        return handle_video_content(req.path.substr(11, req.path.size() - 19));
-      if (req.method == "GET" && req.path.starts_with("/v1/videos/")) return handle_video_get(req.path.substr(11));
-      if (req.method == "DELETE" && req.path.starts_with("/v1/videos/")) return handle_video_delete(req.path.substr(11));
+        return handle_video_content(req.path.substr(11, req.path.size() - 19), req.client);
+      if (req.method == "GET" && req.path.starts_with("/v1/videos/")) return handle_video_get(req.path.substr(11), req.client);
+      if (req.method == "DELETE" && req.path.starts_with("/v1/videos/")) return handle_video_delete(req.path.substr(11), req.client);
       if (req.method == "POST" && req.path == "/render") return handle_legacy_render(req);
       return json_response(404, openai_error(404, "no route for " + req.method + " " + req.path));
     } catch (const BadRequest& e) {
@@ -1416,7 +1441,7 @@ class ApiRouter {
   using Clock = std::chrono::steady_clock;
 
   struct VideoRecord {
-    std::string id, model, size_label;
+    std::string id, model, size_label, owner;
     VideoJobStatus status = VideoJobStatus::queued;
     int progress = 0;
     std::int64_t created_at = 0;
@@ -1434,6 +1459,7 @@ class ApiRouter {
   struct ImageArtifact {
     std::filesystem::path path;
     std::string content_type;
+    std::string owner;
   };
 
   static void remove_job_files(const VideoRecord& rec) noexcept {
@@ -1582,7 +1608,7 @@ class ApiRouter {
     if (resp_fmt == "b64_json") {
       item["b64_json"] = base64::encode(read_binary_file(out_file));
     } else {
-      store_image_artifact(img_id, out_file, mime);
+      store_image_artifact(img_id, out_file, mime, req.client);
       const std::string rel = "/v1/images/" + img_id + "/content";
       item["url"] = req.host.empty() ? rel : ("http://" + req.host + rel);
     }
@@ -1595,14 +1621,15 @@ class ApiRouter {
     });
   }
 
-  void store_image_artifact(const std::string& id, const std::filesystem::path& path, const std::string& mime) {
+  void store_image_artifact(const std::string& id, const std::filesystem::path& path, const std::string& mime,
+                            const std::string& owner) {
     std::lock_guard<std::mutex> lk(img_mu_);
     if (stopped_.load(std::memory_order_acquire)) {
       std::error_code ec;
       std::filesystem::remove(path, ec);
       return;
     }
-    images_[id] = {path, mime};
+    images_[id] = {path, mime, owner};
     image_order_.push_back(id);
     while (image_order_.size() > k_max_image_artifacts) {
       const std::string old = image_order_.front();
@@ -1615,12 +1642,14 @@ class ApiRouter {
     }
   }
 
-  HttpResponse handle_image_content(std::string_view id) {
+  HttpResponse handle_image_content(std::string_view id, std::string_view client) {
     std::lock_guard<std::mutex> lk(img_mu_);
     const auto it = images_.find(std::string(id));
-    if (it == images_.end() || !std::filesystem::exists(it->second.path))
+    if (it == images_.end() || !client_sees(client, it->second.owner) || !std::filesystem::exists(it->second.path))
       return json_response(404, openai_error(404, "image not found: " + std::string(id), "id"));
-    return HttpResponse{200, it->second.content_type, {}, {}, it->second.path};
+    const std::string name = it->second.path.filename().string();
+    return HttpResponse{200, it->second.content_type,
+                        {{"Content-Disposition", "inline; filename=\"" + name + "\""}}, {}, it->second.path};
   }
 
   std::optional<engine::ModelSpec> lookup_model_spec(std::string_view model,
@@ -1669,9 +1698,11 @@ class ApiRouter {
 
     auto rec = std::make_shared<VideoRecord>();
     rec->id = next_id("vid");
+    rec->owner = req.client;
     rec->model = job.model;
-    rec->size_label = !job.size.empty() ? job.size
-                      : (job.width > 0 && job.height > 0 ? (std::to_string(job.width) + "x" + std::to_string(job.height)) : "auto");
+    rec->size_label = (job.width > 0 && job.height > 0)
+                          ? (std::to_string(job.width) + "x" + std::to_string(job.height))
+                          : (!job.size.empty() ? job.size : "auto");
     rec->created_at = unix_now();
     rec->output_path = work_dir_ / (rec->id + ".mp4");
     job.out = rec->output_path.string();
@@ -1720,26 +1751,29 @@ class ApiRouter {
     }
   }
 
-  HttpResponse handle_video_list() {
+  HttpResponse handle_video_list(std::string_view client) {
     nlohmann::json data = nlohmann::json::array();
     std::lock_guard<std::mutex> lk(jobs_mu_);
     for (const std::string& id : job_order_) {
-      if (const auto it = jobs_.find(id); it != jobs_.end()) data.push_back(format_video_job(*it->second));
+      if (const auto it = jobs_.find(id); it != jobs_.end() && client_sees(client, it->second->owner))
+        data.push_back(format_video_job(*it->second));
     }
     return json_response(200, {{"object", "list"}, {"data", std::move(data)}});
   }
 
-  HttpResponse handle_video_get(std::string_view id) {
+  HttpResponse handle_video_get(std::string_view id, std::string_view client) {
     std::lock_guard<std::mutex> lk(jobs_mu_);
     const auto it = jobs_.find(std::string(id));
-    if (it == jobs_.end()) return json_response(404, openai_error(404, "video job not found: " + std::string(id), "id"));
+    if (it == jobs_.end() || !client_sees(client, it->second->owner))
+      return json_response(404, openai_error(404, "video job not found: " + std::string(id), "id"));
     return json_response(200, format_video_job(*it->second));
   }
 
-  HttpResponse handle_video_content(std::string_view id) {
+  HttpResponse handle_video_content(std::string_view id, std::string_view client) {
     std::lock_guard<std::mutex> lk(jobs_mu_);
     const auto it = jobs_.find(std::string(id));
-    if (it == jobs_.end()) return json_response(404, openai_error(404, "video job not found: " + std::string(id), "id"));
+    if (it == jobs_.end() || !client_sees(client, it->second->owner))
+      return json_response(404, openai_error(404, "video job not found: " + std::string(id), "id"));
     const VideoRecord& rec = *it->second;
     if (rec.status != VideoJobStatus::completed) {
       const std::string msg = rec.status == VideoJobStatus::failed && rec.error
@@ -1754,10 +1788,11 @@ class ApiRouter {
                         {}, rec.output_path};
   }
 
-  HttpResponse handle_video_delete(std::string_view id) {
+  HttpResponse handle_video_delete(std::string_view id, std::string_view client) {
     std::lock_guard<std::mutex> lk(jobs_mu_);
     const auto it = jobs_.find(std::string(id));
-    if (it == jobs_.end()) return json_response(404, openai_error(404, "video job not found: " + std::string(id), "id"));
+    if (it == jobs_.end() || !client_sees(client, it->second->owner))
+      return json_response(404, openai_error(404, "video job not found: " + std::string(id), "id"));
     if (it->second->status == VideoJobStatus::in_progress)
       return json_response(409, openai_error(409, "cannot delete a video job while in_progress", "id"));
     remove_job_files(*it->second);

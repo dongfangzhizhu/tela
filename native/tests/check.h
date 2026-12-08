@@ -157,7 +157,7 @@ inline std::filesystem::path checkpoint() {
     if (!std::filesystem::exists(file)) throw Skip{"no checkpoint at " + file.string()};
     return file;
   }
-  return model("diffusion_models/Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors");
+  return model("diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors");
 }
 
 template <class Body>

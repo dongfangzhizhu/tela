@@ -8,10 +8,12 @@
 #include "models/h3/options.h"
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace engine = h3::engine;
@@ -34,11 +36,22 @@ void expect_rejected(const char* pair, const char* key) {
   require(message.find(key) != std::string::npos, std::string(pair) + " must throw naming " + key + ", got \"" + message + "\"");
 }
 
+// A scanner can hold a just-written file for a few milliseconds; retry instead of
+// failing the whole suite on a transient sharing violation.
+void remove_when_released(const std::string& file) {
+  for (int attempt = 0; attempt < 100; ++attempt) {
+    std::error_code error;
+    fs::remove(file, error);
+    if (!error) return;
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+}
+
 std::string preset_error(const std::string& text) {
   const std::string file = "engine_options_preset.txt";
   std::ofstream(file) << text;
   const std::string message = check::error_of([&] { parse({"preset=" + file}); });
-  fs::remove(file);
+  remove_when_released(file);
   return message;
 }
 
@@ -89,7 +102,7 @@ int main() {
   return check::run("engine_options", [] {
     const fs::path preset = fs::path(__FILE__).parent_path() / "../../presets/default.txt";
     const model::Options base{}, loaded = parse({"preset=" + preset.string()});
-    require(loaded.checkpoint == "Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors", "preset checkpoint");
+    require(loaded.checkpoint == "minimax_h3_ref2va_pruned_int8_convrot.safetensors", "preset checkpoint");
     require(loaded.loras.size() == 1 && loaded.loras[0].path == "pika_h3_flex_ref2va_v1_bf16.safetensors" && loaded.loras[0].strength == 1.f,
             "preset loras, in order");
     require((loaded.pack.knots == std::vector<float>{1.0f, 0.972973f, 0.923077f, 0.8f, 0.571429f, 0.333333f, 0.0f}), "preset knots");
