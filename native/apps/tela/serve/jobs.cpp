@@ -125,43 +125,45 @@ std::optional<nlohmann::json> serve_detail::ServerCore::enqueue_video(const std:
   return reply;
 }
 
-std::vector<nlohmann::json> serve_detail::ServerCore::list_videos(bool asc) {
+std::vector<nlohmann::json> serve_detail::ServerCore::list_videos(bool asc, std::string_view client) {
   std::vector<nlohmann::json> ordered;
   std::lock_guard<std::mutex> lk(jobs_mu);
   reap_expired_locked(*this);
+  const auto keep = [client](const VideoRecord& rec) { return serve_detail::client_sees(client, rec.owner); };
   if (asc) {
     for (const std::string& id : job_order)
-      if (const auto it = jobs.find(id); it != jobs.end()) ordered.push_back(format_video_job(*it->second));
+      if (const auto it = jobs.find(id); it != jobs.end() && keep(*it->second)) ordered.push_back(format_video_job(*it->second));
   } else {
     for (auto it = job_order.rbegin(); it != job_order.rend(); ++it)
-      if (const auto jt = jobs.find(*it); jt != jobs.end()) ordered.push_back(format_video_job(*jt->second));
+      if (const auto jt = jobs.find(*it); jt != jobs.end() && keep(*jt->second)) ordered.push_back(format_video_job(*jt->second));
   }
   return ordered;
 }
 
-std::optional<nlohmann::json> serve_detail::ServerCore::get_video_json(const std::string& id) {
+std::optional<nlohmann::json> serve_detail::ServerCore::get_video_json(const std::string& id, std::string_view client) {
   std::lock_guard<std::mutex> lk(jobs_mu);
   reap_expired_locked(*this);
   const auto it = jobs.find(id);
-  if (it == jobs.end()) return std::nullopt;
+  if (it == jobs.end() || !serve_detail::client_sees(client, it->second->owner)) return std::nullopt;
   return format_video_job(*it->second);
 }
 
-ArtifactLookup serve_detail::ServerCore::get_video_artifact(const std::string& id) {
+ArtifactLookup serve_detail::ServerCore::get_video_artifact(const std::string& id, std::string_view client) {
   std::lock_guard<std::mutex> lk(jobs_mu);
   reap_expired_locked(*this);
   const auto it = jobs.find(id);
-  if (it == jobs.end()) return {ArtifactLookup::Status::not_found, nullptr};
+  if (it == jobs.end() || !serve_detail::client_sees(client, it->second->owner))
+    return {ArtifactLookup::Status::not_found, nullptr};
   if (it->second->status != VideoJobStatus::completed || !it->second->artifact) return {ArtifactLookup::Status::not_ready, nullptr};
   return {ArtifactLookup::Status::ok, it->second->artifact};
 }
 
-DeleteResult serve_detail::ServerCore::delete_video(const std::string& id) {
+DeleteResult serve_detail::ServerCore::delete_video(const std::string& id, std::string_view client) {
   bool trigger_cancel = false;
   {
     std::lock_guard<std::mutex> lk(jobs_mu);
     const auto it = jobs.find(id);
-    if (it == jobs.end()) return DeleteResult::not_found;
+    if (it == jobs.end() || !serve_detail::client_sees(client, it->second->owner)) return DeleteResult::not_found;
     if (it->second->status == VideoJobStatus::in_progress) {
       if (!backend.cancel) return DeleteResult::conflict;
       it->second->cancelled = true;
@@ -176,12 +178,12 @@ DeleteResult serve_detail::ServerCore::delete_video(const std::string& id) {
   return DeleteResult::ok;
 }
 
-void serve_detail::ServerCore::handle_video_events(httplib::Response& res, std::string_view id) {
+void serve_detail::ServerCore::handle_video_events(httplib::Response& res, std::string_view id, std::string_view client) {
   std::shared_ptr<VideoRecord> rec;
   {
     std::lock_guard<std::mutex> lk(jobs_mu);
     const auto it = jobs.find(std::string(id));
-    if (it == jobs.end()) {
+    if (it == jobs.end() || !serve_detail::client_sees(client, it->second->owner)) {
       serve_detail::send_json(res, 404, serve_detail::openai_error(404, "video job not found: " + std::string(id), "id"));
       return;
     }
@@ -212,9 +214,10 @@ void serve_detail::ServerCore::handle_video_events(httplib::Response& res, std::
   });
 }
 
-void serve_detail::ServerCore::store_image_artifact(const std::string& id, std::shared_ptr<ArtifactFile> file, std::string content_type) {
+void serve_detail::ServerCore::store_image_artifact(const std::string& id, std::shared_ptr<ArtifactFile> file,
+                                                    std::string content_type, std::string owner) {
   std::lock_guard<std::mutex> lk(img_mu);
-  images[id] = ImageArtifact{std::move(file), std::move(content_type)};
+  images[id] = ImageArtifact{std::move(file), std::move(content_type), std::move(owner)};
   image_order.push_back(id);
   while (image_order.size() > backend.max_image_artifacts) {
     images.erase(image_order.front());
@@ -222,9 +225,9 @@ void serve_detail::ServerCore::store_image_artifact(const std::string& id, std::
   }
 }
 
-std::optional<ImageArtifact> serve_detail::ServerCore::find_image_artifact(const std::string& id) {
+std::optional<ImageArtifact> serve_detail::ServerCore::find_image_artifact(const std::string& id, std::string_view client) {
   std::lock_guard<std::mutex> lk(img_mu);
-  if (auto it = images.find(id); it != images.end()) return it->second;
+  if (auto it = images.find(id); it != images.end() && serve_detail::client_sees(client, it->second.owner)) return it->second;
   return std::nullopt;
 }
 

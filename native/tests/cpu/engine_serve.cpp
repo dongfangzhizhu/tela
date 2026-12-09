@@ -676,6 +676,97 @@ void test_openai_videos_contract() {
   server.stop();
 }
 
+void test_client_scoped_jobs() {
+  TempDir tmp("tela_client_scope");
+  const fs::path work_dir = tmp.dir / "work";
+  fs::create_directories(work_dir);
+
+  const std::string fake_mp4("\x00\x00\x00\x18" "ftypmp42\x00\x00\x00\x00mp42", 20);
+  const std::string fake_png("\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR", 16);
+
+  cli::RenderBackend backend;
+  backend.default_model = "minimax-h3.safetensors";
+  backend.work_dir = work_dir;
+  backend.max_video_jobs = 8;
+  backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn&) -> cli::RenderResult {
+    write_bytes(spec.out, spec.frames == 1 ? fake_png : fake_mp4);
+    return cli::RenderResult{spec.out, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, false,
+                             spec.frames > 0 ? spec.frames : 4, spec.width > 0 ? spec.width : 64,
+                             spec.height > 0 ? spec.height : 64, 0, 0};
+  };
+
+  cli::HttpServer server(std::move(backend), "127.0.0.1", 0, 8);
+  server.start();
+  httplib::Client http("127.0.0.1", server.port());
+
+  const httplib::Headers alice{{"X-Tela-Client", "alice"}};
+  const httplib::Headers bob{{"X-Tela-Client", "bob"}};
+  const httplib::Headers op{{"X-Tela-Client", "*"}};
+
+  const auto wait_done = [&](const std::string& id, const httplib::Headers& who) -> nlohmann::json {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (std::chrono::steady_clock::now() < deadline) {
+      const auto g = http.Get("/v1/videos/" + id, who);
+      require(g && g->status == 200, "GET /v1/videos/{id} 200 for the owner");
+      nlohmann::json j = nlohmann::json::parse(g->body);
+      if (j["status"] == "completed" || j["status"] == "failed") return j;
+      std::this_thread::yield();
+    }
+    return {};
+  };
+
+  const auto create = http.Post("/v1/videos", alice, R"({"prompt":"alice-only","frames":4})", "application/json");
+  require(create && create->status == 202, "alice queues a video job");
+  const std::string vid = nlohmann::json::parse(create->body)["id"].get<std::string>();
+  require(wait_done(vid, alice)["status"] == "completed", "alice's job completes");
+
+  // The owner sees it; another client must not, and must not be told it exists.
+  const auto alice_list = http.Get("/v1/videos?limit=100", alice);
+  require(alice_list && alice_list->status == 200 && nlohmann::json::parse(alice_list->body)["data"].size() == 1,
+          "alice lists exactly her own job");
+  const auto bob_list = http.Get("/v1/videos?limit=100", bob);
+  require(bob_list && bob_list->status == 200 && nlohmann::json::parse(bob_list->body)["data"].empty(),
+          "bob's list is empty, not alice's job");
+  const auto bob_get = http.Get("/v1/videos/" + vid, bob);
+  require(bob_get && bob_get->status == 404, "bob gets 404 on alice's job id");
+  const auto bob_content = http.Get("/v1/videos/" + vid + "/content", bob);
+  require(bob_content && bob_content->status == 404, "bob gets 404 on alice's video bytes");
+  const auto bob_sse = http.Get("/v1/videos/" + vid + "/events", bob);
+  require(bob_sse && bob_sse->status == 404, "bob gets 404 on alice's event stream");
+  const auto bob_delete = http.Delete("/v1/videos/" + vid, bob);
+  require(bob_delete && bob_delete->status == 404, "bob cannot delete alice's job");
+  const auto alice_content = http.Get("/v1/videos/" + vid + "/content", alice);
+  require(alice_content && alice_content->status == 200 && alice_content->body == fake_mp4,
+          "alice still owns her video bytes");
+
+  // A request with no header is its own anonymous bucket, not a wildcard.
+  const auto anon_list = http.Get("/v1/videos?limit=100");
+  require(anon_list && anon_list->status == 200 && nlohmann::json::parse(anon_list->body)["data"].empty(),
+          "anonymous client does not inherit a named client's jobs");
+  const auto anon_get = http.Get("/v1/videos/" + vid);
+  require(anon_get && anon_get->status == 404, "anonymous client gets 404 on a named client's job");
+
+  // The operator view is the only way to see everything.
+  const auto op_list = http.Get("/v1/videos?limit=100", op);
+  require(op_list && op_list->status == 200 && nlohmann::json::parse(op_list->body)["data"].size() == 1,
+          "operator view sees every client's job");
+
+  // Image artifacts are scoped the same way.
+  const auto img = http.Post("/v1/images/generations", alice, R"({"prompt":"alice-still","response_format":"url"})",
+                             "application/json");
+  require(img && img->status == 200, "alice renders a still");
+  const std::string url = nlohmann::json::parse(img->body)["data"][0]["url"].get<std::string>();
+  const std::string img_path = url.substr(url.find("/v1/images/"));
+  require(http.Get(img_path, alice) && http.Get(img_path, alice)->status == 200, "alice fetches her own still");
+  require(http.Get(img_path, bob) && http.Get(img_path, bob)->status == 404, "bob gets 404 on alice's still");
+  require(http.Get(img_path) && http.Get(img_path)->status == 404, "anonymous gets 404 on alice's still");
+
+  const auto too_long = http.Get("/v1/videos", httplib::Headers{{"X-Tela-Client", std::string(200, 'x')}});
+  require(too_long && too_long->status == 400, "over-long X-Tela-Client is rejected");
+
+  server.stop();
+}
+
 void test_http_smuggling_fail_closed() {
   TempDir tmp("tela_smuggling");
   const fs::path work_dir = tmp.dir / "work";
@@ -870,6 +961,7 @@ int main() {
     test_openai_error_envelope_and_wire_http();
     test_openai_images_generations_and_edits();
     test_openai_videos_contract();
+    test_client_scoped_jobs();
     test_http_smuggling_fail_closed();
     test_prod_lifecycle_and_tsan_concurrency();
   });

@@ -183,7 +183,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         self._identify()
-        path = urllib.parse.urlsplit(self.path).path
+        split = urllib.parse.urlsplit(self.path)
+        path, query = split.path, split.query
         if path in ("/", "/index.html"):
             page = HERE / "index.html"
             if not page.is_file():
@@ -196,7 +197,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/models":
             return self._relay("GET", "/v1/models", timeout=30)
         if path == "/api/videos":
-            return self._relay("GET", "/v1/videos", timeout=30)
+            # The engine pages this list (default 20); the console wants them all.
+            return self._relay("GET", "/v1/videos?" + (query or "limit=100"), timeout=30)
         if path.startswith("/api/video/"):
             rest = path[len("/api/video/"):]
             if rest.endswith("/content"):
