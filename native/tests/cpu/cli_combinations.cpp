@@ -496,6 +496,30 @@ void test_shots_upfront_cli_guards() {
 
 }
 
+void test_prompt_file_bom_and_utf8() {
+  const check::ScratchDir tmp("cli_prompt_bom");
+  const std::string text = "中文肖像，柔和侧光，35mm 胶片质感";
+
+  const fs::path bom = tmp.dir / "bom.txt";
+  {
+    std::ofstream out(bom, std::ios::binary);
+    out.write("\xEF\xBB\xBF", 3);
+    out.write(text.data(), static_cast<std::streamsize>(text.size()));
+  }
+  const std::string read = cli::resolve_prompt_text("@" + bom.string());
+  require(read == text, "UTF-8 BOM is stripped from an @prompt file");
+  require(read.size() == text.size(), "BOM stripping does not eat prompt bytes");
+
+  const fs::path plain = tmp.dir / "plain.txt";
+  std::ofstream(plain, std::ios::binary) << text;
+  require(cli::resolve_prompt_text("@" + plain.string()) == text, "BOM-free @prompt file is byte-exact");
+  require(cli::resolve_prompt_text(text) == text, "inline prompt is passed through byte-exact");
+
+  const fs::path bom_only = tmp.dir / "bom_only.txt";
+  std::ofstream(bom_only, std::ios::binary).write("\xEF\xBB\xBF", 3);
+  require(cli::resolve_prompt_text("@" + bom_only.string()).empty(), "BOM-only prompt file yields an empty prompt");
+}
+
 int main() {
   return check::run("cli_combinations", [] {
     test_hybrid_keyframes_and_pins();
@@ -505,5 +529,6 @@ int main() {
     test_single_guide_plus_voice_audio_generate();
     test_remake_windowed_rope_and_token_estimator();
     test_shots_upfront_cli_guards();
+    test_prompt_file_bom_and_utf8();
   });
 }

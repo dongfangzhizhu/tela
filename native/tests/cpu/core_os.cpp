@@ -464,6 +464,26 @@ void test_subprocess() {
           "os::Process captured stdout+stderr: " + text);
 }
 
+void test_argv_utf8(int argc, char** argv) {
+  const std::vector<std::string> args = os::argv_utf8(argc, argv);
+  require(args.size() == static_cast<std::size_t>(argc),
+          "argv_utf8 keeps argc: expected " + std::to_string(argc) + ", got " + std::to_string(args.size()));
+  require(!args.empty() && !args.front().empty(), "argv_utf8 keeps argv[0]");
+
+  const fs::path self = fs::weakly_canonical(fs::path(args.front()));
+  require(fs::exists(self), "argv_utf8 argv[0] resolves to the running binary: " + self.string());
+
+  // A child re-launched through os::Process carries this exact byte sequence through
+  // utf8->wide, CreateProcessW, CommandLineToArgvW, and wide->utf8. On Windows a narrow
+  // argv would come back as the console ANSI code page instead.
+  const std::string probe = "中文 肖像 портрет ✅";
+  os::Process proc({self.string(), "--argv-probe", probe}, false, true);
+  const std::vector<std::uint8_t> raw = proc.read_all();
+  require(proc.finish() == 0, "argv probe child exited 0");
+  const std::string echoed(raw.begin(), raw.end());
+  require(echoed == probe, "argv_utf8 round-trips non-ASCII argv byte-exactly; got '" + echoed + "'");
+}
+
 void test_async_prefaulter() {
   const fs::path file = check::scratch("core_os_prefault.bin");
   constexpr std::size_t k_bytes = std::size_t(3) << 20;
@@ -651,8 +671,14 @@ void test_ring_pin_budget() {
 }
 
 int main(int argc, char** argv) {
+  if (argc > 2 && std::string_view(argv[1]) == "--argv-probe") {
+    const std::vector<std::string> args = os::argv_utf8(argc, argv);
+    if (args.size() > 2) std::fwrite(args[2].data(), 1, args[2].size(), stdout);
+    std::fflush(stdout);
+    return 0;
+  }
   const bool cgroup_only = argc > 1 && std::string_view(argv[1]) == "--cgroup-only";
-  return check::run(cgroup_only ? "os_cgroup_mem_info" : "core_os", [cgroup_only] {
+  return check::run(cgroup_only ? "os_cgroup_mem_info" : "core_os", [cgroup_only, argc, argv] {
     test_synthetic_cgroup_v2_parser();
     test_cgroup_mem_info();
     if (cgroup_only) return;
@@ -668,6 +694,7 @@ int main(int argc, char** argv) {
     test_read_cached_and_atomic_replace();
     test_paths_env_tty();
     test_subprocess();
+    test_argv_utf8(argc, argv);
     test_async_prefaulter();
   });
 }

@@ -21,6 +21,7 @@
 #    define NOMINMAX
 #  endif
 #  include <windows.h>
+#  include <shellapi.h>
 #else
 #  include <cerrno>
 #  include <csignal>
@@ -60,6 +61,15 @@ std::wstring utf8_to_wide(const std::string& s) {
   if (n <= 0) throw std::runtime_error("os: MultiByteToWideChar failed");
   std::wstring out(static_cast<std::size_t>(n), L'\0');
   MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), n);
+  return out;
+}
+
+std::string wide_to_utf8(const wchar_t* s, std::size_t len) {
+  if (len == 0) return {};
+  const int n = WideCharToMultiByte(CP_UTF8, 0, s, static_cast<int>(len), nullptr, 0, nullptr, nullptr);
+  if (n <= 0) throw std::runtime_error("os: WideCharToMultiByte failed");
+  std::string out(static_cast<std::size_t>(n), '\0');
+  WideCharToMultiByte(CP_UTF8, 0, s, static_cast<int>(len), out.data(), n, nullptr, nullptr);
   return out;
 }
 
@@ -386,6 +396,22 @@ void unset_env(const char* name) {
 #else
   ::unsetenv(name);
 #endif
+}
+
+std::vector<std::string> argv_utf8(int argc, char** argv) {
+  std::vector<std::string> args;
+#ifdef _WIN32
+  int wide_count = 0;
+  LPWSTR* wide = ::CommandLineToArgvW(::GetCommandLineW(), &wide_count);
+  if (!wide) throw std::runtime_error("os: CommandLineToArgvW failed");
+  args.reserve(static_cast<std::size_t>(wide_count));
+  for (int i = 0; i < wide_count; ++i) args.push_back(wide_to_utf8(wide[i], std::wcslen(wide[i])));
+  ::LocalFree(wide);
+#else
+  args.reserve(static_cast<std::size_t>(argc));
+  for (int i = 0; i < argc; ++i) args.emplace_back(argv[i]);
+#endif
+  return args;
 }
 
 std::uint64_t process_id() noexcept {

@@ -347,6 +347,7 @@ void apply_size_spec(const std::string& value, int& width, int& height, std::vec
 }
 
 std::string resolve_prompt_text(const std::string& value) {
+  static constexpr std::string_view k_utf8_bom = "\xEF\xBB\xBF";
   auto read_file = [&](const fs::path& file) {
     std::error_code ec;
     if (!fs::is_regular_file(file, ec)) throw std::runtime_error("cannot read " + file.string() + " (not a regular file)");
@@ -359,6 +360,7 @@ std::string resolve_prompt_text(const std::string& value) {
     const auto got = static_cast<std::size_t>(in.gcount());
     if (got > k_max_prompt_bytes) throw std::runtime_error("prompt file exceeds 1 MiB limit: " + file.string());
     text.resize(got);
+    if (text.starts_with(k_utf8_bom)) text.erase(0, k_utf8_bom.size());
     const auto end = text.find_last_not_of(" \t\r\n");
     if (end == std::string::npos) text.clear();
     else text.erase(end + 1);

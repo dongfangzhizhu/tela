@@ -201,6 +201,7 @@ std::string env_var(const char* name);
 void set_env(const char* name, const char* value);
 void unset_env(const char* name);
 std::uint64_t process_id() noexcept;
+std::vector<std::string> argv_utf8(int argc, char** argv);
 bool is_process_alive(std::uint64_t pid) noexcept;
 bool is_executable(const std::filesystem::path& path) noexcept;
 
