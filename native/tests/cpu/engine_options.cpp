@@ -472,9 +472,7 @@ int main() {
     capability_tests::run();
     const fs::path preset = fs::path(__FILE__).parent_path() / "../../presets/default.txt";
     const model::Options base{}, loaded = parse({"preset=" + preset.string()});
-    // Read the expected checkpoint from the preset itself: downstream forks rename the
-    // default checkpoint to match their local model files, and the parser test must
-    // stay valid for both upstream and forked presets.
+    // Forks rename the preset checkpoint; read the expectation from the file.
     std::string preset_checkpoint;
     {
       std::ifstream in(preset);

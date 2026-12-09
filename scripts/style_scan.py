@@ -87,6 +87,10 @@ def build_slices(root: Path) -> list[tuple[str, tuple[str, ...]]]:
 def classify_slice(rel: str, slices: list[tuple[str, tuple[str, ...]]]) -> str | None:
     if rel.startswith("third_party/") or "/third_party/" in rel:
         return None
+    # Vendored third-party build inputs (patched FFmpeg codec_gazer sources and
+    # installed prefixes) are external code and must not trigger project lint rules.
+    if rel.startswith("tools/ffmpeg-") or rel.startswith("tools/codec_gazer"):
+        return None
     for name, prefixes in slices:
         for p in prefixes:
             if p.endswith("/"):
