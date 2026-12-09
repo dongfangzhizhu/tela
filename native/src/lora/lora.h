@@ -84,8 +84,8 @@ struct Linear {
 struct StackEntry {
   std::size_t file_idx = 0;
   std::string stem;
-  std::string_view down_suffix;
-  std::string_view up_suffix;
+  std::string down_suffix;
+  std::string up_suffix;
   int row_offset = 0;
   bool swap_up_halves = false;
 };

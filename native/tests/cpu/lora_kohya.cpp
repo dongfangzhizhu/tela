@@ -1,4 +1,6 @@
 #include "check.h"
+#include "lora_fixture.h"
+
 #include "core/math.h"
 #include "core/safetensors.h"
 #include "lora/lora.h"
@@ -7,61 +9,18 @@
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
-#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <filesystem>
 #include <string>
-#include <utility>
 #include <vector>
 
 namespace {
 
 using namespace h3;
+using namespace lora_fixture;
 namespace fs = std::filesystem;
-
-struct TensorBuf {
-  std::string name;
-  Dtype dtype;
-  std::vector<std::int64_t> shape;
-  std::vector<std::byte> bytes;
-};
-
-void write_tensors(const fs::path& path, const std::vector<TensorBuf>& bufs) {
-  std::vector<std::pair<std::string, TensorView>> views;
-  views.reserve(bufs.size());
-  for (const auto& b : bufs)
-    views.push_back({b.name, TensorView{b.dtype, b.shape, b.bytes.data(), b.bytes.size()}});
-  write_safetensors(path, views);
-}
-
-void add_bf16(std::vector<TensorBuf>& out, const std::string& name, std::int64_t r, std::int64_t c) {
-  out.push_back({name, Dtype::bf16, {r, c}, std::vector<std::byte>(std::size_t(r) * std::size_t(c) * 2)});
-}
-
-void add_f16_halves(std::vector<TensorBuf>& out, const std::string& name, std::int64_t r, std::int64_t c,
-                    float top_val, float bot_val) {
-  std::vector<__half> vals(std::size_t(r) * std::size_t(c));
-  const std::size_t half = std::size_t(r / 2) * std::size_t(c);
-  std::fill(vals.begin(), vals.begin() + static_cast<std::ptrdiff_t>(half), __float2half(top_val));
-  std::fill(vals.begin() + static_cast<std::ptrdiff_t>(half), vals.end(), __float2half(bot_val));
-  std::vector<std::byte> raw(vals.size() * sizeof(__half));
-  std::memcpy(raw.data(), vals.data(), raw.size());
-  out.push_back({name, Dtype::f16, {r, c}, std::move(raw)});
-}
-
-void add_alpha_f32(std::vector<TensorBuf>& out, const std::string& name, float value, bool scalar = true) {
-  std::vector<std::byte> b(sizeof(float));
-  std::memcpy(b.data(), &value, sizeof(float));
-  out.push_back({name, Dtype::f32, scalar ? std::vector<std::int64_t>{} : std::vector<std::int64_t>{1}, std::move(b)});
-}
-
-std::size_t expected_pair_bytes(std::int64_t rows, std::int64_t cols, std::int64_t rank) {
-  return round_up(std::size_t(rank) * std::size_t(cols) * 2, std::size_t(256)) +
-         round_up(std::size_t(rows) * std::size_t(rank) * 2, std::size_t(256));
-}
 
 }
 
@@ -141,7 +100,8 @@ int main() {
         const std::vector<lora::File> f = {{bad_key, 1.0f, lora::Apply::fold}};
         (void)lora::open(f, linears, model::lora_policy());
       });
-      require(err.find("names no linear") != std::string::npos, "unknown Kohya block must throw, got: " + err);
+      require(err.find("targets a different architecture") != std::string::npos,
+              "unknown Kohya block must throw, got: " + err);
     }
     {
       const fs::path bad_shape = tmp.dir / "bad_shape.safetensors";

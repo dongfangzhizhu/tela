@@ -5,10 +5,12 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdio>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -22,6 +24,34 @@ constexpr SuffixPair k_lora_pairs[] = {
 constexpr SuffixPair k_suffix_pairs[] = {
     {".lora_A.weight", ".lora_B.weight"}, {".lora_down.weight", ".lora_up.weight"}, k_kron_pair};
 constexpr std::string_view k_alpha_suffix = ".alpha", k_dm_prefix = "diffusion_model.", k_kohya_prefix = "lora_unet_";
+
+std::string_view infix_of(std::string_view suffix) noexcept {
+  static constexpr std::string_view k_weight = ".weight";
+  return suffix.ends_with(k_weight) ? suffix.substr(0, suffix.size() - k_weight.size()) : suffix;
+}
+
+std::optional<std::string_view> peft_adapter_suffix(std::string_view name, std::string_view infix) noexcept {
+  static constexpr std::string_view k_weight = ".weight";
+  if (!name.ends_with(k_weight)) return std::nullopt;
+  const std::size_t pos = name.rfind(infix);
+  if (pos == std::string_view::npos) return std::nullopt;
+  const std::string_view adapter = name.substr(pos + infix.size(), name.size() - pos - infix.size() - k_weight.size());
+  if (adapter.size() < 2 || adapter.front() != '.' || adapter.find('.', 1) != std::string_view::npos) return std::nullopt;
+  return name.substr(pos);
+}
+
+std::string sibling_suffix(std::string_view suffix, std::string_view from_infix, std::string_view to_infix) {
+  if (!suffix.starts_with(from_infix)) return std::string(to_infix);
+  return std::string(to_infix) + std::string(suffix.substr(from_infix.size()));
+}
+
+std::string down_sibling(std::string_view up_suffix, const SuffixPair& pair) {
+  return sibling_suffix(up_suffix, infix_of(pair.up), infix_of(pair.down));
+}
+
+std::string up_sibling(std::string_view down_suffix, const SuffixPair& pair) {
+  return sibling_suffix(down_suffix, infix_of(pair.down), infix_of(pair.up));
+}
 
 float read_alpha(const Safetensors& map, std::string_view name) {
   float value = 0.f;
@@ -59,12 +89,6 @@ bool is_overlay_tensor(std::string_view name, const KeyPolicy& policy,
     const std::string stem(bare.substr(0, bare.size() - sfx.size()));
     if (by_key.contains(stem) || by_key.contains(std::string(k_dm_prefix) + stem)) return true;
   }
-  return false;
-}
-
-bool has_any_down(const Safetensors& map, std::string_view raw_key) {
-  for (const SuffixPair& pair : k_suffix_pairs)
-    if (map.has(std::string(raw_key) + std::string(pair.down))) return true;
   return false;
 }
 
@@ -179,12 +203,12 @@ std::size_t bf16_bytes(std::int64_t rows, std::int64_t cols) {
 }
 
 void check_factors(const File& file, const Safetensors& map, const Linear& linear, std::string_view file_key,
-                   const SuffixPair& pair, int row_offset, bool from_alias) {
+                   std::string_view down_suffix, std::string_view up_suffix, int row_offset, bool from_alias) {
   const std::string where = file.path.string() + ": key '" + std::string(file_key) + "': ";
   const std::string need = "the linear is " + std::to_string(linear.rows) + " x " + std::to_string(linear.cols);
-  const std::string up_name = std::string(file_key) + std::string(pair.up);
-  if (!map.has(up_name)) throw std::runtime_error(where + std::string(pair.down) + " has no " + std::string(pair.up));
-  const TensorView &a = map.at(std::string(file_key) + std::string(pair.down)), &b = map.at(up_name);
+  const std::string up_name = std::string(file_key) + std::string(up_suffix);
+  if (!map.has(up_name)) throw std::runtime_error(where + std::string(down_suffix) + " has no " + std::string(up_suffix));
+  const TensorView &a = map.at(std::string(file_key) + std::string(down_suffix)), &b = map.at(up_name);
   if (!is_float_dtype(a.dtype) || !is_float_dtype(b.dtype))
     throw std::runtime_error(where + "the factors are not BF16, F16 or F32");
   if (a.shape.size() != 2 || a.shape[0] < 1 || a.shape[1] != linear.cols)
@@ -270,8 +294,23 @@ ClassifiedTensor classify_tensor_suffix(std::string_view sv) noexcept {
     if (sv.ends_with(sp.down)) return {TensorKind::down, sp.down, sp};
     if (sv.ends_with(sp.up)) return {TensorKind::up, sp.up, sp};
   }
+  for (const SuffixPair& sp : k_lora_pairs) {
+    if (const auto suffix = peft_adapter_suffix(sv, infix_of(sp.down))) return {TensorKind::down, *suffix, sp};
+    if (const auto suffix = peft_adapter_suffix(sv, infix_of(sp.up))) return {TensorKind::up, *suffix, sp};
+  }
   if (sv.ends_with(k_alpha_suffix)) return {TensorKind::alpha, k_alpha_suffix, {}};
   return {};
+}
+
+std::unordered_set<std::string> scan_down_keys(const Safetensors& map) {
+  std::unordered_set<std::string> keys;
+  keys.reserve(map.names().size());
+  for (const std::string& name : map.names()) {
+    const std::string_view sv(name);
+    const ClassifiedTensor ct = classify_tensor_suffix(sv);
+    if (ct.kind == TensorKind::down) keys.emplace(sv.substr(0, sv.size() - ct.suffix.size()));
+  }
+  return keys;
 }
 
 }
@@ -323,13 +362,17 @@ Stack open(std::span<const File> files, std::span<const Linear> linears, KeyPoli
     const File& file = files[file_idx];
     const Safetensors& map = stack.maps.emplace_back(file.path);
     (void)metadata_alpha(map, file.path);
+    const std::unordered_set<std::string> down_keys = scan_down_keys(map);
+    int mapped = 0, skipped = 0;
+    std::string first_skipped;
     for (const std::string& name : map.names()) {
       const std::string_view sv(name);
       const ClassifiedTensor ct = classify_tensor_suffix(sv);
       if (ct.kind == TensorKind::none) {
         if (has_peft_adapter_infix(sv))
-          throw std::runtime_error(file.path.string() + ": unconverted PEFT adapter infix in '" + name +
-                                   "'; convert with scripts/convert_anyflow2.py");
+          throw std::runtime_error(file.path.string() + ": unsupported PEFT adapter form in '" + name +
+                                   "'; supported forms are <key>.lora_A/.lora_B.weight, "
+                                   "<key>.lora_down/.lora_up.weight and <key>.lora_A/.lora_B.<adapter>.weight");
         if (is_overlay_tensor(sv, policy, by_key)) continue;
         throw std::runtime_error(file.path.string() + ": tensor '" + name +
                                  "' is not <key>.lora_A/.lora_B.weight, <key>.lora_down/.lora_up.weight, "
@@ -350,27 +393,40 @@ Stack open(std::span<const File> files, std::span<const Linear> linears, KeyPoli
       }
       if (!target) {
         if (policy.is_external_adapter && policy.is_external_adapter(sv)) continue;
-        throw std::runtime_error(file.path.string() + ": tensor '" + name + "' (key '" + std::string(raw_key) +
-                                 "') names no linear of the model");
+        if (skipped++ == 0) first_skipped = std::string(name);
+        continue;
       }
       if (ct.kind == TensorKind::down) {
         if (ct.pair.down == k_kron_pair.down) {
           check_kron(file, map, *target, raw_key, row_offset, from_alias);
         } else {
-          check_factors(file, map, *target, raw_key, ct.pair, row_offset, from_alias);
+          check_factors(file, map, *target, raw_key, ct.suffix, up_sibling(ct.suffix, ct.pair), row_offset,
+                        from_alias);
         }
         stack.by_target[target->key].push_back(
-            {file_idx, std::string(raw_key), ct.pair.down, ct.pair.up, row_offset, swap_up_halves});
+            {file_idx, std::string(raw_key), std::string(ct.suffix), up_sibling(ct.suffix, ct.pair), row_offset,
+             swap_up_halves});
+        ++mapped;
       } else if (ct.kind == TensorKind::up) {
-        if (!map.has(std::string(raw_key) + std::string(ct.pair.down)))
+        const std::string down_suffix = down_sibling(ct.suffix, ct.pair);
+        if (!map.has(std::string(raw_key) + down_suffix))
           throw std::runtime_error(file.path.string() + ": key '" + std::string(raw_key) + "': '" + name +
-                                   "' has no " + std::string(ct.pair.down));
+                                   "' has no " + down_suffix);
       } else {
-        if (!has_any_down(map, raw_key))
+        if (!down_keys.contains(std::string(raw_key)))
           throw std::runtime_error(file.path.string() + ": key '" + std::string(raw_key) + "': '" + name +
                                    "' has no lora_A or lora_down");
         read_alpha(map, name);
       }
+    }
+    if (skipped > 0) {
+      if (mapped == 0)
+        throw std::runtime_error(file.path.string() + ": none of the " + std::to_string(skipped) +
+                                 " adapter tensors name a linear of this model (first: '" + first_skipped +
+                                 "'); this LoRA targets a different architecture");
+      std::fprintf(stderr,
+                   "tela: warning: %s: skipped %d adapter tensor(s) that name no linear of the model (first: %s)\n",
+                   file.path.string().c_str(), skipped, first_skipped.c_str());
     }
   }
   return stack;

@@ -172,10 +172,10 @@ void test_policy_prefixes_and_guards() {
   }
 
   for (const auto& [file, tensors, needle] : std::vector<std::tuple<const char*, std::vector<TensorRec>, const char*>>{
-           {"peft_basis.safetensors", {{"proj_out.basis_proj.lora_A.real.weight", {8, model::hidden}}}, "convert_anyflow2.py"},
-           {"peft_blk.safetensors", {{"transformer_blocks.0.attn.to_q.lora_A.real.weight", {8, model::hidden}}}, "convert_anyflow2.py"},
+           {"peft_basis.safetensors", {{"proj_out.basis_proj.lora_A.real.weight", {8, model::hidden}}}, "targets a different architecture"},
+           {"peft_blk.safetensors", {{"transformer_blocks.0.attn.to_q.lora_A.real.weight", {8, model::hidden}}}, ".lora_B.real.weight"},
            {"bogus.safetensors", {{"proj_out.basis_proj.junk.lora_A.weight", {8, model::hidden}},
-                                  {"proj_out.basis_proj.junk.lora_B.weight", {model::video_in, 8}}}, "names no linear"}}) {
+                                  {"proj_out.basis_proj.junk.lora_B.weight", {model::video_in, 8}}}, "targets a different architecture"}}) {
     const fs::path p = write_mock_st(tmp.dir / file, tensors);
     require(fails([&] { (void)lora::open(std::array{lora::File{p, 1.f}}, linears, pol); }, needle), file);
   }
