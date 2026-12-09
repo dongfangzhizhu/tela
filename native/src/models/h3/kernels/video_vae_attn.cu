@@ -14,6 +14,7 @@ namespace {
 namespace ptx = h3::attn::ptx;
 
 constexpr int k_attn_tile = 64;
+constexpr int k_f16_flush_tiles = 4;
 constexpr float k_log2_e = 1.4426950408889634f;
 constexpr float k_dec_attn_scale_log2 = 0.125f * k_log2_e;
 constexpr float k_fp8_v_scale = 4.0f;
@@ -291,7 +292,8 @@ attend_dec_quant_kernel(DecAttnBufs bufs, int S, std::uint8_t* __restrict__ q_ou
 
   float m[2] = {-3e38f, -3e38f}, l[2] = {0.f, 0.f};
   std::uint32_t o_h[IsFp8 ? 8 : 1][2] = {};
-  float o_f[IsFp8 ? 1 : 8][4] = {};
+  float o_f[8][4] = {};
+  int acc_n = 0;
 
   const int k_key = lane & 15, k_half = lane >> 4;
   const int vt_r = lane & 7, vt_c = lane >> 3;
@@ -354,7 +356,25 @@ attend_dec_quant_kernel(DecAttnBufs bufs, int S, std::uint8_t* __restrict__ q_ou
 
     if constexpr (IsFp8) {
       const bool up0 = top[0] > m[0] + 0.75f, up1 = top[1] > m[1] + 0.75f;
-      ptx::rescale_o16(up0, up1, top[0], top[1], m, l, o_h);
+      if (__any_sync(k_all_lanes, up0 || up1)) {
+        if (acc_n > 0) {
+          ptx::flush_f16(o_h, o_f);
+          acc_n = 0;
+        }
+        const float alpha0 = up0 ? ptx::ex2(m[0] - top[0]) : 1.f;
+        const float alpha1 = up1 ? ptx::ex2(m[1] - top[1]) : 1.f;
+        m[0] = up0 ? top[0] : m[0];
+        m[1] = up1 ? top[1] : m[1];
+        l[0] *= alpha0;
+        l[1] *= alpha1;
+#pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+          o_f[nt][0] *= alpha0;
+          o_f[nt][1] *= alpha0;
+          o_f[nt][2] *= alpha1;
+          o_f[nt][3] *= alpha1;
+        }
+      }
       float psum0 = 0.f, psum1 = 0.f;
       const float ref0 = 7.0f - m[0], ref1 = 7.0f - m[1];
       std::uint32_t a[2][4];
@@ -391,6 +411,10 @@ attend_dec_quant_kernel(DecAttnBufs bufs, int S, std::uint8_t* __restrict__ q_ou
         ptx::mma_e4m3_f16(o_h[nt0], a[1], vb0[2], vb0[3]);
         if (np + 1 < 4) ptx::ldsm4(vb0, v0 + std::uint32_t((nt0 + 2) * 8 * k_attn_tile));
         ptx::mma_e4m3_f16(o_h[nt1], a[1], vb1[2], vb1[3]);
+      }
+      if (++acc_n == k_f16_flush_tiles) {
+        ptx::flush_f16(o_h, o_f);
+        acc_n = 0;
       }
     } else {
       constexpr float kU8Shift = 7.99435344f;
@@ -450,6 +474,9 @@ attend_dec_quant_kernel(DecAttnBufs bufs, int S, std::uint8_t* __restrict__ q_ou
     stage = (stage + 1 == kStages) ? 0 : (stage + 1);
   }
   ptx::cp_wait<0>();
+  if constexpr (IsFp8) {
+    if (acc_n > 0) ptx::flush_f16(o_h, o_f);
+  }
 
 #pragma unroll
   for (int r = 0; r < 2; ++r) {
@@ -473,8 +500,7 @@ attend_dec_quant_kernel(DecAttnBufs bufs, int S, std::uint8_t* __restrict__ q_ou
 #pragma unroll
       for (int nt = 0; nt < 8; ++nt) {
         float2 fv;
-        if constexpr (IsFp8) fv = __half22float2(*reinterpret_cast<const __half2*>(&o_h[nt][half]));
-        else fv = {o_f[nt][half * 2], o_f[nt][half * 2 + 1]};
+        fv = {o_f[nt][half * 2], o_f[nt][half * 2 + 1]};
         *reinterpret_cast<__nv_bfloat162*>(dst + nt * 8) = __floats2bfloat162_rn(fv.x * sc, fv.y * sc);
       }
     }
@@ -489,8 +515,7 @@ attend_dec_quant_kernel(DecAttnBufs bufs, int S, std::uint8_t* __restrict__ q_ou
 #pragma unroll
       for (int nt = 0; nt < 8; ++nt) {
         float2 fv;
-        if constexpr (IsFp8) fv = __half22float2(*reinterpret_cast<const __half2*>(&o_h[nt][half]));
-        else fv = {o_f[nt][half * 2], o_f[nt][half * 2 + 1]};
+        fv = {o_f[nt][half * 2], o_f[nt][half * 2 + 1]};
         epi_w[gid * 68 + nt * 8 + col_pair] = fv.x * sc;
         epi_w[gid * 68 + nt * 8 + col_pair + 1] = fv.y * sc;
       }
