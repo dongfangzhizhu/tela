@@ -141,11 +141,18 @@ RenderCli parse_args(const std::vector<std::string>& args) {
       cli.spec.refs.push_back(val);
       cli.refs.sheets.push_back({val, 0.0, 0});
     } else if (norm == "audio") {
-      const std::string val = cur.need(key, eq);
-      if (is_audio_mode_word(val)) apply_spec_field(cli.spec, "audio", ascii_lower(val), SpecPolicy::local_fs);
-      else {
-        cli.spec.refs.push_back(val);
-        cli.refs.audios.push_back(val);
+      try {
+        const AudioSpec parsed = parse_audio_spec(cur.need(key, eq));
+        if (parsed.is_mode) {
+          apply_spec_field(cli.spec, "audio", parsed.option_value, SpecPolicy::local_fs);
+        } else {
+          cli.spec.refs.push_back(parsed.path);
+          cli.refs.audios.push_back(parsed.path);
+          if (!parsed.option_value.empty())
+            apply_spec_field(cli.spec, "audio", parsed.option_value, SpecPolicy::local_fs);
+        }
+      } catch (const std::exception& e) {
+        usage(e.what());
       }
     } else if (norm == "output") {
       cli.output = cur.need(key, eq);
@@ -184,7 +191,9 @@ RenderCli parse_args(const std::vector<std::string>& args) {
   for (const fs::path& list : guide_lists) {
     std::ifstream in(list);
     if (!in) throw std::runtime_error("cannot read " + list.string());
-    for (std::string line; std::getline(in, line);) {
+    bool first_line = true;
+    for (std::string line; std::getline(in, line); first_line = false) {
+      if (first_line && line.starts_with("\xEF\xBB\xBF")) line.erase(0, 3);
       const std::string_view t = parse::trim(line);
       if (!t.empty() && t.front() != '#') cli.batch_guides.emplace_back(t);
     }
@@ -204,9 +213,13 @@ std::vector<ShotEntry> load_shots_json(const std::string& raw) {
   std::string text;
   if (!raw.empty() && raw.front() == '@') {
     text = resolve_prompt_text(raw);
+  } else if (raw.empty() || raw.front() == '[' || raw.front() == '{' ||
+             raw.find('\n') != std::string::npos || raw.find('\r') != std::string::npos ||
+             raw.find('\0') != std::string::npos) {
+    text = raw;
   } else {
     std::error_code ec;
-    text = fs::is_regular_file(fs::path(raw), ec) ? resolve_prompt_text("@" + raw) : raw;
+    text = fs::is_regular_file(path_from_utf8(raw), ec) ? resolve_prompt_text("@" + raw) : raw;
   }
   const nlohmann::json doc = nlohmann::json::parse(text);
   const nlohmann::json* arr = doc.is_array() ? &doc
@@ -263,7 +276,8 @@ void run_dry_run(const RenderCli& cli) {
     shots = load_shots_json(cli.shots);
     validate_shot_media_upfront(shots);
   } else if (cli.request.empty()) {
-    if (!cli.has_prompt || cli.spec.prompt.empty()) usage("--prompt is missing");
+    if ((!cli.has_prompt || cli.spec.prompt.empty()) && !has_prompt_source(cli.spec.options))
+      usage("--prompt is missing");
     for (const fs::path& g : cli.batch_guides) engine::check_file(g, "guide");
     validate_local_media_inputs(cli.spec);
   } else {
@@ -458,7 +472,8 @@ void run_request(const RenderCli& cli) {
 }
 
 void run_clips(const RenderCli& cli) {
-  if (!cli.has_prompt || cli.spec.prompt.empty()) usage("--prompt is missing");
+  if ((!cli.has_prompt || cli.spec.prompt.empty()) && !has_prompt_source(cli.spec.options))
+    usage("--prompt is missing");
   for (const fs::path& g : cli.batch_guides) engine::check_file(g, "guide");
   validate_local_media_inputs(cli.spec);
 
@@ -715,6 +730,10 @@ void run_shots(const RenderCli& cli) {
 namespace render {
 
 int run(const std::vector<std::string>& args) {
+  if (!args.empty() && (args[0] == "--help" || args[0] == "-h")) {
+    std::printf("sfumato tela %s (abi v%u)\n%s\n", H3_VERSION, h3_abi_version(), usage_text().c_str());
+    return 0;
+  }
   const RenderCli cli = parse_args(args);
   if (cli.dry_run) {
     run_dry_run(cli);

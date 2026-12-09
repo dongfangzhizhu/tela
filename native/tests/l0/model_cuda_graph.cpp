@@ -10,7 +10,7 @@
 #include "gpu/profile.h"
 #include "kernels/linear/linear.h"
 #include "models/h3/layout.h"
-#include "lora/ref_branch.h"
+#include "models/h3/ref_lora.h"
 #include "models/h3/dit_graph.h"
 #include "models/h3/dit.h"
 #include "models/h3/lora_policy.h"
@@ -236,6 +236,8 @@ struct SyntheticDit {
     shared.k_norm = alloc_bf16(head_dim, 0.05f, 1.0f);
     shared.adaln = alloc_bf16(std::size_t(k_adaln_rows) * curve_dim, 0.01f);
     shared.adaln_bias = alloc_f32(k_adaln_rows, 0.01f);
+    shared.base_adaln = shared.adaln;
+    shared.base_adaln_bias = shared.adaln_bias;
     for (int i = 0; i < block_count; ++i) model.weights.blocks[i] = shared;
 
     RefinerBlock rblk{};
@@ -264,17 +266,22 @@ struct SyntheticDit {
     w.has_audio = true;
     w.head.kind = HeadKind::plain;
     w.head.pdd_steps = 1;
-    w.video_patch = alloc_bf16(std::size_t(hidden) * video_in, 0.01f);
-    w.video_patch_bias = alloc_f32(hidden, 0.01f);
-    w.audio_patch = alloc_bf16(std::size_t(hidden) * audio_in, 0.01f);
-    w.audio_patch_bias = alloc_f32(hidden, 0.01f);
+    w.io.video_patch = alloc_bf16(std::size_t(hidden) * video_in, 0.01f);
+    w.io.video_patch_bias = alloc_f32(hidden, 0.01f);
+    w.io.audio_patch = alloc_bf16(std::size_t(hidden) * audio_in, 0.01f);
+    w.io.audio_patch_bias = alloc_f32(hidden, 0.01f);
     w.head_norm = alloc_bf16(hidden, 0.05f, 1.0f);
-    w.head_adaln = alloc_bf16(std::size_t(2 * hidden) * curve_dim, 0.01f);
-    w.head_adaln_bias = alloc_f32(2 * hidden, 0.01f);
+    w.io.head_adaln = alloc_bf16(std::size_t(2 * hidden) * curve_dim, 0.01f);
+    w.io.head_adaln_bias = alloc_f32(2 * hidden, 0.01f);
+    w.base_io = w.io;
     w.head.video_w = alloc_bf16(std::size_t(video_in) * hidden, 0.01f);
     w.head.video_b = alloc_f32(video_in, 0.01f);
     w.head.audio_w = alloc_bf16(std::size_t(audio_in) * hidden, 0.01f);
     w.head.audio_b = alloc_f32(audio_in, 0.01f);
+    w.head.base_video_w = w.head.video_w;
+    w.head.base_video_b = w.head.video_b;
+    w.head.base_audio_w = w.head.audio_w;
+    w.head.base_audio_b = w.head.audio_b;
     CUDA_CHECK(cudaStreamSynchronize(stream));
   }
 };
@@ -494,6 +501,51 @@ void verify_precision_parity(const gpu::Facts& facts, const char* label, linear:
               ref_cfg2_sha.substr(0, 12).c_str());
 }
 
+void verify_swiglu_quant_toggle(const gpu::Facts& facts, cudaStream_t stream) {
+  SyntheticDit dit;
+  dit.build(facts, linear::Format::int8, linear::Path::base, stream);
+  const std::vector<float> sigmas = {1.0f, 0.75f, 0.50f, 0.25f, 0.0f};
+  const Request req = make_request(16, 1, 8, 8, 8, sigmas);
+
+  plan::Settings on_eager, off_eager;
+  on_eager.cuda_graph = off_eager.cuda_graph = plan::CudaGraph::off;
+  plan::set(off_eager, "swiglu-quant", "off", block_count);
+  plan::Settings on_graph = on_eager, off_graph = off_eager;
+  on_graph.cuda_graph = off_graph.cuda_graph = plan::CudaGraph::on;
+
+  perf::state().reset();
+  prepare(dit.model, req, on_eager, 0, stream);
+  const Result on_ref = render(dit.model, req, on_eager, stream);
+  check::require(perf::state().swiglu_quant.seen && !perf::state().swiglu_quant.off,
+                 "swiglu-quant=on must run the fused SwiGLU-quant kernel on INT8");
+  perf::state().reset();
+  prepare(dit.model, req, off_eager, 0, stream);
+  const Result off_ref = render(dit.model, req, off_eager, stream);
+  const perf::Fusion& sq = perf::state().swiglu_quant;
+  const char* sq_reason = sq.reason.load();
+  check::require(sq.off && !sq.warn_off && sq_reason != nullptr && std::string(sq_reason) == "user",
+                 "swiglu-quant=off must report swiglu_quant=OFF(user) without a fallback warning");
+  check::require(result_sha256(on_ref) != result_sha256(off_ref),
+                 "swiglu-quant=off must change INT8 numerics, otherwise the graph-key check below proves nothing");
+
+  perf::state().reset();
+  prepare(dit.model, req, on_graph, 0, stream);
+  const Result on_got = render(dit.model, req, on_graph, stream);
+  check::require(result_sha256(on_got) == result_sha256(on_ref), "swiglu-quant=on graph diverged from eager");
+  for (int pass = 0; pass < 2; ++pass) {
+    perf::state().reset();
+    prepare(dit.model, req, off_graph, 0, stream);
+    const Result off_got = render(dit.model, req, off_graph, stream);
+    check::require(max_abs_diff(off_got.video, off_ref.video) == 0.0 && max_abs_diff(off_got.audio, off_ref.audio) == 0.0 &&
+                       result_sha256(off_got) == result_sha256(off_ref),
+                   "swiglu-quant=off graph pass " + std::to_string(pass) + " replayed a swiglu-quant=on graph");
+    check::require(pass == 1 || perf::state().cuda_graph.captures >= 1,
+                   "swiglu-quant=off must capture its own graph, got " + perf::state().cuda_graph_summary());
+  }
+  std::printf("swiglu-quant toggle  on_sha=%s  off_sha=%s  graph==eager  ok\n",
+              result_sha256(on_ref).substr(0, 12).c_str(), result_sha256(off_ref).substr(0, 12).c_str());
+}
+
 void verify_qkv_chunk_and_gates(const gpu::Facts& facts, cudaStream_t stream) {
   SyntheticDit dit;
   dit.build(facts, linear::Format::int8, linear::Path::base, stream);
@@ -583,7 +635,7 @@ void verify_qkv_chunk_and_gates(const gpu::Facts& facts, cudaStream_t stream) {
   {
     const std::filesystem::path lora_path = write_dummy_ref_lora();
     const Request ref_req = make_request(16, 1, 8, 8, 8, sigmas, 0.f, 0, 16);
-    dit.model.ref_lora = lora::RefBranch::open(lora_path, {block_count, hidden, ffn, heads, head_dim}, 1.0f);
+    dit.model.ref_lora = model::RefLora::open(lora_path, {block_count, hidden, ffn, heads, head_dim}, 1.0f);
     plan::Settings on_attn;
     on_attn.cuda_graph = plan::CudaGraph::on;
     perf::state().reset();
@@ -723,6 +775,7 @@ int main() {
     verify_precision_parity(facts, "int8", linear::Format::int8, linear::Path::base, stream.handle);
     verify_precision_parity(facts, "bf16", linear::Format::bf16, linear::Path::base, stream.handle);
     verify_qkv_chunk_and_gates(facts, stream.handle);
+    verify_swiglu_quant_toggle(facts, stream.handle);
     verify_horizon_basis_graph_and_hotswap(facts, stream.handle);
     if (gpu::supported(linear::Format::int4, linear::Path::w4a8, facts))
       verify_precision_parity(facts, "w4a8", linear::Format::int4, linear::Path::w4a8, stream.handle);

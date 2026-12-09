@@ -548,21 +548,22 @@ tela render \
 
 ## Flow-Matching Samplers (`--sampler`)
 
-`tela` ships 9 Flow-Matching samplers unified in one CUDA step kernel with 1-slot noise staging (`0` extra VRAM for stochastic solvers):
+`tela` ships 10 Flow-Matching samplers unified in one CUDA step kernel with 1-slot noise staging (`0` extra VRAM for stochastic solvers):
 
-| Sampler | History Slots | Stochastic | Single-Pass & `--window-blend pin` | Blended Windowing (`average` / `warmup`) | Typical Use |
-|---|---:|:---:|:---:|:---:|---|
-| `lcm` *(default)* | `0` | yes | yes | yes | 6-step distilled Pika Ref2VA LoRA |
-| `euler` | `0` | no | yes | yes | 25-step base H3, AnyFlow 2.0 4-step, LightX2V 8-step, Viggle Remake, H3-Image, FastH3 Omni |
-| `piflow` | `0` | no | yes | yes | Stanford `pi-H3 1.5` 2/4/8-step DWD & Video VAE (`--shift 12/3`) |
-| `euler_ancestral` | `0` | yes | yes | yes | Stochastic ancestral Euler; full blended windowing support |
-| `res_multistep` | `1` | no | yes | no | ComfyUI second-order exponential integrator; distilled LoRAs trained on `res_multistep` |
-| `dpmpp_2m` | `1` | no | yes | no | Deterministic second-order multistep ODE solver |
-| `dpmpp_2m_sde` | `1` | yes | yes | no | Second-order multistep SDE solver |
-| `er_sde` | `2` | yes | yes | no | Extended Reverse-Time SDE solver (strong texture & motion detail) |
-| `dpmpp_3m_sde` | `2` | yes | yes | no | Third-order multistep SDE solver |
+| Sampler | History Slots | NFE / Step | Stochastic | Single-Pass & `--window-blend pin` | Blended Windowing (`average` / `warmup`) | Typical Use |
+|---|---:|---:|:---:|:---:|:---:|---|
+| `lcm` *(default)* | `0` | `1` | yes | yes | yes | 6-step distilled Pika Ref2VA LoRA |
+| `euler` | `0` | `1` | no | yes | yes | 25-step base H3, AnyFlow 2.0 4-step, LightX2V 8-step, Viggle Remake, H3-Image, FastH3 Omni |
+| `piflow` | `0` | `1` | no | yes | yes | Stanford `pi-H3 1.5` 2/4/8-step DWD & Video VAE (`--shift 12/3`) |
+| `res_2s` | `0` | `2` *(1 on `sigma=0`)* | no | yes | yes | RES4LYF 2-stage exponential RK (`c2=0.5`); 2nd-order from step 1, all windowing modes, auto-bypasses `--step-cache tea/taylor` |
+| `euler_ancestral` | `0` | `1` | yes | yes | yes | Stochastic ancestral Euler; full blended windowing support |
+| `res_multistep` | `1` | `1` | no | yes | no | ComfyUI second-order exponential integrator; distilled LoRAs trained on `res_multistep` |
+| `dpmpp_2m` | `1` | `1` | no | yes | no | Deterministic second-order multistep ODE solver |
+| `dpmpp_2m_sde` | `1` | `1` | yes | yes | no | Second-order multistep SDE solver |
+| `er_sde` | `2` | `1` | yes | yes | no | Extended Reverse-Time SDE solver (strong texture & motion detail) |
+| `dpmpp_3m_sde` | `2` | `1` | yes | yes | no | Third-order multistep SDE solver |
 
-Multistep solvers (`history >= 1`) require `--window-blend pin` when windowing; blended windowing (`average` or `warmup`) fails fast and recommends `pin` or a 0-history sampler (`lcm`, `euler`, `piflow`, `euler_ancestral`).
+Multistep solvers (`history >= 1`) require `--window-blend pin` when windowing; blended windowing (`average` or `warmup`) fails fast and recommends `pin` or a 0-history sampler (`lcm`, `euler`, `piflow`, `res_2s`, `euler_ancestral`). `res_2s` automatically disables whole-step `--step-cache tea`/`taylor` skipping (`[tela:perf] event=multistage_step_cache_disable`).
 
 ### Official Turbo / Distiller Knots
 
@@ -591,7 +592,7 @@ Multistep solvers (`history >= 1`) require `--window-blend pin` when windowing; 
 | **Viggle Remake · NVFP4** | `--preset viggle-remake --checkpoint viggle-remake-swap-nvfp4.safetensors` | 12.83 GB Blackwell-only (`sm_120`/`sm_121`) swap/edit (`sfumato-ai/Viggle-Remake-NVFP4`); auto-selects `dit=nvfp4` |
 | **Full INT8 Oracle** | `--checkpoint Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors --quant dit=int8 --quant vae-video-dec=int8` | 21.0 GB DiT; use `minimax_h3_fl2va_pruned_int8_convrot.safetensors` for FL2VA and `pi-H3` |
 | **LoRA on INT4 · `:branch`** | `--lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch` | Runtime BF16 branch with no re-quantization; passing `--checkpoint` skips `default.txt` LoRAs automatically |
-| **LoRA on INT8 · `:fold`** | `--lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0` | `0 ms` runtime cost; pass `--lora none` only when running with zero LoRAs |
+| **LoRA on INT8 · `:fold`** | `--lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0` | `0 ms` runtime cost; pass `--lora none` only when running with zero LoRAs. Its `:branch` form on INT8 also drops the fused `quant_norm` and `swiglu_quant` kernels to `OFF(branch_lora)` — see below |
 | **LyCORIS LoKr** | `--lora adapter.safetensors:1.0:branch` | Accepts direct 2D `lokr_w1` and `lokr_w2` factors in `:branch` (runtime, including INT4) or `:fold` (INT8 or BF16 load time). Decomposed factors and `:ref` are unsupported. |
 | **Community LoRA with extra modules** | `--lora MysticXXX_MMH3-V5-ref2va.safetensors:1.0` | Modules that name no DiT linear (`audio_patch_proj`, `video_patch_proj`, `final_layer.*_out`, `blocks.N.adaln_proj.linear`) are skipped with one `tela: warning:` line per file instead of aborting, so the supported `blocks.*` / `token_refiner.*` / `condition_proj` adapters still load; a LoRA with **zero** matching tensors still fails as a wrong-architecture file |
 | **PEFT single-adapter infix** | `--lora peft_adapter.safetensors:1.0` | `.lora_A.<adapter>.weight` / `.lora_B.<adapter>.weight` (e.g. `.default`, `.task`) load directly and pair with their own adapter name, so no offline rename to `.lora_A.weight` is needed |
@@ -603,6 +604,8 @@ Multistep solvers (`history >= 1`) require `--window-blend pin` when windowing; 
 | **Blackwell NVFP4 (`sm_120`/`sm_121`)** | `--checkpoint minimax-h3-ref2va-nvfp4.safetensors` | 12.83 GB · Full-Hessian Schur-Replay GPTQ + rank-32 SVDQuant · auto-selects `dit=nvfp4` (`W4A4-FP`, max speed) on Blackwell; add `--quant attn=fp4` for micro-scaled NVFP4 Dense + Spark attention, or `--quant dit=nvfp4a8` (`W4A8-FP`, 8-bit MXFP8 activations) for higher fidelity (`25.43 dB` mean Ref2VA); passing `--quant dit=nvfp4` or `dit=nvfp4a8` on an INT8/BF16 checkpoint auto-calibrates and caches under `$TELA_CACHE/nvfp4/` |
 | **Bake Custom Folded INT4** | `tela quantize --in base_int8.safetensors --lora pika.safetensors:1.0 -o my_int4.safetensors` | ~30 s on RTX 4090; `0 ms` LoRA cost and `1.02 s` load |
 | **Bake Custom Folded NVFP4** | `tela quantize --format nvfp4 --in base_int8.safetensors --lora pika.safetensors:1.0 -o my_nvfp4.safetensors` | SmoothQuant + AWQ alpha/clip search + coupled `T=2` rank-32 BF16 SVDQuant + weighted `{6, 5, 4, 3.5}` scale search; stores `.weight`, `.weight_scale`, `.weight_scale_2`, `.smooth_scale`, `.lora_up`, and `.lora_down`; add `--hessians <dir>` for Full-Hessian Schur-Replay GPTQ or `--hadamard 16` opt-in |
+
+> **On INT8, a `:branch` LoRA also drops the fused `quant_norm` and `swiglu_quant` kernels.** The telemetry then reports `quant_norm=OFF(branch_lora)` and `swiglu_quant=OFF(branch_lora)`, while `:fold` keeps both `ON`. This is INT8-specific: with a branch LoRA on the default INT4 layout (`g=256`, `r=32`, W4A4 and W4A8) both stay `ON`, and NVFP4 reports `quant_norm=ON` with `swiglu_quant=OFF(mode)` regardless of the LoRA. `OFF` here only means the fused norm+quant and SwiGLU+quant kernels are skipped — activations are still quantized in the separate `linear::quantize()` pass, and INT4/NVFP4 always quantize activations, so only `--quant dit=bf16` runs the MLP activations unquantized. `:branch` vs `:fold` on INT8 is therefore a three-way change (LoRA placement, fused RMSNorm quant, fused SwiGLU quant); to vary only the LoRA, compare `:fold` with `--lora none`.
 
 ---
 
@@ -656,6 +659,26 @@ curl -s -X POST http://127.0.0.1:8765/free
 
 `tela serve` accepts `--crf <0..51>` and `--pix-fmt <yuv420p|yuv444p>` as server-wide `.mp4` defaults (falling back to `$TELA_CRF` / `16` and `yuv420p`), overridable per request via JSON `"crf"` and `"pix_fmt"`. A thin zero-dependency ComfyUI custom node pack talking to `/v1/*` lives in [`comfyui/`](../comfyui/README.md). `--port <n>` is shorthand for `--listen 127.0.0.1:<n>` and rejects values outside `1..65535`.
 
+### API Key Authentication (`--api-key` / `--api-key-file` / `TELA_API_KEY`)
+
+By default `tela serve` binds `127.0.0.1:8765` with no authentication. Pass `--api-key <key>`, `--api-key-file <path>`, or set `TELA_API_KEY` (used when neither flag is passed) to gate every `/v1/*` route plus `/free` and `/render`:
+
+```bash
+# Inline key, key file (keeps secrets out of ps/history), or env fallback
+tela serve --listen 0.0.0.0:8765 --api-key "s3cret"
+tela serve --listen 0.0.0.0:8765 --api-key-file /etc/tela/api.key
+TELA_API_KEY=s3cret tela serve --listen 0.0.0.0:8765
+
+# Clients may send either header form (Bearer scheme is matched case-insensitively)
+curl -s http://127.0.0.1:8765/v1/models -H "Authorization: Bearer s3cret"
+curl -s http://127.0.0.1:8765/v1/models -H "x-api-key: s3cret"
+```
+
+- Refused requests return HTTP `401` with `WWW-Authenticate: Bearer` and `{"error":{"type":"authentication_error","code":"invalid_api_key",...}}`.
+- Comparison runs in constant time and the key is never logged.
+- `/health`, `/livez`, `/readyz`, and `/metrics` remain unauthenticated for health/readiness probes.
+- `--api-key` and `--api-key-file` cannot be combined; an empty key, unreadable key file, or embedded CR/LF fails closed before binding. Binding a non-loopback `--listen` address without an API key logs a warning.
+
 ### Multi-client sharing · `X-Tela-Client`
 
 One `tela serve` can be shared by a whole LAN, so jobs are bucketed per client. Every request may carry an `X-Tela-Client: <name>` header (≤128 bytes); the video job or image artifact it creates is owned by that name, and `GET /v1/videos`, `GET /v1/videos/{id}`, `.../content`, `.../events`, `DELETE /v1/videos/{id}`, and `GET /v1/images/{id}/content` only return what the caller owns.
@@ -679,7 +702,7 @@ curl -s http://127.0.0.1:8765/v1/videos -H "X-Tela-Client: bob"     # empty
 
 - `tela render [flags]`: Run a single image, video, or `--shots @storyboard.json` render.
 - `tela refmod --ref <path>[:<size>] ... -o <name|path> [flags]`: Pre-encode one or more image, video, or audio references into a reusable RefMod `.safetensors` latent module (bare names save to `$TELA_MODELS/refmods/`).
-- `tela serve [--listen host:port | --port <1..65535>] [flags]`: Persistent HTTP/JSON server keeping weights and Qwen KV prefix cache warm.
+- `tela serve [--listen host:port | --port <1..65535>] [--api-key <key> | --api-key-file <path>] [flags]`: Persistent HTTP/JSON server keeping weights and Qwen KV prefix cache warm.
 - `tela doctor [--json]`: Inspect GPU, `sm_arch`, 6 to 24 GB residency plan, model paths, cache, and `ffmpeg`.
 - `tela quantize --in <int8.safetensors> [--format int4|nvfp4] [--act-scales <path>] [--hessians <dir>] [--hadamard none|16] [--lora <spec>] -o <out.safetensors>`: Bake a self-contained INT4 or Blackwell NVFP4 checkpoint natively in C++ and CUDA. Without `--hessians`, INT4 runs Tikhonov-damped HSVD, 10-point clip search, and Diagonal Hadamard-256 GPTQ, while NVFP4 runs SmoothQuant, AWQ, coupled `T=2` rank-32 SVDQuant, and weighted `{6, 5, 4, 3.5}` scale search. With `--hessians <dir>`, both formats run native Full-Hessian GPU FP64 Cholesky and Group-ActOrder GPTQ. Bundled `h3-act-scales.safetensors` and `h3-image-act-scales.safetensors` are selected automatically by checkpoint modality.
 
@@ -700,7 +723,7 @@ curl -s http://127.0.0.1:8765/v1/videos -H "X-Tela-Client: bob"     # empty
 | `--remake` + `> 1` guide video, `0` guides, `0` ref images/RefMods, or `--frames 1` | Viggle Remake expects `[1 guide, >= 1 sheet/RefMod]`, video output (`>= 5` frames), and an explicit `--checkpoint` | Pass one guide video and at least one `--ref` image or `--refmod` |
 | `--dwd-adapter` + `--cfg > 1.0` | `pi-H3` DWD decodes distilled `cfg=1.0` final-step hidden states directly to pixels | Use `--cfg 1.0` with `--dwd-adapter`, or omit `--dwd-adapter` for CFG renders |
 | Windowed render + `--dwd-adapter` | `pi-H3` DWD decodes single-pass latent grids directly to pixels without overlap blending | Render single-pass (omit `--window-frames`) or pass the adapter via `--lora` for Video VAE decode |
-| Blended windowing (`--window-blend average` or `warmup`) + multistep samplers (`res_multistep`, `er_sde`, `dpmpp_2m`, `dpmpp_2m_sde`, `dpmpp_3m_sde`) | Cross-window overlap averaging invalidates per-window multistep solver history | Use `--window-blend pin` or switch to a 0-history sampler (`lcm`, `euler`, `piflow`, `euler_ancestral`) |
+| Blended windowing (`--window-blend average` or `warmup`) + multistep samplers (`res_multistep`, `er_sde`, `dpmpp_2m`, `dpmpp_2m_sde`, `dpmpp_3m_sde`) | Cross-window overlap averaging invalidates per-window multistep solver history | Use `--window-blend pin` or switch to a 0-history sampler (`lcm`, `euler`, `piflow`, `res_2s`, `euler_ancestral`) |
 
 ### 2. Current `tela` Limits
 
@@ -747,7 +770,7 @@ curl -s http://127.0.0.1:8765/v1/videos -H "X-Tela-Client: bob"     # empty
 | `--width <px>`, `--height <px>` | from `--size` | Explicit width and height in pixels, multiples of 32 |
 | `--frames <N>` | auto: `1` for image ext, guide length for guided video, `73` otherwise | Frame count: `1` for stills, `17k+5` such as `73`, `124`, `209`, `243` for video |
 | `--seed <N>` | `0` | Deterministic RNG seed; `-1` picks a cryptographic random seed |
-| `--sampler <name>` | `lcm` | 9 Flow-Matching samplers: 0-history `lcm`, `euler`, `piflow`, `euler_ancestral` (all windowing modes); multistep `res_multistep`, `dpmpp_2m`, `dpmpp_2m_sde` (1-step history) and `er_sde`, `dpmpp_3m_sde` (2-step history; single-pass and `--window-blend pin` only) |
+| `--sampler <name>` | `lcm` | 10 Flow-Matching samplers: 0-history `lcm`, `euler`, `piflow`, `res_2s` (2-stage RK, 2 NFEs/step), `euler_ancestral` (all windowing modes); multistep `res_multistep`, `dpmpp_2m`, `dpmpp_2m_sde` (1-step history) and `er_sde`, `dpmpp_3m_sde` (2-step history; single-pass and `--window-blend pin` only) |
 | `--steps <N>` | schedule length | Step count for any sampler (e.g. `25` for base models, `4` for `pi-H3`, `8` for FastH3 Omni); automatically generates the shifted sigma schedule from `--shift` (preferred over hand-copied `--knots` for standard runs) |
 | `--knots <csv>` | Pika 6-step ladder | Comma-separated sigma schedule ending in `0.0`; overrides `--shift` for the **video** schedule while `--shift` still controls the `video -> audio` sigma mapping (use for custom distilled ladders like LightX2V 8-step, Viggle Remake, or legacy `pi-H3 1.0`) |
 | `--cfg <float>` | `1.0` | Classifier-free guidance scale; `>1.0` enables `--prompt-neg` |
@@ -760,7 +783,8 @@ curl -s http://127.0.0.1:8765/v1/videos -H "X-Tela-Client: bob"     # empty
 | `--capture-hessians <dir>` | off | Stream empirical `[K × K]` DiT Hessians (`< 1 GB` extra VRAM, multi-run accumulative) to `<dir>` during `tela render` |
 | `--cuda-graph <mode>` | `off` | Opt-in static-shape DiT CUDA Graph capture: `off`, `on`, or `auto` (`<= 16,384` tokens); bit-exact with eager mode |
 | `--lora <spec>` | preset default | Repeatable `file[:strength[:fold\|branch\|ref]]`; supports Diffusers `.lora_A/.lora_B`, Civitai Kohya `lora_unet_*.lora_down/.lora_up`, PEFT `.lora_A.<adapter>.weight`, and `pi-H3` adapters in Video VAE mode (auto-folds DiT overrides without DWD); adapters that name no DiT linear are skipped with one `tela: warning:` per file unless the file matches nothing at all; when neither `--checkpoint` nor `--preset` is passed, CLI `--lora` stacks onto `default.txt`'s Pika LoRA unless `--lora none` is passed first |
-| `--audio <mode\|path>` | `forced` with single guide or single audio, else `generate` | `forced`, `generate`, `none`, or path to external audio file; multiple audio refs default to `generate` and reject `forced` |
+| `--audio <mode\|path[:<start>-<end>]>` | `forced` with single guide or single audio, else `generate` | `forced`, `generate`, `none`, or path to an external audio file; multiple audio refs default to `generate` and reject `forced`. Append `:<start>-<end>` with explicit `s` or `ms` units (e.g. `--audio voice.wav:0.4s-2.8s`, `--audio voice.wav:400ms-2800ms`, or `--audio forced:0.4s-2.8s` with a guide or `--canvas <video>`) to lock only `[start, end)` sample-exact from the input track (auto-resampled to 32 kHz stereo when needed) while regenerating ambience/SFX outside the window (single-pass and windowed modes; fails fast with `generate`/`none`, `--frames 1`, or `start` past duration; pass `audio=forced` to clear a previous window in `tela serve` / `h3_set`) |
+
 | `--spark <on\|off>` | `on` via the default preset when neither `--preset` nor `--checkpoint` is given, else `off`; `min_rows = 12288` | Toggle Spark-H3 block-sparse attention (shared-memory-derived `197,632`-row ceiling supports single-pass sparse video up to `651 f` / `27.1 s`); tune with `--spark-topk`, `--spark-warmup`, `--spark-min-rows`, `--spark-tau` |
 | `--ref-tokens <spec>` | `full` | Optional reference-token pruning (reference tokens = the latent tokens of the `--ref` pictures and videos): `full` keeps all of them; `codec[:drop]` is [CodecOPSD](https://arxiv.org/abs/2611.31184), which drops redundant reference tokens chosen by an H.264 codec (motion vectors and residuals; by default at least 70% of each reference video's tokens, `drop=0.70`) and requires the CodecOPSD `:ref` LoRA ([HikariDawn/CodecOPSD-H3-Ref2VA](https://huggingface.co/HikariDawn/CodecOPSD-H3-Ref2VA)); `pcrg[:drop[:sigma]]` is training-free |
 | `--ref-mask <path>` | off | Optional foreground keep-mask video or image for reference pruning |
@@ -769,6 +793,7 @@ curl -s http://127.0.0.1:8765/v1/videos -H "X-Tela-Client: bob"     # empty
 | `--step-cache <mode>` | `off` | Opt-in step caching: `off`, `reuse`, `tea`, or `taylor`; use `--step-cache-thresh 0.30` for 25-step Euler |
 | `--vram-budget <tier>` | `auto` | Hard VRAM cap: `auto`, or `<amount>mb`/`<amount>mib` (MiB) or `<amount>gb`/`<amount>gib` (GiB) such as `6gb`, `8gb`, `12gb`, `16gb`, `7230mb`, up to `1024 GiB` |
 | `--gpu-limit <10..100[%]\|off\|auto>` | `100` (or `$TELA_GPU_LIMIT`) | Closed-loop GPU duty-cycle pacing for quieter or thermally constrained workstations |
+| `--swiglu-quant <on\|off>` | `on` | Fused SwiGLU + activation-quantize kernel in the quantized DiT MLP. `off` writes the SwiGLU activation in BF16 and quantizes it in a separate pass, for fine skin and grain texture; `[tela:perf]` reports `swiglu_quant=OFF(user)`. This changes INT8 numerics; without LoRA branches the INT4/W4A8 fused kernels are already bit-exact with the split path, so `off` there can only cost speed. |
 | `--qkv-chunk <mode>` | `auto` | Chunked QKV single-pass producer: `auto` uses `4096` above `32,768` tokens and `off` on short clips, or pass `off` or an explicit multiple of 64 |
 | `--window-frames <N>` | `0` | Temporal context window length such as `141`; `0` runs single-pass whenever VRAM allows |
 | `--window-overlap <N>` | `0` | Context window overlap frames such as `39` |
@@ -799,6 +824,7 @@ Explicit CLI flags override environment variables.
 | `TELA_GPU_LIMIT` | `100` | Default closed-loop GPU duty limit (`10..100`, `off`, or `auto`). Overridden by `--gpu-limit`. |
 | `TELA_PRELOAD_CODECS` | `off` | Set `1`, `true`, or `on` to keep Qwen3-VL and VAEs resident in host RAM when host RAM exceeds 40 GB with `--quant text=int4` (36 GB with `text=int8`) and VRAM budget exceeds 12 GB. Overridden by `--preload-codecs`. |
 | `TELA_PREVIEW_PROTO` | `auto` | Force terminal preview protocol: `auto`, `kitty`, or `ansi`. |
+| `TELA_API_KEY` | unset | Optional API key required on `tela serve` `/v1/*`, `/free`, and `/render` routes when neither `--api-key` nor `--api-key-file` is passed. |
 | `NO_COLOR` | unset | Any non-empty value disables ANSI color and Kitty Graphics, falling back to 7-bit monochrome ASCII. |
 | `TERM`, `TERM_PROGRAM`, `KITTY_WINDOW_ID`, `TMUX`, `STY` | OS terminal | Terminal capability probes used by `--preview auto` and Kitty Graphics detection. |
 | `TMPDIR` | OS temp dir | Temp directory for transient CodecOPSD MP4 motion-vector extraction. |

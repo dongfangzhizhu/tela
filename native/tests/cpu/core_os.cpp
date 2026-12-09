@@ -382,9 +382,9 @@ void test_read_cached_and_atomic_replace() {
   require(mf.prefers_cached_read(), "prefers_cached_read enabled on Win32 and Linux");
 #endif
 #if defined(__linux__)
-  if (!os::prefers_nvme_spill(mf.size()) && os::host_mem_available_bytes() > (std::size_t(8) << 30)) {
+  if (!os::prefers_nvme_spill() && os::host_mem_available_bytes() > (std::size_t(8) << 30)) {
     require(mf.prefers_cached_read_cold(), "small file prefers_cached_read_cold on Linux with RAM headroom");
-  } else if (os::prefers_nvme_spill(mf.size())) {
+  } else if (os::prefers_nvme_spill()) {
     require(!mf.prefers_cached_read_cold(), "tight host disables prefers_cached_read_cold");
   }
   {
@@ -407,7 +407,15 @@ void test_read_cached_and_atomic_replace() {
   fs::remove(tmp, ec);
 }
 
-void test_paths_env_tty() {
+void test_paths_env_tty(int argc, char** argv) {
+  os::init_console_utf8();
+  const std::vector<std::string> cli_args = os::command_line_args(argc, argv);
+  require(!cli_args.empty() && !cli_args[0].empty(), "command_line_args returns non-empty argv[0]");
+  if (!os::k_is_windows) {
+    require(cli_args.size() == static_cast<std::size_t>(argc), "command_line_args preserves POSIX argc");
+    require(os::command_line_args(0, nullptr).empty(), "command_line_args(0, nullptr) is empty on POSIX");
+  }
+
   const fs::path exe_dir = os::executable_dir();
   require(!exe_dir.empty() && fs::is_directory(exe_dir), "executable_dir is an existing directory");
 
@@ -465,7 +473,7 @@ void test_subprocess() {
 }
 
 void test_argv_utf8(int argc, char** argv) {
-  const std::vector<std::string> args = os::argv_utf8(argc, argv);
+  const std::vector<std::string> args = os::command_line_args(argc, argv);
   require(args.size() == static_cast<std::size_t>(argc),
           "argv_utf8 keeps argc: expected " + std::to_string(argc) + ", got " + std::to_string(args.size()));
   require(!args.empty() && !args.front().empty(), "argv_utf8 keeps argv[0]");
@@ -672,7 +680,7 @@ void test_ring_pin_budget() {
 
 int main(int argc, char** argv) {
   if (argc > 2 && std::string_view(argv[1]) == "--argv-probe") {
-    const std::vector<std::string> args = os::argv_utf8(argc, argv);
+    const std::vector<std::string> args = os::command_line_args(argc, argv);
     if (args.size() > 2) std::fwrite(args[2].data(), 1, args[2].size(), stdout);
     std::fflush(stdout);
     return 0;
@@ -692,7 +700,7 @@ int main(int argc, char** argv) {
     test_host_memory();
     test_reserved_host_va();
     test_read_cached_and_atomic_replace();
-    test_paths_env_tty();
+    test_paths_env_tty(argc, argv);
     test_subprocess();
     test_argv_utf8(argc, argv);
     test_async_prefaulter();

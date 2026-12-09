@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
+#include <limits>
 #include <numbers>
 #include <span>
 #include <stdexcept>
@@ -552,6 +554,14 @@ void init_request_noise(model::Request& r, const Encoded& e, const Geometry& g, 
   const std::size_t audio_floats = std::size_t(audio_in) * audio_streams * r.audio_t;
   r.shift_video = settings.shift_video, r.shift_audio = settings.shift_audio;
   r.audio_scale = settings.shift_video / settings.shift_audio;
+  if (settings.has_audio_window()) {
+    if (eff_audio != AudioMode::forced)
+      fail("pack: --audio window requires forced audio (--audio <path>:START-END or --audio forced:START-END)");
+    const double output_duration_ms = double(g.frames) * 1000.0 / 24.0;
+    if (double(settings.audio_window.start_ms) >= output_duration_ms)
+      fail("pack: --audio window start (" + std::to_string(settings.audio_window.start_ms) +
+           " ms) is at or past output duration (" + std::to_string(int(std::floor(output_duration_ms))) + " ms)");
+  }
 
   r.noise_video = normal(video_floats, seed, noise_video_stream);
   if (!e.canvas.empty()) {
@@ -565,7 +575,17 @@ void init_request_noise(model::Request& r, const Encoded& e, const Geometry& g, 
     if (eff_audio == AudioMode::forced) {
       r.clean_audio = e.sound.target.latent;
       for (float& value : r.clean_audio) value *= r.audio_scale;
-      r.mask_audio.assign(audio_floats, 0.f);
+      if (settings.has_audio_window()) {
+        constexpr double k_audio_ms_per_step = 1000.0 / 40.0;
+        r.mask_audio.assign(audio_floats, 1.f);
+        const int s0 = std::clamp(int(std::llround(settings.audio_window.start_ms / k_audio_ms_per_step)), 0, r.audio_t);
+        const int s1 = std::clamp(int(std::llround(settings.audio_window.end_ms / k_audio_ms_per_step)), 0, r.audio_t);
+        const int lanes = audio_in * audio_streams;
+        for (int c = 0; c < lanes; ++c)
+          std::fill_n(r.mask_audio.begin() + std::size_t(c) * r.audio_t + s0, std::max(0, s1 - s0), 0.f);
+      } else {
+        r.mask_audio.assign(audio_floats, 0.f);
+      }
     } else {
       r.clean_audio.assign(audio_floats, 0.f);
       r.mask_audio.clear();
@@ -890,10 +910,13 @@ PackedWindow pack_single_window(const PreparedInputs& p, const Encoded& e, std::
 
 WindowTokenEstimate estimate_window_tokens(const Geometry& g, std::span<const RefModBlock> refmods, int win_t) {
   const int vh = g.height / k_latent_pixels, vw = g.width / k_latent_pixels;
-  const int frame_tokens = (vh / patch) * (vw / patch);
-  const int audio_t = (g.video_t > 0 && g.audio_t > 0)
-                          ? std::max(1, (g.audio_t * win_t + g.video_t - 1) / g.video_t)
-                          : g.audio_t;
+  const std::size_t frame_tokens = std::size_t(vh / patch) * std::size_t(vw / patch);
+  int audio_t = g.audio_t;
+  if (g.video_t > 0 && g.audio_t > 0) {
+    const std::int64_t ticks = (std::int64_t(g.audio_t) * win_t + g.video_t - 1) / g.video_t;
+    if (ticks > std::numeric_limits<int>::max()) fail("window audio tick count exceeds maximum supported value");
+    audio_t = int(std::max<std::int64_t>(1, ticks));
+  }
   std::size_t ref_video_tokens = 0;
   for (const GuideGeometry& gg : g.guides) {
     const int guide_t = std::min(win_t, latent_frames(gg.frames));
@@ -923,13 +946,13 @@ WindowTokenEstimate estimate_window_tokens(const Geometry& g, std::span<const Re
       max_win_kfs = std::max(max_win_kfs, int(j - i));
     }
   }
-  const int ref_aud_rows = g.total_ref_audio_t() * audio_streams;
+  const std::size_t ref_aud_rows = std::size_t(g.total_ref_audio_t()) * audio_streams;
   const std::size_t media = std::size_t(win_t) * frame_tokens + std::size_t(audio_t) * audio_streams +
                             ref_img_tokens + ref_video_tokens + refmod_tokens +
-                            std::size_t(max_win_kfs) * frame_tokens + std::size_t(ref_aud_rows);
+                            std::size_t(max_win_kfs) * frame_tokens + ref_aud_rows;
   const std::size_t floats = std::size_t(latent_channels) * win_t * vh * vw +
                              std::size_t(audio_t) * audio_in * audio_streams;
-  return {int(media), int(ref_video_tokens), audio_t, floats};
+  return {media, ref_video_tokens, audio_t, floats};
 }
 
 WindowPlan plan_windows(int total_video_t, int total_audio_t, int total_ref_audio_t,
@@ -1061,6 +1084,25 @@ void check_render_compat(const Geometry& g, const WindowPlan& wplan, const Rende
                : "the render needs the clip's sound (forced audio); pass --audio generate or --audio none for silent inputs");
     }
   }
+  if (c.audio_window.active()) {
+    if (g.audio_t <= 0)
+      fail("--audio window requires video generation with audio (--frames >= 5)");
+    if (c.audio_mode != AudioMode::forced)
+      fail("--audio window requires forced audio (--audio <path>:START-END or --audio forced:START-END)");
+    if (g.is_remake && !g.has_any_audio())
+      fail("--audio window requires a guide video with audio in --remake mode");
+    const double output_duration_ms = double(g.frames) * 1000.0 / 24.0;
+    if (double(c.audio_window.start_ms) >= output_duration_ms)
+      fail("--audio window start (" + std::to_string(c.audio_window.start_ms) + " ms) is at or past output duration (" +
+           std::to_string(int(std::floor(output_duration_ms))) + " ms)");
+    const int src_samples_32k = g.forced_audio().samples;
+    if (src_samples_32k > 0) {
+      const double src_duration_ms = double(src_samples_32k) * 1000.0 / 32000.0;
+      if (double(c.audio_window.start_ms) >= src_duration_ms)
+        fail("--audio window start (" + std::to_string(c.audio_window.start_ms) +
+             " ms) is at or past input audio duration (" + std::to_string(int(std::floor(src_duration_ms))) + " ms)");
+    }
+  }
   if (!wplan.is_windowed()) return;
   if (c.has_dwd_adapter)
     fail("sampler: render_windowed does not support --dwd-adapter; disable --dwd-adapter or increase --window-frames");
@@ -1075,7 +1117,7 @@ void check_render_compat(const Geometry& g, const WindowPlan& wplan, const Rende
     const WindowSchedule ws = resolve_window_schedule(c.window_blend, steps, g.has_guides());
     if (ws.seq_steps < steps)
       fail("sampler: " + std::string(parse::name_of(model::sampler_names, c.sampler)) +
-           " is not supported with blended windowing; use --window-blend pin or a 0-history sampler (lcm, euler, euler_ancestral)");
+           " is not supported with blended windowing; use --window-blend pin or a 0-history sampler (lcm, euler, piflow, res_2s, euler_ancestral)");
   }
 }
 

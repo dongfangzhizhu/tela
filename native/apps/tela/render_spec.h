@@ -106,7 +106,7 @@ struct MediaResolver {
   std::atomic<std::uint64_t>* seq = nullptr;
   bool allow_local_paths = false;
 
-  std::string resolve_prompt(std::string_view param, std::string_view value) const;
+  std::string resolve_prompt(std::string_view param, std::string_view value, bool strict_at_reject = false) const;
   std::string resolve_media(std::string_view param, std::string_view value, std::string_view fallback_ext = ".png") const;
   std::string materialize_upload(std::string_view param, std::string_view bytes, std::string_view filename,
                                  std::string_view content_type, std::string_view fallback_ext = ".png") const;
@@ -137,13 +137,23 @@ inline bool read_integer(std::string_view text, T& out) {
 
 std::uint64_t random_seed();
 std::int64_t unix_now() noexcept;
+inline std::filesystem::path path_from_utf8(std::string_view s) {
+  return std::filesystem::path(std::u8string_view(reinterpret_cast<const char8_t*>(s.data()), s.size()));
+}
+struct AudioSpec {
+  bool is_mode = false;
+  std::string path;
+  std::string option_value;
+};
+
 bool is_audio_mode_word(std::string_view value);
+AudioSpec parse_audio_spec(std::string_view raw);
 std::optional<SizeSpec> parse_size(std::string_view text);
 std::optional<RefKind> classify_media_ext(std::string_view ext) noexcept;
 ParsedRef parse_ref_spec(const std::string& spec);
 void apply_size_spec(const std::string& value, int& width, int& height, std::vector<std::string>& options,
                      const char* label = "--size");
-std::string resolve_prompt_text(const std::string& value);
+std::string resolve_prompt_text(const std::string& value, std::string_view param = "prompt");
 bool is_image_output_ext(const std::filesystem::path& path);
 bool serves_preloaded_codecs(const std::vector<std::string>& engine_options);
 void write_output_media(const h3_outputs& outputs, const std::filesystem::path& path,
@@ -163,6 +173,7 @@ void check_refs_exist(const RefBundle& refs, const std::string& prefix = {});
 
 const engine::OptionDef* find_known_option(std::string_view normalized_key, const engine::Family* family = nullptr) noexcept;
 const engine::OptionDef* find_known_role(engine::OptionRole role, const engine::Family* family = nullptr) noexcept;
+bool has_prompt_source(std::span<const std::string> opts, const engine::Family* family = nullptr) noexcept;
 bool has_option_key(std::span<const std::string> opts, std::string_view key);
 std::string find_option_value(std::span<const std::string> opts, std::string_view key);
 

@@ -32,6 +32,10 @@ irm https://raw.githubusercontent.com/sfumato-ai/tela/main/install.ps1 | iex
 
 Installs the portable `sm_86`/`sm_89`/`sm_120` release fatbin and runs `tela doctor`. Override with `TELA_VERSION` or `TELA_INSTALL_DIR`. See [Getting Started](#getting-started) for manual archives and ARM64 / DGX Spark source builds.
 
+> [!IMPORTANT]
+> **Commercial & Enterprise Licensing (`BUSL-1.1`):** Free for personal, academic, evaluation, and commercial use under **$1M** in revenue/funding. Using `tela` in production at **>= $1M**, offering a **hosted inference API**, or need **custom CUDA / Blackwell kernels**?
+> **[Book a 15-min licensing call](https://calendly.com/lorenzo-padoan-scrapegraphai/sfumato-ai-license)** · **[enterprise@scrapegraphai.com](mailto:enterprise@scrapegraphai.com)** · [Enterprise Licensing](ENTERPRISE.md) · [BUSL-1.1](LICENSE)
+
 ---
 
 ## About
@@ -217,7 +221,7 @@ Opt-in [CodecOPSD](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob
 
 Repeat `--ref video1.mp4 --ref video2.mp4` to fuse up to 16 reference videos in one `Ref2VA` render, with optional per-video `:Xmp` sizing and `<Picture 1..N>` character sheets. Multi-video renders default to `--audio generate` and bind each clip's soundtrack as `<Audio 1..J>`, combining multiple speakers, languages, and motions in one pass.
 
-Repeat standalone audio refs like `--ref voice1.wav --ref voice2.wav` up to 16 tracks to bind discrete speaker voices as `<Audio 1..N>` in CLI order. Multi-audio renders auto-switch to `--audio generate` for two or more tracks and compose cleanly with `--window-blend warmup:4:5`: see the [two-speaker 107 f clip](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/prs/pr119/pr119_multi_audio_107f.mp4) and [windowed warmup 124 f clip](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/prs/pr119/pr119_windowed_warmup_124f.mp4).
+Repeat standalone audio refs like `--ref voice1.wav --ref voice2.wav` up to 16 tracks to bind discrete speaker voices as `<Audio 1..N>` in CLI order. Multi-audio renders auto-switch to `--audio generate` for two or more tracks and compose cleanly with `--window-blend warmup:4:5`: see the [two-speaker 107 f clip](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/prs/pr119/pr119_multi_audio_107f.mp4) and [windowed warmup 124 f clip](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/prs/pr119/pr119_windowed_warmup_124f.mp4). For partial dialogue locks (ComfyUI `MiniMaxH3DialogueAudioLock` parity), append `:<start>-<end>` with explicit `s` or `ms` units directly to `--audio` (e.g. `--audio voice.wav:0.4s-2.8s` or `--audio forced:400ms-2800ms` with a guide/`--canvas` video) to keep the recorded line sample-exact inside the window while regenerating ambience and SFX around it.
 
 | `<Video 1>` | `<Video 2>` | Output · Click for MP4 With Audio |
 |:---:|:---:|:---:|
@@ -453,7 +457,7 @@ tela render --checkpoint minimax-h3-ref2va-int4.safetensors --quant dit=w4a8 --s
 
 ### 11 · Flow-Matching Samplers (`--sampler`)
 
-`tela` ships 9 Flow-Matching samplers unified in [`models/common/sampler.cu`](native/src/models/common/sampler.cu): `lcm`, `euler`, `piflow`, `res_multistep`, `er_sde`, `euler_ancestral`, `dpmpp_2m`, `dpmpp_2m_sde`, and `dpmpp_3m_sde`. All 6 Cara UGC clips below ran on RTX 4090 at `736×1312` and 22 frames with `dit=int8`, Pika 6-step `:fold`, and `seed 42`, finishing at the same `5.1 s` DiT time.
+`tela` ships 10 Flow-Matching samplers unified in [`models/common/sampler.cu`](native/src/models/common/sampler.cu): `lcm`, `euler`, `piflow`, `res_multistep`, `res_2s`, `er_sde`, `euler_ancestral`, `dpmpp_2m`, `dpmpp_2m_sde`, and `dpmpp_3m_sde`. All 6 Cara UGC clips below ran on RTX 4090 at `736×1312` and 22 frames with `dit=int8`, Pika 6-step `:fold`, and `seed 42`, finishing at the same `5.1 s` DiT time.
 
 | `euler` | `er_sde` | `euler_ancestral` | `dpmpp_2m` | `dpmpp_2m_sde` | `dpmpp_3m_sde` |
 |:---:|:---:|:---:|:---:|:---:|:---:|
@@ -648,6 +652,33 @@ curl -s "http://127.0.0.1:8765/v1/videos/$JOB_ID/content" -o out.mp4
 ```
 
 For the full `/v1/*` API (`/v1/models`, `/v1/images/edits`, `/free`), see [`docs/cli.md`](docs/cli.md#persistent-server--tela-serve). For zero-dependency ComfyUI nodes talking to `tela serve`, see [`comfyui/README.md`](comfyui/README.md).
+
+#### API Key Authentication (`--api-key`)
+
+`tela serve` is unauthenticated by default on `127.0.0.1`. When binding a non-loopback `--listen` address (or whenever you want access control), pass `--api-key`, `--api-key-file`, or `TELA_API_KEY` to require a key on every `/v1/*` route (as well as `/free` and `/render`):
+
+```bash
+# Key on the command line
+tela serve --listen 0.0.0.0:8765 --api-key "s3cret"
+
+# Or from a file (keeps the key out of shell history and the process list)
+tela serve --listen 0.0.0.0:8765 --api-key-file /etc/tela/api.key
+
+# Or from the environment when neither flag is passed
+TELA_API_KEY=s3cret tela serve --listen 0.0.0.0:8765
+```
+
+Both `Authorization: Bearer <key>` (case-insensitive scheme) and `x-api-key: <key>` headers are accepted:
+
+```bash
+curl -s http://127.0.0.1:8765/v1/models -H "Authorization: Bearer s3cret"
+curl -s http://127.0.0.1:8765/v1/models -H "x-api-key: s3cret"
+```
+
+- Missing or invalid keys return HTTP `401` with `WWW-Authenticate: Bearer` and an OpenAI-format JSON error body (`"type": "authentication_error"`).
+- Keys are compared in constant time and are never written to logs.
+- `/health`, `/livez`, `/readyz`, and `/metrics` remain open for orchestrator probes; binding a non-loopback host without a key logs a startup warning.
+- `--api-key` and `--api-key-file` are mutually exclusive, and an empty key or embedded newline fails closed at startup.
 
 #### Official Turbo / Distiller Knots
 

@@ -17,6 +17,8 @@
 #include <condition_variable>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <mutex>
 #include <set>
 #include <string>
@@ -190,10 +192,15 @@ void test_option_schema_completeness() {
         require(def.http == engine::HttpPolicy::upload_only,
                 "family media_input must be upload_only: " + std::string(def.key));
     }
-    require(engine::find_option_by_role(engine::OptionRole::first_frame, &fam) != nullptr, "first_frame role present");
-    require(engine::find_option_by_role(engine::OptionRole::last_frame, &fam) != nullptr, "last_frame role present");
-    require(engine::find_option_by_role(engine::OptionRole::edit_canvas, &fam) != nullptr, "edit_canvas role present");
-    require(engine::find_option_by_role(engine::OptionRole::edit_mask, &fam) != nullptr, "edit_mask role present");
+    if (std::string_view(fam.name) == "h3") {
+      require(engine::find_option_by_role(engine::OptionRole::first_frame, &fam) != nullptr, "first_frame role present");
+      require(engine::find_option_by_role(engine::OptionRole::last_frame, &fam) != nullptr, "last_frame role present");
+      require(engine::find_option_by_role(engine::OptionRole::edit_canvas, &fam) != nullptr, "edit_canvas role present");
+      require(engine::find_option_by_role(engine::OptionRole::edit_mask, &fam) != nullptr, "edit_mask role present");
+    } else if (std::string_view(fam.name) == "vidu_s3") {
+      require(engine::find_option_by_role(engine::OptionRole::prompt_source, &fam) != nullptr,
+              "vidu_s3 prompt_source role present");
+    }
   }
 
   TempDir tmp("tela_schema_policy");
@@ -245,6 +252,72 @@ void test_option_schema_completeness() {
   require(has(eff_other, "vram-budget=12gb") && has(eff_other, "steps=20") && !has(eff_other, "spark=on") &&
               !has(eff_other, "quant=vae-video-dec=int8"),
           "family isolation strips H3 startup options on different family");
+}
+
+void test_canvas_upload_suffix() {
+  const TempDir tmp("tela_canvas_suffix");
+  cli::ScopedTempFiles temps;
+  const cli::MediaResolver resolver{cli::SpecPolicy::http_upload, tmp.dir, &temps};
+  const std::string uri = "data:application/x-safetensors;base64,YQ==";
+  for (const char* filename : {"clip.safetensors", "clip.SAFETENSORS"})
+    require(fs::path(resolver.materialize_upload("canvas", "a", filename, "application/octet-stream")).extension() ==
+                ".safetensors", "canvas filename selects safetensors");
+  for (const std::string& typed : {uri, std::string("data:Application/Vnd.Safetensors;version=1;base64,YQ==")})
+    require(fs::path(resolver.resolve_media("canvas", typed)).extension() == ".safetensors", "canvas MIME selects safetensors");
+  require(fs::path(resolver.resolve_media("canvas", "data:application/octet-stream;base64,YQ==")).extension() == ".png",
+          "untyped canvas retains image fallback");
+  for (const char* param : {"image", "ref", "mask", "input_reference"}) {
+    require(fs::path(resolver.materialize_upload(param, "a", "clip.safetensors", "application/x-safetensors")).extension() ==
+                ".png", "latent filename is scoped to canvas");
+    require(fs::path(resolver.resolve_media(param, uri)).extension() == ".png", "latent MIME is scoped to canvas");
+  }
+}
+
+void test_canvas_upload_preflight() {
+  const TempDir tmp("tela_canvas_preflight");
+  const fs::path path = tmp.dir / "still.safetensors";
+  const std::vector<float> values(model::latent_channels * 2 * 2, -0.25f);
+  const auto bytes = std::as_bytes(std::span(values));
+  const std::pair<std::string, TensorView> tensor{"video", {Dtype::f32, {model::latent_channels, 1, 2, 2},
+                                                            bytes.data(), bytes.size()}};
+  write_safetensors(path, std::span(&tensor, 1));
+  std::ifstream file(path, std::ios::binary);
+  const std::string payload((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+  std::atomic<int> renders{0};
+  cli::RenderBackend backend;
+  backend.work_dir = tmp.dir / "work";
+  backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn&) -> cli::RenderResult {
+    ++renders;
+    const fs::path uploaded = cli::find_option_value(spec.options, "canvas");
+    require(uploaded.extension() == ".safetensors" && read_as<float>(Safetensors(uploaded), "video") == values,
+            "backend receives the uploaded latent canvas");
+    write_bytes(spec.out, "image");
+    return {.out = spec.out};
+  };
+  cli::HttpServer server(std::move(backend), "127.0.0.1", 0);
+  server.start();
+  httplib::Client client("127.0.0.1", server.port());
+  const httplib::UploadFormDataItems parts{{"prompt", "edit", {}, {}}, {"image", "rgb", "ref.png", "image/png"},
+                                            {"canvas", payload, "clip.SAFETENSORS", "application/octet-stream"}};
+  const auto multipart = client.Post("/v1/images/edits", parts);
+  require(multipart && multipart->status == 200, "multipart canvas reaches the backend");
+
+  nlohmann::json options = {"canvas=data:application/x-safetensors;base64," + cli::base64::encode(payload)};
+  const auto post_options = [&] {
+    return client.Post("/v1/images/generations", nlohmann::json{{"prompt", "edit"}, {"options", options}}.dump(),
+                       "application/json");
+  };
+  const auto json = post_options();
+  require(json && json->status == 200, "options canvas reaches the backend");
+  options.push_back("mask=data:image/png;base64,YQ==");
+  const auto bad = post_options();
+  require(bad && bad->status == 400 && renders.load() == 2, "masked latent fails before render");
+  const auto error = nlohmann::json::parse(bad->body).at("error");
+  require(error.at("param") == "mask" && error.at("code") == "invalid_value", "preflight identifies the mask");
+  options = {"canvas=data:image/png,invalid"};
+  const auto malformed = post_options();
+  require(malformed && malformed->status == 400 && nlohmann::json::parse(malformed->body)["error"]["param"] == "options",
+          "malformed nested canvas retains the options error parameter");
 }
 
 void test_openai_error_envelope_and_wire_http() {
@@ -457,11 +530,15 @@ void test_openai_images_generations_and_edits() {
       "--" + mp_boundary + "\r\nContent-Disposition: form-data; filename=\"a.png\"; name=\"image[]\"\r\nContent-Type: image/png\r\n\r\n" +
       fake_png + "\r\n--" + mp_boundary +
       "\r\nContent-Disposition: form-data; filename=\"b.png\"; name=\"image[]\"\r\nContent-Type: image/png\r\n\r\n" +
-      fake_png + "\r\n--" + mp_boundary + "\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nblend two\r\n--" +
+      fake_png + "\r\n--" + mp_boundary +
+      "\r\nContent-Disposition: form-data; name=\"partial_images\"\r\n\r\n0\r\n--" + mp_boundary +
+      "\r\nContent-Disposition: form-data; name=\"input_fidelity\"\r\n\r\nhigh\r\n--" + mp_boundary +
+      "\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nblend two\r\n--" +
       mp_boundary + "--\r\n";
   const auto r_mp_multi = cli_http.Post("/v1/images/edits", mp_multi_body, "multipart/form-data; boundary=" + mp_boundary);
   require(r_mp_multi && r_mp_multi->status == 200 && last_spec.refs.size() == 2,
-          "multipart image[] with filename-before-name parses both uploads");
+          "multipart image[] + partial_images + input_fidelity must return 200: " +
+              (r_mp_multi ? r_mp_multi->body : std::string("null")));
   for (const std::string& p : last_spec.refs) require(!fs::exists(p), "multipart temp cleaned up");
 
   require(has_ffmpeg(), "ffmpeg required on PATH for RGBA mask test");
@@ -957,6 +1034,8 @@ void test_prod_lifecycle_and_tsan_concurrency() {
 
 int main() {
   return check::run("engine_serve", [] {
+    test_canvas_upload_suffix();
+    test_canvas_upload_preflight();
     test_option_schema_completeness();
     test_openai_error_envelope_and_wire_http();
     test_openai_images_generations_and_edits();

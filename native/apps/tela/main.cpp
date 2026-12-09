@@ -9,20 +9,11 @@
 #include <string>
 #include <vector>
 
-namespace h3::cli {
-
-
-}
-
 int main(int argc, char** argv) {
+  h3::os::init_console_utf8();
   h3::cli::install_cli_signal_handlers();
   try {
-    std::vector<std::string> args;
-    try {
-      args = h3::os::argv_utf8(argc, argv);
-    } catch (...) {
-      args.assign(argv, argv + argc);
-    }
+    const std::vector<std::string> args = h3::os::command_line_args(argc, argv);
     if (args.size() < 2) h3::cli::usage("the command is `render`, `refmod`, `serve`, `doctor`, or `quantize`");
     const std::string& cmd = args[1];
     if (cmd == "--version" || cmd == "-V" || cmd == "version") {

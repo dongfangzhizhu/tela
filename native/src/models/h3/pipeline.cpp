@@ -11,13 +11,13 @@
 #include "engine/media.h"
 #include "engine/options.h"
 #include "lora/lora.h"
-#include "lora/ref_branch.h"
 #include "models/common/sampler.h"
 #include "models/common/vram.h"
 #include "models/h3/dit_graph.h"
 #include "models/h3/dwd_head.h"
 #include "models/h3/hessian_h3.h"
 #include "models/h3/lora_policy.h"
+#include "models/h3/ref_lora.h"
 #include "models/h3/refmod.h"
 #include "models/h3/request.h"
 #include "models/h3/video_vae.h"
@@ -49,7 +49,6 @@ using models::h3::ConfigurePlan;
 using models::h3::ConfigureSnapshot;
 using models::h3::ProgressRelay;
 using models::h3::RenderState;
-using models::h3::ScopeGuard;
 using models::h3::WeightAction;
 using models::h3::since_ms;
 
@@ -59,7 +58,7 @@ struct ConfigureStage {
   std::string next_gpu_name;
   std::optional<plan::Resources> next_plan;
   std::optional<lora::Stack> lora_stack;
-  std::optional<std::unique_ptr<lora::RefBranch>> next_ref_lora;
+  std::optional<std::unique_ptr<model::RefLora>> next_ref_lora;
   std::optional<std::unique_ptr<engine::Codecs>> next_codecs;
   std::optional<engine::Cache> next_cache;
 };
@@ -267,12 +266,12 @@ model::CalibrateProgress make_calibrate_cb(h3_progress_fn fn, void* ctx, int cc,
   };
 }
 
-std::unique_ptr<lora::RefBranch> open_ref_lora(const model::Options& options) {
+std::unique_ptr<model::RefLora> open_ref_lora(const model::Options& options) {
   if (options.codec_opsd.lora.empty()) return nullptr;
   engine::check_file(options.codec_opsd.lora, "Ref LoRA");
-  auto ref = lora::RefBranch::open(options.codec_opsd.lora,
-                                   {model::block_count, model::hidden, model::ffn, model::heads, model::head_dim},
-                                   options.codec_opsd.lora_strength);
+  auto ref = model::RefLora::open(options.codec_opsd.lora,
+                                  {model::block_count, model::hidden, model::ffn, model::heads, model::head_dim},
+                                  options.codec_opsd.lora_strength);
   log("codec_opsd", std::format("ref_lora={} pinned_mib={:.1f}", options.codec_opsd.lora.filename().string(),
                                 double(ref->host_bytes()) / (1024.0 * 1024.0)));
   return ref;
@@ -284,7 +283,7 @@ void clear_model_state(model::Model& model, bool release_va) noexcept {
   else plan::release_caches(model.plan);
   model.arena.release();
   if (release_va) model.branch_heap.release_va(), model.heap.release_va();
-  else model.branch_heap.reset(), model.heap.reset();
+  else model.branch_heap.reset_nothrow(), model.heap.reset_nothrow();
   model.ref_lora.reset(), model.refiner_pinned.reset();
   model.stream_pieces = {}, model.weights = {}, model.buffers = {}, model.resident_blocks = 0;
 }
@@ -305,6 +304,34 @@ std::unique_ptr<engine::Codecs> make_codecs(const model::Options& opts, bool pre
   engine::CodecPaths paths = model::make_codec_paths(opts);
   paths.is_preload_codecs = preload;
   return std::make_unique<engine::Codecs>(paths);
+}
+
+void warn_multistage_sampler_compat(const model::Options& opts, const model::Weights& weights) {
+  if (model::stage_count(opts.pack.sampler) <= 1) return;
+  const std::string_view name = parse::name_of(model::sampler_names, opts.pack.sampler);
+  if (weights.head.kind != model::HeadKind::plain) {
+    const char* head_label = weights.head.kind == model::HeadKind::pdd ? "PDD" : "AnyFlow 2.0 / horizon-basis";
+    write_text(std::format(
+        "tela: warning: --sampler {} is a 2-stage RK solver (2 NFEs/step) paired with a single-stage {} head; "
+        "prefer --sampler euler or --sampler lcm unless explicitly testing.",
+        name, head_label));
+    return;
+  }
+  static constexpr std::string_view k_single_stage_tags[] = {"turbo", "distill", "piflow", "pi_flow", "pi-flow",
+                                                             "anyflow", "lcm"};
+  for (const lora::File& lf : opts.loras) {
+    if (lf.strength == 0.f) continue;
+    const std::string fname = parse::ascii_lower(lf.path.filename().string());
+    for (const std::string_view tag : k_single_stage_tags) {
+      if (fname.find(tag) != std::string::npos) {
+        write_text(std::format(
+            "tela: warning: --sampler {} is a 2-stage RK solver (2 NFEs/step) paired with single-stage distilled/turbo "
+            "LoRA {}; prefer --sampler euler or --sampler lcm unless explicitly testing.",
+            name, lf.path.filename().string()));
+        return;
+      }
+    }
+  }
 }
 
 void log_head_config(const ConfigurePlan& plan, const model::Options& opts, const model::Weights& weights) {
@@ -419,7 +446,8 @@ class H3Pipeline final : public engine::Pipeline {
                     : std::vector<lora::File>{};
     const fs::path next_overlay = model::resolve_adapter_overlay(next);
     check_files(next);
-    model::validate_head_compat(next.checkpoint, next_eff, next.dwd_adapter, next_overlay);
+    const Safetensors ckpt_probe(next.checkpoint);
+    model::validate_head_compat(ckpt_probe, next.checkpoint, next_eff, next.dwd_adapter, next_overlay);
 
     const ConfigurePlan plan = plan_configure(next, profile.precision, cur_eff, next_eff);
     next.image_vae = plan.effective_image_vae;
@@ -429,7 +457,7 @@ class H3Pipeline final : public engine::Pipeline {
                          .next_gpu_name = gpu::device_name(next_device)};
     if (plan.reopen_plan) stage.next_plan.emplace(plan::open(effective_attention(stage.next_options)));
     if (plan.weights != WeightAction::keep)
-      stage.lora_stack.emplace(lora::open(next_eff, model::linears(), model::lora_policy()));
+      stage.lora_stack.emplace(lora::open(next_eff, model::linears_for(ckpt_probe).all, model::lora_policy()));
     if (plan.reload_ref_lora) stage.next_ref_lora.emplace(open_ref_lora(stage.next_options));
 
     const gpu::Profile prev_profile = model_.profile;
@@ -450,6 +478,7 @@ class H3Pipeline final : public engine::Pipeline {
     const char* head_src = model::apply_head_defaults(stage.next_options, model_.weights.head, model_.weights.has_audio);
     build_default_knots(stage.next_options, head_src);
     log_head_config(plan, stage.next_options, model_.weights);
+    warn_multistage_sampler_compat(stage.next_options, model_.weights);
     if (plan.reset_cache) stage.next_cache.emplace(identity_of(stage.next_options));
     stage_codecs(plan, stage, stream);
 
@@ -477,7 +506,7 @@ class H3Pipeline final : public engine::Pipeline {
     if (fn) {
       s.relay.fn = fn, s.relay.ctx = ctx;
       auto& b = s.relay.base;
-      b.steps = options_.pack.knots.size() > 1 ? int(options_.pack.knots.size()) - 1 : 6;
+      b.steps = options_.pack.knots.size() > 1 ? model::nfe_count(options_.pack.sampler, options_.pack.knots) : 6;
       b.blocks = b.total_blocks = model::block_count, b.resident_blocks = model_.resident_blocks;
       b.is_spark = s.eff_attn.variant == plan::Variant::spark ? 1 : 0, b.spark_topk = s.eff_attn.topk;
       b.cc = model_.profile.facts.cc, b.gpu_name = gpu_name_.c_str(), b.quant = model::quant_label(model_.profile.precision);
@@ -503,7 +532,7 @@ class H3Pipeline final : public engine::Pipeline {
       if (s.request.dwd_adapter.empty() && options_.dwd_adapter.empty())
         stages.push_back((s.request.video_t == 1 && !options_.image_vae.empty()) ? engine::Stage::image_dec
                                                                                 : engine::Stage::video_dec);
-      if (s.eff_pack.audio_mode == engine::AudioMode::generate && s.request.audio_t > 0)
+      if (s.eff_pack.needs_audio_decode() && s.request.audio_t > 0)
         stages.push_back(engine::Stage::audio_dec);
       if (!stages.empty()) prep_guard = ensure_codecs().prefetch(stages, model_.resident_blocks < model::block_count ? 2 : 4);
     }
@@ -677,7 +706,9 @@ class H3Pipeline final : public engine::Pipeline {
     write_text(engine::banner({.model = options_.checkpoint.stem().string(), .ready_s = ready_s, .gpu = gpu_name_,
                                .profile = model_.profile, .power_limit_w = {}, .loras = options_.loras,
                                .attention = options_.attention,
-                               .dense_steps = pack.knots.empty() ? 0 : plan::warmup_steps(options_.attention, int(pack.knots.size()) - 1),
+                               .dense_steps = pack.knots.size() > 1
+                                                  ? plan::warmup_steps(options_.attention, model::nfe_count(pack.sampler, pack.knots))
+                                                  : 0,
                                .weights_bytes = model_.heap.used(), .arena_bytes = model_.arena.capacity(),
                                .peak_bytes = model_.heap.mapped() + model_.branch_heap.mapped() + model_.arena.capacity(),
                                .vram_bytes = model_.profile.facts.vram, .is_colour = engine::has_colour(2),
@@ -708,7 +739,7 @@ class H3Pipeline final : public engine::Pipeline {
         (s.wplan.is_windowed() || in.request || !s.request.dwd_adapter.empty())
             ? 0
             : ensure_codecs().decode_scratch_bytes(s.request.video_t, s.request.video_h, s.request.video_w,
-                                                   s.request.audio_t, s.eff_pack.audio_mode);
+                                                   s.request.audio_t, s.eff_pack.audio_mode, s.eff_pack.audio_window);
     if (!s.wplan.is_windowed())
       model::prepare(model_, s.request, s.eff_attn, stage_bytes, stream);
     else
@@ -716,10 +747,10 @@ class H3Pipeline final : public engine::Pipeline {
                      win_attn, 0, stream);
     gpu::sync_setup(stream);
     out.restore_ms = since_ms(mark);
-    const auto& base_sigmas = s.wplan.is_windowed() ? s.wpacked.base_request.sigmas : s.request.sigmas;
-    const int base_steps = std::max(1, int(base_sigmas.size()) - 1);
+    const auto& base_req = s.wplan.is_windowed() ? s.wpacked.base_request : s.request;
+    const int base_nfes = base_req.sigmas.size() >= 2 ? model::nfe_count(base_req.sampler, base_req.sigmas) : 1;
     attach_dit_progress(model_, s, dit_progress, s.wplan.is_windowed() ? s.ctx_windows[0].layout.rows : s.request.layout.rows,
-                        s.wplan.is_windowed() ? int(s.ctx_windows.size()) * base_steps : base_steps);
+                        s.wplan.is_windowed() ? int(s.ctx_windows.size()) * base_nfes : base_nfes);
     mark = Clock::now();
     model::Result dit_res =
         s.wplan.is_windowed()
@@ -743,9 +774,8 @@ class H3Pipeline final : public engine::Pipeline {
     const std::size_t decode_scratch =
         dit_res.dwd_frames.empty()
             ? codecs.decode_scratch_bytes(s.request.video_t, s.request.video_h, s.request.video_w, s.request.audio_t,
-                                          s.eff_pack.audio_mode)
-            : ((s.eff_pack.audio_mode == engine::AudioMode::generate && s.request.audio_t > 0) ? (std::size_t(512) << 20)
-                                                                                               : 0);
+                                          s.eff_pack.audio_mode, s.eff_pack.audio_window)
+            : ((s.eff_pack.needs_audio_decode() && s.request.audio_t > 0) ? (std::size_t(512) << 20) : 0);
     if (decode_scratch > model_.arena.capacity()) {
       const std::size_t budget = models::h3::effective_budget_bytes(model_, options_.device, options_.vram_budget_bytes);
       const std::size_t mapped = model_.heap.mapped() + model_.branch_heap.mapped();
@@ -769,7 +799,8 @@ class H3Pipeline final : public engine::Pipeline {
     engine::Decoded decoded;
     {
       perf::Range nvtx_vae("vae_decode");
-      decoded = codecs.decode(dit_res, s.request, s.eff, s.geometry, model_.arena, stream, s.eff_pack.audio_mode);
+      decoded = codecs.decode(dit_res, s.request, s.eff, s.geometry, model_.arena, stream, s.eff_pack.audio_mode,
+                              s.eff_pack.audio_window);
     }
     models::h3::composite_canvas(s.canvas, options_.mask, decoded);
     out.decode_ms = since_ms(mark);
@@ -820,12 +851,15 @@ void quantize_model(const engine::Options& common, const fs::path& out_path, cud
   CUDA_CHECK(cudaGetDeviceProperties(&prop, opts.device));
   const fs::path overlay = model::resolve_adapter_overlay(opts);
   const std::vector<lora::File> eff_loras = effective_loras(opts, model::has_dit_adapter_tensors(opts.dwd_adapter));
-  model::validate_head_compat(opts.checkpoint, eff_loras, opts.dwd_adapter, overlay);
+  const Safetensors ckpt_probe(opts.checkpoint);
+  model::validate_head_compat(ckpt_probe, opts.checkpoint, eff_loras, opts.dwd_adapter, overlay);
   for (const lora::File& lf : eff_loras)
     if (lf.apply == lora::Apply::branch)
       throw std::runtime_error("tela quantize folds LoRAs into exported weights; drop :branch from --lora " +
                                lf.path.filename().string());
-  const lora::Stack stack = lora::open(eff_loras, model::linears(), model::lora_policy());
+  if (opts.quantize_format != linear::Format::int4 && opts.quantize_format != linear::Format::nvfp4)
+    throw std::runtime_error("tela quantize: H3 checkpoints support --format int4 or --format nvfp4");
+  const lora::Stack stack = lora::open(eff_loras, model::linears_for(ckpt_probe).all, model::lora_policy());
   const model::W4A4LoadOptions w4a4_opts = make_w4a4_opts(
       opts, overlay,
       make_calibrate_cb(fn, ctx, prop.major * 10 + prop.minor, parse::clean_gpu_name(prop.name),

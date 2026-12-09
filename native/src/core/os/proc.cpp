@@ -11,6 +11,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #ifdef _WIN32
@@ -64,12 +65,12 @@ std::wstring utf8_to_wide(const std::string& s) {
   return out;
 }
 
-std::string wide_to_utf8(const wchar_t* s, std::size_t len) {
-  if (len == 0) return {};
-  const int n = WideCharToMultiByte(CP_UTF8, 0, s, static_cast<int>(len), nullptr, 0, nullptr, nullptr);
+std::string wide_to_utf8(std::wstring_view s) {
+  if (s.empty()) return {};
+  const int n = WideCharToMultiByte(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0, nullptr, nullptr);
   if (n <= 0) throw std::runtime_error("os: WideCharToMultiByte failed");
   std::string out(static_cast<std::size_t>(n), '\0');
-  WideCharToMultiByte(CP_UTF8, 0, s, static_cast<int>(len), out.data(), n, nullptr, nullptr);
+  WideCharToMultiByte(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), n, nullptr, nullptr);
   return out;
 }
 
@@ -333,6 +334,33 @@ void* load_symbol(void* lib, const char* name) noexcept {
 #endif
 }
 
+std::vector<std::string> command_line_args(int argc, char** argv) {
+#ifdef _WIN32
+  const LPCWSTR cmd = GetCommandLineW();
+  if (cmd && *cmd) {
+    int wargc = 0;
+    struct ArgvGuard {
+      LPWSTR* ptr = nullptr;
+      ~ArgvGuard() noexcept {
+        if (ptr) LocalFree(ptr);
+      }
+    } guard{CommandLineToArgvW(cmd, &wargc)};
+    if (guard.ptr && wargc > 0) {
+      std::vector<std::string> out;
+      out.reserve(static_cast<std::size_t>(wargc));
+      for (int i = 0; i < wargc; ++i) out.push_back(wide_to_utf8(guard.ptr[i]));
+      return out;
+    }
+  }
+#endif
+  std::vector<std::string> out;
+  if (argc > 0 && argv) {
+    out.reserve(static_cast<std::size_t>(argc));
+    for (int i = 0; i < argc; ++i) out.emplace_back(argv[i] ? argv[i] : "");
+  }
+  return out;
+}
+
 fs::path executable_dir() {
 #ifdef _WIN32
   std::wstring buf(MAX_PATH, L'\0');
@@ -396,22 +424,6 @@ void unset_env(const char* name) {
 #else
   ::unsetenv(name);
 #endif
-}
-
-std::vector<std::string> argv_utf8(int argc, char** argv) {
-  std::vector<std::string> args;
-#ifdef _WIN32
-  int wide_count = 0;
-  LPWSTR* wide = ::CommandLineToArgvW(::GetCommandLineW(), &wide_count);
-  if (!wide) throw std::runtime_error("os: CommandLineToArgvW failed");
-  args.reserve(static_cast<std::size_t>(wide_count));
-  for (int i = 0; i < wide_count; ++i) args.push_back(wide_to_utf8(wide[i], std::wcslen(wide[i])));
-  ::LocalFree(wide);
-#else
-  args.reserve(static_cast<std::size_t>(argc));
-  for (int i = 0; i < argc; ++i) args.emplace_back(argv[i]);
-#endif
-  return args;
 }
 
 std::uint64_t process_id() noexcept {

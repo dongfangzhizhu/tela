@@ -73,11 +73,22 @@ void gate_broadcast(__nv_bfloat16* h, const __nv_bfloat16* y, const float* scale
                     cudaStream_t stream, int stride = 0, const Range* ranges = nullptr, int count = 0,
                     int row_begin = 0, const std::int32_t* row_mod = nullptr);
 
+void swiglu_strip(const __nv_bfloat16* fc1, int row_begin, int row_count, int cols, __nv_bfloat16* out,
+                  cudaStream_t stream);
+
 void gelu_tanh(__nv_bfloat16* x, std::size_t count, cudaStream_t stream);
 void gelu_tanh(float* x, std::size_t count, cudaStream_t stream);
 void gelu_exact(__nv_bfloat16* x, std::size_t count, cudaStream_t stream);
 void gelu_exact(float* x, std::size_t count, cudaStream_t stream);
 void silu(__nv_bfloat16* x, std::size_t count, cudaStream_t stream);
 void silu(float* x, std::size_t count, cudaStream_t stream);
+
+void add_f32_to_bf16(__nv_bfloat16* dst, const float* src, std::size_t count, cudaStream_t stream);
+void f32_to_bf16(const float* src, __nv_bfloat16* dst, std::size_t count, cudaStream_t stream);
+void bf16_to_f32(const __nv_bfloat16* x, float* out, std::size_t count, cudaStream_t stream);
+void add_bias(__nv_bfloat16* y, const __nv_bfloat16* bias, int rows, int cols, cudaStream_t stream);
+void geglu_tanh(const __nv_bfloat16* gate, const __nv_bfloat16* up, __nv_bfloat16* out, std::size_t count,
+                cudaStream_t stream);
+void swiglu(const __nv_bfloat16* gate_up, __nv_bfloat16* out, int rows, int cols, cudaStream_t stream);
 
 }

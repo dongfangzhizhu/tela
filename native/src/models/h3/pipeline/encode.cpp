@@ -495,9 +495,10 @@ void resolve_inputs(const model::Options& opts, const model::Model& model, Rende
       s.geometry.video_t, s.geometry.audio_t, s.geometry.total_ref_audio_t(), opts.window_frames, opts.window_overlap,
       [&](int win_t) -> engine::WindowFit {
         const engine::WindowTokenEstimate est = engine::estimate_window_tokens(s.geometry, s.refmod_blocks, win_t);
+        if (!engine::window_tokens_fit_int(est, 1024)) return {false, 0};
         const model::FitEstimate fe = model::estimate_fit(
-            model, 1024 + est.media_tokens, 1024, est.ref_video_tokens, est.media_tokens, est.latent_floats, steps,
-            s.eff_attn, s.eff.cfg_scale > 1.0f, !opts.dwd_adapter.empty());
+            model, int(1024 + est.media_tokens), 1024, int(est.ref_video_tokens), int(est.media_tokens),
+            est.latent_floats, steps, s.eff_attn, s.eff.cfg_scale > 1.0f, !opts.dwd_adapter.empty());
         return {fe.fits, fe.peak_bytes};
       });
   engine::check_render_compat(
@@ -508,6 +509,7 @@ void resolve_inputs(const model::Options& opts, const model::Model& model, Rende
        .ref_tokens_mode = opts.codec_opsd.mode,
        .has_ref_mask = !opts.codec_opsd.ref_mask.empty(),
        .audio_mode = s.eff_pack.audio_mode,
+       .audio_window = s.eff_pack.audio_window,
        .sampler = s.eff_pack.sampler,
        .window_blend = opts.window_blend,
        .steps = steps});
@@ -521,11 +523,12 @@ void resolve_inputs(const model::Options& opts, const model::Model& model, Rende
 
 void run_conditioning_and_pack(const model::Options& opts, model::Model& model, engine::Codecs& codecs,
                                engine::Cache& cache, cudaStream_t stream, RenderState& s, engine::RenderResult& out) {
-  const bool need_video_enc = !s.geometry.sheets.empty() || s.geometry.has_guides() || s.geometry.has_keyframes() || s.canvas.active;
+  const bool need_video_enc = !s.geometry.sheets.empty() || s.geometry.has_guides() || s.geometry.has_keyframes() ||
+                              (s.canvas.active && s.canvas.encoded.latent.empty());
   const bool use_dwd = !opts.dwd_adapter.empty();
   const bool need_image_dec = !use_dwd && s.geometry.video_t == 1 && !opts.image_vae.empty();
   const bool need_audio = s.geometry.has_any_audio() ||
-                          (s.eff_pack.audio_mode == engine::AudioMode::generate && s.geometry.audio_t > 0) ||
+                          (s.eff_pack.needs_audio_decode() && s.geometry.audio_t > 0) ||
                           (s.geometry.is_remake && s.geometry.audio_t > 0 && s.geometry.target_audio_samples > 0);
   codecs.check_required(need_video_enc, !use_dwd && !need_image_dec, need_image_dec, need_audio);
 
