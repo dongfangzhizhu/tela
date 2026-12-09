@@ -43,9 +43,17 @@ struct ArtifactFile {
   ArtifactFile& operator=(const ArtifactFile&) = delete;
 };
 
+inline constexpr std::string_view k_client_all = "*";
+inline constexpr std::size_t k_client_max_len = 128;
+
+inline bool client_sees(std::string_view client, std::string_view owner) {
+  return client == k_client_all || owner == client;
+}
+
 struct ImageArtifact {
   std::shared_ptr<ArtifactFile> file;
   std::string content_type;
+  std::string owner;
 };
 
 enum class VideoJobStatus : std::uint8_t { queued, in_progress, completed, failed };
@@ -54,6 +62,7 @@ struct ArtifactLookup { enum class Status : std::uint8_t { ok, not_found, not_re
 
 struct VideoRecord {
   std::string id, model, size_label;
+  std::string owner;
   VideoJobStatus status = VideoJobStatus::queued;
   int progress = 0;
   std::uint64_t version = 0;
@@ -121,13 +130,14 @@ struct ServerCore {
 
   std::pair<int, int> count_active_jobs();
   std::optional<nlohmann::json> enqueue_video(const std::shared_ptr<VideoRecord>& rec);
-  std::vector<nlohmann::json> list_videos(bool asc);
-  std::optional<nlohmann::json> get_video_json(const std::string& id);
-  ArtifactLookup get_video_artifact(const std::string& id);
-  DeleteResult delete_video(const std::string& id);
-  void handle_video_events(httplib::Response& res, std::string_view id);
-  void store_image_artifact(const std::string& id, std::shared_ptr<ArtifactFile> file, std::string content_type);
-  std::optional<ImageArtifact> find_image_artifact(const std::string& id);
+  std::vector<nlohmann::json> list_videos(bool asc, std::string_view client);
+  std::optional<nlohmann::json> get_video_json(const std::string& id, std::string_view client);
+  ArtifactLookup get_video_artifact(const std::string& id, std::string_view client);
+  DeleteResult delete_video(const std::string& id, std::string_view client);
+  void handle_video_events(httplib::Response& res, std::string_view id, std::string_view client);
+  void store_image_artifact(const std::string& id, std::shared_ptr<ArtifactFile> file, std::string content_type,
+                            std::string owner);
+  std::optional<ImageArtifact> find_image_artifact(const std::string& id, std::string_view client);
   void run_video_worker();
   void stop_worker() noexcept;
 };

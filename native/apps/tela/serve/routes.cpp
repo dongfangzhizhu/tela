@@ -120,6 +120,14 @@ bool is_openai_ignored_image_key(std::string_view key) noexcept {
          key == "input-fidelity" || key == "moderation";
 }
 
+std::string client_of(const httplib::Request& req) {
+  std::string client(parse::trim(req.get_header_value("X-Tela-Client")));
+  if (client.size() > serve_detail::k_client_max_len)
+    throw BadRequest("'X-Tela-Client' header is too long", "X-Tela-Client");
+  if (has_header_crlf(client)) throw BadRequest("invalid 'X-Tela-Client' header", "X-Tela-Client");
+  return client;
+}
+
 std::string safe_url_base(const httplib::Request& req) {
   std::string proto = ascii_lower(parse::trim(req.get_header_value("X-Forwarded-Proto")));
   if (const std::size_t comma = proto.find(','); comma != std::string::npos) proto.erase(comma);
@@ -154,7 +162,7 @@ void apply_cors(const serve_detail::ServerCore& s, httplib::Response& res) {
   if (s.backend.cors_origin.empty()) return;
   res.set_header("Access-Control-Allow-Origin", s.backend.cors_origin);
   res.set_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
-  res.set_header("Access-Control-Allow-Headers", "Authorization, Content-Type, X-API-Key, X-Request-Id");
+  res.set_header("Access-Control-Allow-Headers", "Authorization, Content-Type, X-API-Key, X-Request-Id, X-Tela-Client");
   res.set_header("Access-Control-Max-Age", "86400");
 }
 
@@ -472,7 +480,7 @@ void handle_image(serve_detail::ServerCore& s, const httplib::Request& req, http
   nlohmann::json item;
   if (response_format == "url") {
     const std::string base = safe_url_base(req);
-    s.store_image_artifact(img_id, std::move(out_art), ctype);
+    s.store_image_artifact(img_id, std::move(out_art), ctype, client_of(req));
     item = {{"url", base + "/v1/images/" + img_id + "/content"}};
   } else item = {{"b64_json", base64::encode(read_file_bytes(out_path))}};
 
@@ -537,6 +545,7 @@ void handle_video_create(serve_detail::ServerCore& s, const httplib::Request& re
   preflight_validate_options(rec->spec.options, family);
 
   rec->id = next_id(s, "vid");
+  rec->owner = client_of(req);
   rec->model = rec->spec.model.empty() ? def_model : rec->spec.model;
   rec->size_label = !rec->spec.size.empty() ? rec->spec.size
                                             : (rec->spec.width > 0 ? std::to_string(rec->spec.width) + "x" + std::to_string(rec->spec.height) : std::string{});
@@ -560,7 +569,7 @@ void handle_video_list(serve_detail::ServerCore& s, const httplib::Request& req,
   const std::string order = req.has_param("order") ? ascii_lower(req.get_param_value("order")) : std::string("desc");
   if (order != "asc" && order != "desc") throw BadRequest("'order' must be asc or desc", "order");
 
-  std::vector<nlohmann::json> ordered = s.list_videos(order == "asc");
+  std::vector<nlohmann::json> ordered = s.list_videos(order == "asc", client_of(req));
   std::size_t start = after.empty() ? 0 : ordered.size();
   for (std::size_t i = 0; !after.empty() && i < ordered.size(); ++i)
     if (ordered[i]["id"].get_ref<const std::string&>() == after) { start = i + 1; break; }
@@ -669,7 +678,7 @@ void serve_detail::ServerCore::register_routes() {
       if (p.starts_with("/v1/models/")) { handle_models(*this, res, std::string_view(p).substr(11)); return; }
       if (p.size() > 19 && p.starts_with("/v1/images/") && p.ends_with("/content")) {
         const std::string id(std::string_view(p).substr(11, p.size() - 19));
-        const auto art = find_image_artifact(id);
+        const auto art = find_image_artifact(id, client_of(req));
         if (!art || !art->file) send_json(res, 404, openai_error(404, "image artifact not found: " + id, "id"));
         else {
           const std::string name = art->file->path.filename().string();
@@ -684,7 +693,7 @@ void serve_detail::ServerCore::register_routes() {
           if (!v.empty() && v != "video") throw BadRequest("unsupported variant '" + v + "'", "variant");
         }
         const std::string id(std::string_view(p).substr(11, p.size() - 19));
-        auto lookup = get_video_artifact(id);
+        auto lookup = get_video_artifact(id, client_of(req));
         switch (lookup.status) {
           case ArtifactLookup::Status::ok:        stream_artifact(res, std::move(lookup.file), "video/mp4", id + ".mp4"); break;
           case ArtifactLookup::Status::not_found: send_json(res, 404, openai_error(404, "video job not found: " + id, "id")); break;
@@ -693,12 +702,12 @@ void serve_detail::ServerCore::register_routes() {
         return;
       }
       if (p.size() > 18 && p.starts_with("/v1/videos/") && p.ends_with("/events")) {
-        handle_video_events(res, std::string_view(p).substr(11, p.size() - 18));
+        handle_video_events(res, std::string_view(p).substr(11, p.size() - 18), client_of(req));
         return;
       }
       if (p.starts_with("/v1/videos/")) {
         const std::string id(std::string_view(p).substr(11));
-        if (const auto body = get_video_json(id)) send_json(res, 200, *body);
+        if (const auto body = get_video_json(id, client_of(req))) send_json(res, 200, *body);
         else send_json(res, 404, openai_error(404, "video job not found: " + id, "id"));
         return;
       }
@@ -726,7 +735,7 @@ void serve_detail::ServerCore::register_routes() {
       const std::string& p = req.path;
       if (p.starts_with("/v1/videos/") && !p.ends_with("/content") && !p.ends_with("/events")) {
         const std::string id(std::string_view(p).substr(11));
-        switch (delete_video(id)) {
+        switch (delete_video(id, client_of(req))) {
           case DeleteResult::ok:        send_json(res, 200, {{"id", id}, {"object", "video.deleted"}, {"deleted", true}}); break;
           case DeleteResult::not_found: send_json(res, 404, openai_error(404, "video job not found: " + id, "id")); break;
           case DeleteResult::conflict:  send_json(res, 409, openai_error(409, "cannot delete a video job while in_progress", "id")); break;
