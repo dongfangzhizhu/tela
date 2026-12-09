@@ -9,9 +9,11 @@
 #include "core/cuda_raii.h"
 #include "core/duty.h"
 #include "core/math.h"
+#include "core/os.h"
 #include "core/pinned_uploader.h"
 #include "core/ring.h"
 #include "core/safetensors.h"
+#include "core/spill_file.h"
 #include "kernels/flash/flash.h"
 #include "kernels/linear/blas.h"
 #include "kernels/linear/linear.h"
@@ -57,10 +59,6 @@ const TensorView& expect_scale_float(const Safetensors& st, std::string_view nam
   return st.at(name).shape.size() == 2 ? expect_float(st, name, {rows, 1}) : expect_float(st, name, {rows});
 }
 
-struct Layer {
-  nn::Linear qkv{}, out{}, w1{}, w2{};
-};
-
 nn::Linear carve_linear(Bump& b, int rows, int cols, bool is_int4, int group) {
   linear::Weight w{};
   w.rows = rows;
@@ -79,32 +77,25 @@ nn::Linear carve_linear(Bump& b, int rows, int cols, bool is_int4, int group) {
           .path = linear::Path::base, .branch = {}, .chunk_rows = 0};
 }
 
-Layer carve_layer(Bump& b, bool is_int4) {
-  return {.qkv = carve_linear(b, k_dec_qkv_dim, k_dec_dim, is_int4, k_w4_group),
-          .out = carve_linear(b, k_dec_dim, k_dec_dim, is_int4, k_w4_out_group),
-          .w1 = carve_linear(b, k_dec_ff_w1_dim, k_dec_dim, is_int4, k_w4_group),
-          .w2 = carve_linear(b, k_dec_dim, k_dec_ff_dim, is_int4, k_w4_group)};
+struct Layer {
+  nn::Linear qkv{}, out{}, w1{}, w2{};
+
+  static Layer carve(Bump& b, bool is_int4) {
+    return {.qkv = carve_linear(b, k_dec_qkv_dim, k_dec_dim, is_int4, k_w4_group),
+            .out = carve_linear(b, k_dec_dim, k_dec_dim, is_int4, k_w4_out_group),
+            .w1 = carve_linear(b, k_dec_ff_w1_dim, k_dec_dim, is_int4, k_w4_group),
+            .w2 = carve_linear(b, k_dec_dim, k_dec_ff_dim, is_int4, k_w4_group)};
+  }
+};
+
+StaticWeights carve_video_static(Bump& b) {
+  StaticWeights sw{};
+  carve_vit_static(b, sw, {k_dec_layers, k_dec_dim, k_dec_reg_tokens, k_dec_proj_out_dim});
+  return sw;
 }
 
-StaticWeights carve_static(Bump& b) {
-  const std::size_t vec36 = std::size_t(k_dec_layers) * k_dec_dim;
-  return {.post_q_w = b.alloc<float>(std::size_t(k_latent_channels) * k_latent_channels),
-          .post_q_b = b.alloc<float>(k_latent_channels),
-          .x_emb_w = b.alloc<float>(std::size_t(k_dec_dim) * k_latent_channels),
-          .x_emb_b = b.alloc<float>(k_dec_dim),
-          .reg_tokens = b.alloc<float>(std::size_t(k_dec_reg_tokens) * k_dec_dim),
-          .norm_out_w = b.alloc<float>(k_dec_dim),
-          .norm_out_b = b.alloc<float>(k_dec_dim),
-          .proj_out_b = b.alloc<float>(k_dec_proj_out_dim),
-          .proj_out_w = b.alloc<__half>(std::size_t(k_dec_proj_out_dim) * k_dec_dim),
-          .norm1 = b.alloc<float>(vec36),
-          .norm2 = b.alloc<float>(vec36),
-          .scale1 = b.alloc<float>(vec36),
-          .scale2 = b.alloc<float>(vec36)};
-}
-
-std::size_t static_weights_bytes() { Bump b = Bump::measure(); carve_static(b); return b.bytes(); }
-std::size_t layer_slot_bytes(bool is_int4) { Bump b = Bump::measure(); carve_layer(b, is_int4); return b.bytes(); }
+std::size_t static_weights_bytes() { Bump b = Bump::measure(); carve_video_static(b); return b.bytes(); }
+std::size_t layer_slot_bytes(bool is_int4) { Bump b = Bump::measure(); Layer::carve(b, is_int4); return b.bytes(); }
 
 std::size_t coded_bytes(bool is_int4, int rows, int cols, int group = k_w4_group) {
   return is_int4 ? linear::int4::coded_bytes(linear::Input::plain, rows, cols, 0, group)
@@ -469,7 +460,7 @@ AcquiredLayer acquire_layer(Ring* ring, const gpu::Event* layer_ready, std::byte
   Ring::Guard lease = ring ? ring->lease(piece) : Ring::Guard{};
   std::byte* ptr = dev_layers ? (dev_layers + std::size_t(l) * slot_bytes) : const_cast<std::byte*>(lease.ptr);
   Bump lb = Bump::over(ptr, slot_bytes);
-  return {std::move(lease), carve_layer(lb, is_int4)};
+  return {std::move(lease), Layer::carve(lb, is_int4)};
 }
 
 void run_vit_batch(nn::Ctx& c, Ring* ring, const gpu::Event* layer_ready, DecodePrecision precision, int pass_idx,
@@ -484,7 +475,7 @@ void run_vit_batch(nn::Ctx& c, Ring* ring, const gpu::Event* layer_ready, Decode
   if (!c.is_measuring()) {
     launch_build_rope(is_bf16_attn ? B : 1, T, H_lat, W_lat, pers.buf_rope, pers.buf_segs, c.stream);
     Bump sb = Bump::over(pers.dev_static, static_bytes);
-    sw = carve_static(sb);
+    sw = carve_video_static(sb);
   }
 
   auto batch_scope = c.scope();
@@ -499,7 +490,7 @@ void run_vit_batch(nn::Ctx& c, Ring* ring, const gpu::Event* layer_ready, Decode
 
     if (c.is_measuring()) {
       Bump lb = Bump::measure();
-      const Layer lw = carve_layer(lb, is_int4);
+      const Layer lw = Layer::carve(lb, is_int4);
       if (is_int4)
         run_layer<true>(c, 0, sw, lw, pers, x, nullptr, nullptr, B, ff_slice, rows_per_tile, total_rows, attn_batch,
                         false);
@@ -772,27 +763,26 @@ void blend_tiles_2d(const Tiles& ty, const Tiles& tx, int th, int tw, int H, int
 struct Decoder::Impl {
   DecodePrecision precision = DecodePrecision::int8;
   std::size_t vram_budget_bytes = 0;
-  std::size_t static_bytes = static_weights_bytes(), slot_bytes = 0, layers_base_off_bytes = 0;
+  std::size_t static_bytes = static_weights_bytes(), slot_bytes = 0;
   std::array<float, k_latent_channels> latents_mean{}, latents_std{};
-  std::unique_ptr<Pinned> pinned;
+  std::unique_ptr<Pinned> static_buf;
+  LayerTable layers;
   mutable std::unique_ptr<Pinned> pinned_io;
   mutable PinnedUploader uploader;
 
   explicit Impl(int threads = PinnedUploader::k_default_threads)
       : uploader("vae_dec_uploader", k_upload_slot_bytes, threads) {}
 
-  void ensure_gpu_ready(bool resident) const {
+  void ensure_gpu_ready(bool resident) {
     const std::size_t headroom = os::host_pin_headroom_bytes();
     if (!pinned_io) pinned_io = try_pin(k_pinned_io_bytes, headroom);
-    if (!resident && pinned && !pinned->is_pinned()) {
-      (void)pinned->pin(layers_base_off_bytes, std::size_t(k_dec_layers) * slot_bytes, headroom, "vae_dec_pin");
-    }
+    if (!resident) (void)layers.pin(headroom, "vae_dec_pin");
   }
 
   void upload_decode_inputs(const DecodePlan& p, const PersistentDecode& pers, bool resident, gpu::Stream& copy_stream,
                             gpu::Event& start_ev, std::array<gpu::Event, k_dec_layers>& layer_ready,
                             cudaStream_t stream) const {
-    uploader.upload(pers.dev_static, pinned->data(), static_bytes, stream);
+    uploader.upload(pers.dev_static, static_buf->data(), static_bytes, stream);
     CUDA_CHECK(cudaMemcpyAsync(pers.dev_mean, latents_mean.data(), k_latent_channels * sizeof(float),
                                cudaMemcpyHostToDevice, stream));
     CUDA_CHECK(cudaMemcpyAsync(pers.dev_std, latents_std.data(), k_latent_channels * sizeof(float),
@@ -810,11 +800,9 @@ struct Decoder::Impl {
     start_ev = gpu::Event::create();
     start_ev.record(stream);
     start_ev.wait_on(copy_stream);
-    const std::byte* host_layers = pinned->data() + layers_base_off_bytes;
     for (int l = 0; l < k_dec_layers; ++l) {
       layer_ready[l] = gpu::Event::create();
-      uploader.upload(pers.dev_layers + std::size_t(l) * slot_bytes,
-                      host_layers + std::size_t(l) * slot_bytes, slot_bytes, copy_stream);
+      uploader.upload(pers.dev_layers + std::size_t(l) * slot_bytes, layers.source(l), copy_stream);
       layer_ready[l].record(copy_stream);
     }
   }
@@ -904,15 +892,14 @@ struct Decoder::Impl {
   }
 
   bool populate_host(const std::filesystem::path& checkpoint, DecodePrecision prec,
-                     const std::atomic<bool>* cancel) {
+                     const std::atomic<bool>* cancel, const std::filesystem::path& spill_dir) {
     auto cancelled = [&] { return cancel && cancel->load(std::memory_order_acquire); };
     if (cancelled()) return false;
     precision = prec;
     const bool is_int4 = (precision == DecodePrecision::int4);
     slot_bytes = layer_slot_bytes(is_int4);
-    layers_base_off_bytes = round_up(static_bytes, std::size_t(256));
-    const std::size_t total_bytes = layers_base_off_bytes + std::size_t(k_dec_layers) * slot_bytes;
-    pinned = Pinned::unpinned(total_bytes);
+    static_buf = Pinned::unpinned(static_bytes);
+    layers = LayerTable::open(slot_bytes, k_dec_layers, spill_dir);
 
     const Safetensors st(checkpoint);
     std::vector<HostCopy> batch;
@@ -920,8 +907,8 @@ struct Decoder::Impl {
     queue_or_convert(st, "latents_mean", {k_latent_channels}, latents_mean.data(), batch);
     queue_or_convert(st, "latents_std", {k_latent_channels}, latents_std.data(), batch);
 
-    Bump sb = Bump::over(pinned->data(), static_bytes);
-    const StaticWeights sw = carve_static(sb);
+    Bump sb = Bump::over(static_buf->data(), static_bytes);
+    const StaticWeights sw = carve_video_static(sb);
     queue_or_convert(st, "post_quant_conv.weight", {k_latent_channels, k_latent_channels, 1, 1, 1}, sw.post_q_w, batch);
     queue_or_convert(st, "post_quant_conv.bias", {k_latent_channels}, sw.post_q_b, batch);
     std::vector<float> tmp_emb(std::size_t(k_dec_dim) * k_latent_channels);
@@ -951,8 +938,8 @@ struct Decoder::Impl {
       queue_or_convert(st, p + ".scale1", {k_dec_dim}, sw.scale1 + std::size_t(l) * k_dec_dim, batch);
       queue_or_convert(st, p + ".scale2", {k_dec_dim}, sw.scale2 + std::size_t(l) * k_dec_dim, batch);
 
-      Bump lb = Bump::over(pinned->data() + layers_base_off_bytes + std::size_t(l) * slot_bytes, slot_bytes);
-      const Layer lw = carve_layer(lb, is_int4);
+      Bump lb = Bump::over(layers.stage(l), slot_bytes);
+      const Layer lw = Layer::carve(lb, is_int4);
       auto load_lin = [&](const char* sub, const nn::Linear& lin) {
         const linear::Weight& w = lin.w;
         const std::string key = p + sub;
@@ -971,11 +958,14 @@ struct Decoder::Impl {
       load_lin(".attn.to_out", lw.out);
       load_lin(".ff.w1", lw.w1);
       load_lin(".ff.w2", lw.w2);
-      if (!batch.empty() && ((l + 1) % 4 == 0 || l + 1 == k_dec_layers)) {
+      if (!batch.empty() && (layers.spilled() || (l + 1) % 4 == 0 || l + 1 == k_dec_layers)) {
         uploader.read_host_batch(batch);
         batch.clear();
       }
+      layers.commit(l);
     }
+    st.advise_dontneed();
+    os::trim_working_set(std::size_t(256) << 20);
     return !cancelled();
   }
 };
@@ -983,11 +973,11 @@ struct Decoder::Impl {
 Decoder::Decoder(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
 
 std::unique_ptr<Decoder> Decoder::load(const std::filesystem::path& checkpoint, DecodePrecision precision, int threads,
-                                       const std::atomic<bool>* cancel) {
+                                       const std::atomic<bool>* cancel, const std::filesystem::path& spill_dir) {
   if (cancel && precision == DecodePrecision::int4)
     throw std::invalid_argument("vae::Decoder::load: int4 conversion requires GPU");
   auto impl = std::make_unique<Impl>(threads > 0 ? threads : PinnedUploader::k_default_threads);
-  if (!impl->populate_host(checkpoint, precision, cancel)) return nullptr;
+  if (!impl->populate_host(checkpoint, precision, cancel, spill_dir)) return nullptr;
   return std::unique_ptr<Decoder>(new Decoder(std::move(impl)));
 }
 
@@ -1015,7 +1005,7 @@ int Decoder::output_frames(int latent_t) {
 
 std::size_t Decoder::host_bytes(DecodePrecision precision) noexcept {
   const bool is_int4 = (precision == DecodePrecision::int4);
-  return round_up(static_weights_bytes(), std::size_t(256)) + std::size_t(k_dec_layers) * layer_slot_bytes(is_int4);
+  return static_weights_bytes() + LayerTable::ram_bytes(layer_slot_bytes(is_int4), k_dec_layers);
 }
 
 std::size_t Decoder::scratch_bytes(int t, int h, int w, DecodePrecision precision, std::size_t vram_budget) {
@@ -1036,17 +1026,17 @@ DecodeTap Decoder::decode_tile(const float* post_quant_z, int t, int h, int w, v
   const bool resident =
       limit_bytes >= measure_decode(p, impl_->static_bytes, impl_->slot_bytes, true, impl_->precision, false);
   impl_->ensure_gpu_ready(resident);
-  Pinned::UnpinGuard unpin_guard(!resident ? impl_->pinned.get() : nullptr);
+  Pinned::UnpinGuard unpin_guard(!resident ? impl_->layers.ram() : nullptr);
   gpu::StreamSyncGuard stream_guard{stream};
   PinnedUploader::DrainGuard drain_guard(impl_->uploader);
   nn::Ctx c = nn::Ctx::over(scratch, scratch_bytes, stream);
   const PersistentDecode pers = carve_persistent(c, p, impl_->static_bytes, impl_->slot_bytes, resident,
                                                  impl_->precision == DecodePrecision::int8_bf16);
 
-  impl_->uploader.upload(pers.dev_static, impl_->pinned->data(), impl_->static_bytes, stream);
+  impl_->uploader.upload(pers.dev_static, impl_->static_buf->data(), impl_->static_bytes, stream);
   if (resident) {
-    impl_->uploader.upload(pers.dev_layers, impl_->pinned->data() + impl_->layers_base_off_bytes,
-                           std::size_t(k_dec_layers) * impl_->slot_bytes, stream);
+    for (int l = 0; l < k_dec_layers; ++l)
+      impl_->uploader.upload(pers.dev_layers + std::size_t(l) * impl_->slot_bytes, impl_->layers.source(l), stream);
   }
   const std::size_t z_bytes = std::size_t(k_latent_channels) * t * h * w * sizeof(float);
   impl_->uploader.upload(pers.dev_z, post_quant_z, z_bytes, stream);
@@ -1054,9 +1044,8 @@ DecodeTap Decoder::decode_tile(const float* post_quant_z, int t, int h, int w, v
   Pieces ring_pieces;
   std::unique_ptr<Ring> ring;
   if (!resident) {
-    ring_pieces = Pieces::uniform(impl_->pinned->data() + impl_->layers_base_off_bytes, impl_->slot_bytes,
-                                  k_dec_layers, 1);
-    ring = std::make_unique<Ring>(ring_pieces, k_ring_slots, pers.dev_ring, stream);
+    ring_pieces = impl_->layers.pieces(1);
+    ring = std::make_unique<Ring>(ring_pieces, k_ring_slots, pers.dev_ring, stream, &impl_->uploader);
   }
   DecodeTap tap;
   run_vit_batch(c, ring.get(), nullptr, impl_->precision, 0, pers, impl_->static_bytes, impl_->slot_bytes, 1, 1, 1, t, h,
@@ -1077,7 +1066,7 @@ std::vector<std::uint8_t> Decoder::decode(const float* latent, int t, int h_lat,
   const DecodePlan& p = choice.plan;
   const bool resident = choice.resident;
   impl_->ensure_gpu_ready(resident);
-  Pinned::UnpinGuard unpin_guard(!resident ? impl_->pinned.get() : nullptr);
+  Pinned::UnpinGuard unpin_guard(!resident ? impl_->layers.ram() : nullptr);
 
   nn::Ctx c = nn::Ctx::over(scratch, scratch_bytes, stream);
   const PersistentDecode pers = carve_persistent(c, p, impl_->static_bytes, impl_->slot_bytes, resident,
@@ -1086,17 +1075,16 @@ std::vector<std::uint8_t> Decoder::decode(const float* latent, int t, int h_lat,
   gpu::Event start_ev;
   std::array<gpu::Event, k_dec_layers> layer_ready;
   gpu::Stream copy_stream;
-  Pieces ring_pieces;
-  std::unique_ptr<Ring> ring;
   std::vector<std::uint8_t> out_u8;
   gpu::StreamSyncGuard stream_guard{stream};
   PinnedUploader::DrainGuard drain_guard(impl_->uploader, &copy_stream);
+  Pieces ring_pieces;
+  std::unique_ptr<Ring> ring;
   impl_->upload_decode_inputs(p, pers, resident, copy_stream, start_ev, layer_ready, stream);
 
   if (!resident) {
-    ring_pieces = Pieces::uniform(impl_->pinned->data() + impl_->layers_base_off_bytes, impl_->slot_bytes,
-                                  k_dec_layers, p.num_chunks * p.tile_groups);
-    ring = std::make_unique<Ring>(ring_pieces, k_ring_slots, pers.dev_ring, stream);
+    ring_pieces = impl_->layers.pieces(p.num_chunks * p.tile_groups);
+    ring = std::make_unique<Ring>(ring_pieces, k_ring_slots, pers.dev_ring, stream, &impl_->uploader);
   }
   D2hStager stager(impl_->pinned_io->data());
   DecodeChunkState state{.p = p, .pers = pers, .ring = ring.get(),

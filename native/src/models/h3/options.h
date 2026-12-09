@@ -49,6 +49,7 @@ struct Options : engine::Options {
   bool is_window_rope_global = false;
   engine::WindowBlend window_blend{};
   std::filesystem::path dwd_adapter;
+  std::filesystem::path plato_key;
   std::filesystem::path first_frame;
   std::filesystem::path last_frame;
   std::filesystem::path canvas;
@@ -87,6 +88,7 @@ inline std::filesystem::path find_default_image_vae(const std::filesystem::path&
   return find_default_image_vae(std::span(&root, 1));
 }
 
+std::span<const engine::OptionDef> option_defs() noexcept;
 Options parse(const engine::Options& common);
 Options parse(std::span<const std::string_view> pairs, Options options = {});
 

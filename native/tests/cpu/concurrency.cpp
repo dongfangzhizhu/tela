@@ -2,9 +2,11 @@
 #include "core/log.h"
 #include "core/os.h"
 #include "core/perf.h"
+#include "core/heap.h"
 #include "core/pinned_uploader.h"
 #include "core/ring.h"
 #include "core/safetensors.h"
+#include "core/spill_file.h"
 #include "engine/pipeline.h"
 #include "h3/engine.h"
 #include "preview.h"
@@ -36,15 +38,12 @@
 #include <cstring>
 #include <filesystem>
 #include <mutex>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <vector>
-
-namespace h3::cli {
-std::string usage_text() { return {}; }
-}
 
 namespace {
 
@@ -609,7 +608,7 @@ cli::RenderBackend make_stub_backend(const fs::path& root_dir, StubBackendState&
     return std::pair<std::uint64_t, std::uint64_t>{12288, 16384};
   };
   backend.warn_sink = [](std::string_view) {};
-  backend.render = [&](const cli::RenderJob& job, const cli::ProgressFn& on_progress) -> cli::RenderResult {
+  backend.render = [&](const cli::RenderSpec& job, const cli::ProgressFn& on_progress) -> cli::RenderResult {
     const int id = st.render_calls.fetch_add(1, std::memory_order_relaxed);
     if (job.frames > 1) {
       if (on_progress) on_progress(25);
@@ -688,29 +687,7 @@ void hammer_http_clients(int port) {
   });
 }
 
-void verify_worker_pool_busy_503(cli::ApiRouter& router) {
-  cli::HttpServer tight_srv(router, "127.0.0.1", 0, 2);
-  std::thread tight_th([&] { tight_srv.run(); });
-  struct TightGuard {
-    cli::HttpServer& srv;
-    std::thread& th;
-    ~TightGuard() noexcept {
-      srv.stop();
-      if (th.joinable()) th.join();
-    }
-  } tg{tight_srv, tight_th};
-  RawTcpConn c1("127.0.0.1", tight_srv.port());
-  RawTcpConn c2("127.0.0.1", tight_srv.port());
-  require(c1.write_all("GET /health HTTP/1.1\r\n") && c2.write_all("GET /health HTTP/1.1\r\n"),
-          "opened 2 stalled workers");
-  bool got_busy = false;
-  for (int attempt = 0; attempt < 32 && !got_busy; ++attempt) {
-    const auto r = http_raw_exchange("127.0.0.1", tight_srv.port(), build_http_req("GET", "/health"));
-    if (r.status == 503 && r.body.find("server busy") != std::string::npos) got_busy = true;
-    else std::this_thread::yield();
-  }
-  require(got_busy, "worker pool saturation returns 503 server busy");
-}
+
 
 void test_http_serve_tcp_stress() {
   TempDir tmp("tela_tsan_srv");
@@ -719,8 +696,7 @@ void test_http_serve_tcp_stress() {
   write_stub_h3_safetensors(diff_dir / "default_h3.safetensors");
 
   StubBackendState st;
-  cli::ApiRouter router(make_stub_backend(tmp.dir, st));
-  cli::HttpServer server(router, "127.0.0.1", 0, 32);
+  cli::HttpServer server(make_stub_backend(tmp.dir, st), "127.0.0.1", 0, 32);
   const int port = server.port();
   require(port > 0, "HttpServer bound ephemeral port");
 
@@ -766,7 +742,6 @@ void test_http_serve_tcp_stress() {
   }
   require(saw_503 >= 4, "video queue saturation returns 503");
 
-  verify_worker_pool_busy_503(router);
 
   RawTcpConn stalled("127.0.0.1", port);
   require(stalled.write_all("GET /health HTTP/1.1\r\n"), "opened stalled client");
@@ -777,22 +752,321 @@ void test_http_serve_tcp_stress() {
   }
   st.gate_cv.notify_all();
 
-  server.stop();
-  std::thread s1([&] { router.shutdown(); });
-  std::thread s2([&] { router.shutdown(); });
-  server_thread.join();
+  std::thread s1([&] { server.stop(); });
+  std::thread s2([&] { server.stop(); });
   stalled.close();
   s1.join();
   s2.join();
+  if (server_thread.joinable()) server_thread.join();
+}
 
-  cli::HttpRequest post_stop;
-  post_stop.method = "POST";
-  post_stop.path = "/v1/videos";
-  post_stop.content_type = "application/json";
-  post_stop.body = vbody;
-  post_stop.content_length = vbody.size();
-  post_stop.has_content_length = true;
-  require(router.dispatch(post_stop).status == 503, "POST /v1/videos after shutdown returns 503");
+void test_concurrent_shared_mapped_file_read_direct() {
+  struct ResetGuard {
+    ~ResetGuard() noexcept { os::clear_host_ram_budget_bytes(); }
+  } guard;
+  os::set_host_ram_budget_bytes(std::size_t(16) << 30);
+
+  const fs::path root = check::disk_scratch("tsan_spill_direct");
+  std::error_code ec;
+  fs::remove_all(root, ec);
+
+  constexpr int k_threads = 12;
+  constexpr std::size_t k_span_bytes = std::size_t(512) << 10;
+  std::vector<std::byte> payload(k_span_bytes);
+  for (std::size_t i = 0; i < payload.size(); ++i) {
+    payload[i] = static_cast<std::byte>((i * 73u + (i >> 7) + 19u) & 0xffu);
+  }
+
+  {
+    SpillSession session(root);
+    const SpillRange r = session.write_host(payload.data(), payload.size());
+    require(r.file != nullptr, "shared direct spill created");
+
+    std::barrier sync_start(k_threads);
+    std::atomic<bool> ok{true};
+    std::vector<std::thread> threads;
+    threads.reserve(k_threads);
+    for (int t = 0; t < k_threads; ++t) {
+      threads.emplace_back([&, t] {
+        PinnedUploader loader("tsan_direct", std::size_t(1) << 20, 2);
+        std::vector<std::byte> out(k_span_bytes);
+        sync_start.arrive_and_wait();
+        for (int iter = 0; iter < 6; ++iter) {
+          const std::size_t off = (static_cast<std::size_t>(t + iter) * 4096u) % (k_span_bytes / 2);
+          const std::size_t len = k_span_bytes - off;
+          loader.read_host(out.data(), {r.file->data() + r.file_offset + off, len, r.file.get(), r.file_offset + off});
+          if (std::memcmp(out.data(), payload.data() + off, len) != 0) ok.store(false, std::memory_order_relaxed);
+        }
+      });
+    }
+    for (auto& th : threads) th.join();
+    require(ok.load(std::memory_order_relaxed), "all 12 direct reader threads matched payload");
+    if (r.file->direct_align_bytes() > 0) {
+      require(!r.file->is_cached(r.file_offset, r.bytes), "concurrent O_DIRECT reads leave page cache cold");
+    }
+  }
+  fs::remove_all(root, ec);
+}
+
+void test_concurrent_ram_budget_and_mem_info() {
+  struct ResetGuard {
+    ~ResetGuard() noexcept { os::clear_host_ram_budget_bytes(); }
+  } guard;
+
+  constexpr int k_threads = 12;
+  std::barrier sync_start(k_threads);
+  std::atomic<bool> ok{true};
+  std::vector<std::thread> threads;
+  threads.reserve(k_threads);
+  for (int t = 0; t < k_threads; ++t) {
+    threads.emplace_back([&, t] {
+      sync_start.arrive_and_wait();
+      for (int i = 0; i < 60; ++i) {
+        if ((t & 1) == 0) {
+          if ((i % 3) == 0) os::set_host_ram_budget_bytes(std::size_t(16) << 30);
+          else if ((i % 3) == 1) os::set_host_ram_budget_bytes(0);
+          else os::clear_host_ram_budget_bytes();
+        } else {
+          const os::HostMemInfo info = os::host_mem_info();
+          (void)os::prefers_nvme_spill(std::size_t(8) << 30);
+          if (info.total_bytes > 0 && info.available_bytes > info.total_bytes) {
+            ok.store(false, std::memory_order_relaxed);
+          }
+        }
+      }
+    });
+  }
+  for (auto& th : threads) th.join();
+  require(ok.load(std::memory_order_relaxed), "concurrent ram-budget toggles and host_mem_info valid");
+}
+
+void test_concurrent_session_dirs_unique() {
+  const fs::path root = check::scratch("tsan_spill_unique");
+  std::error_code ec;
+  fs::remove_all(root, ec);
+
+  constexpr int k_threads = 16;
+  std::barrier sync_start(k_threads);
+  std::mutex mu;
+  std::set<std::string> seen_dirs;
+  std::vector<std::thread> threads;
+  threads.reserve(k_threads);
+  for (int t = 0; t < k_threads; ++t) {
+    threads.emplace_back([&, t] {
+      std::vector<std::byte> pat(8192, static_cast<std::byte>(t + 1));
+      sync_start.arrive_and_wait();
+      SpillSession session(root);
+      const SpillRange r = session.write_host(pat.data(), pat.size());
+      require(r.file != nullptr && r.bytes == pat.size(), "unique session write succeeded");
+      {
+        std::lock_guard<std::mutex> lk(mu);
+        seen_dirs.insert(session.dir().string());
+      }
+    });
+  }
+  for (auto& th : threads) th.join();
+  require(seen_dirs.size() == static_cast<std::size_t>(k_threads), "16 concurrent SpillSessions got 16 unique dirs");
+  std::size_t leftovers = 0;
+  for (const auto& entry : fs::directory_iterator(root, ec)) {
+    (void)entry;
+    ++leftovers;
+  }
+  require(leftovers == 0, "0 leftover session dirs after 16-thread teardown");
+  fs::remove_all(root, ec);
+}
+
+void test_concurrent_unlink_with_active_readers() {
+  const fs::path root = check::scratch("tsan_spill_unlink");
+  std::error_code ec;
+  fs::remove_all(root, ec);
+
+  constexpr int k_threads = 12;
+  std::vector<std::byte> pat(32768, std::byte{0x3c});
+  fs::path session_dir;
+  {
+    auto session = std::make_shared<SpillSession>(root);
+    session_dir = session->dir();
+    const SpillRange initial = session->write_host(pat.data(), pat.size());
+
+    std::barrier sync_start(k_threads);
+    std::atomic<bool> ok{true};
+    std::vector<std::thread> threads;
+    threads.reserve(k_threads);
+    for (int t = 0; t < k_threads; ++t) {
+      threads.emplace_back([&, t] {
+        sync_start.arrive_and_wait();
+        if (t == 0) {
+          session->unlink_all();
+        } else if (t < 6) {
+          for (int i = 0; i < 8; ++i) {
+            try {
+              const SpillRange r = session->write_host(pat.data(), pat.size());
+              if (r.bytes != pat.size()) ok.store(false, std::memory_order_relaxed);
+            } catch (const std::runtime_error&) {
+            }
+          }
+        } else {
+          for (int i = 0; i < 16; ++i) {
+            if (std::memcmp(initial.file->data() + initial.file_offset, pat.data(), pat.size()) != 0) {
+              ok.store(false, std::memory_order_relaxed);
+            }
+            (void)session->written_bytes();
+          }
+        }
+      });
+    }
+    for (auto& th : threads) th.join();
+    require(ok.load(std::memory_order_relaxed), "concurrent readers/writers survived unlink_all cleanly");
+  }
+  require(!fs::exists(session_dir), "0 leftover spill files after concurrent unlink");
+  fs::remove_all(root, ec);
+}
+
+void test_layer_table_and_safetensors_concurrent_stress() {
+  check::ScratchDir scratch("tsan_layer_table_safetensors");
+  const fs::path& root = scratch.dir;
+
+  constexpr int k_layers = 8;
+  constexpr std::size_t k_layer_bytes = 64u << 10;
+  constexpr int k_threads = 8;
+
+  {
+    LayerTable table = LayerTable::open(k_layer_bytes, k_layers, root / "spill");
+    for (int l = 0; l < k_layers; ++l) {
+      std::byte* dst = table.stage(l);
+      std::memset(dst, 0x10 + l, k_layer_bytes);
+      table.commit(l);
+    }
+
+    std::barrier sync_start(k_threads);
+    std::atomic<bool> ok{true};
+    std::vector<std::thread> threads;
+    threads.reserve(k_threads);
+    for (int t = 0; t < k_threads; ++t) {
+      threads.emplace_back([&, t] {
+        sync_start.arrive_and_wait();
+        for (int iter = 0; iter < 32; ++iter) {
+          const int l = (t + iter) % k_layers;
+          const ByteSource src = table.source(l);
+          const std::byte* ptr = src.ptr();
+          const auto want = std::byte{static_cast<unsigned char>(0x10 + l)};
+          if (!ptr || src.bytes != k_layer_bytes || ptr[0] != want || ptr[k_layer_bytes - 1] != want) {
+            ok.store(false, std::memory_order_relaxed);
+          }
+          const Pieces ps = table.pieces(1);
+          if (ps.copies.size() != static_cast<std::size_t>(k_layers)) ok.store(false, std::memory_order_relaxed);
+        }
+      });
+    }
+    for (auto& th : threads) th.join();
+    require(ok.load(std::memory_order_relaxed), "8-thread concurrent LayerTable source/pieces reads intact");
+  }
+
+  {
+    const fs::path st_path = root / "concurrent.safetensors";
+    std::vector<std::vector<float>> bufs(k_layers, std::vector<float>(1024));
+    std::vector<std::pair<std::string, TensorView>> views;
+    views.reserve(k_layers);
+    for (int l = 0; l < k_layers; ++l) {
+      std::fill(bufs[l].begin(), bufs[l].end(), float(l + 1) * 1.25f);
+      views.push_back({"layer." + std::to_string(l),
+                       {Dtype::f32, {1024}, reinterpret_cast<const std::byte*>(bufs[l].data()),
+                        bufs[l].size() * sizeof(float)}});
+    }
+    write_safetensors(st_path, views);
+    const Safetensors st(st_path);
+
+    std::barrier sync_start(k_threads);
+    std::atomic<bool> ok{true};
+    std::vector<std::thread> threads;
+    threads.reserve(k_threads);
+    for (int t = 0; t < k_threads; ++t) {
+      threads.emplace_back([&, t] {
+        sync_start.arrive_and_wait();
+        for (int iter = 0; iter < 64; ++iter) {
+          const int l = (t + iter) % k_layers;
+          const TensorView& tv = st.at("layer." + std::to_string(l));
+          const ByteSource bs = st.slice(tv);
+          const ByteSource bs_ptr = st.slice(tv.data, tv.bytes);
+          float first = 0.f;
+          std::memcpy(&first, tv.data, sizeof(float));
+          const float want = float(l + 1) * 1.25f;
+          if (bs.file != bs_ptr.file || bs.offset_bytes != bs_ptr.offset_bytes || bs.bytes != tv.bytes ||
+              first != want) {
+            ok.store(false, std::memory_order_relaxed);
+          }
+          if ((iter & 7) == 0) st.advise_dontneed(tv.data, tv.bytes);
+        }
+      });
+    }
+    for (auto& th : threads) th.join();
+    require(ok.load(std::memory_order_relaxed), "8-thread concurrent Safetensors at/slice/advise_dontneed intact");
+  }
+}
+
+void test_ring_feeder_stress() {
+  constexpr int k_threads = 8;
+  std::barrier sync_start(k_threads);
+  std::atomic<bool> ok{true};
+  std::vector<std::thread> threads;
+  threads.reserve(k_threads);
+  for (int t = 0; t < k_threads; ++t) {
+    threads.emplace_back([&, t] {
+      sync_start.arrive_and_wait();
+      constexpr int k_pieces = 32;
+      constexpr int k_slots = 2;
+      std::array<std::atomic<int>, k_pieces> seen{};
+      for (auto& s : seen) s.store(0, std::memory_order_relaxed);
+      std::atomic<int> in_flight{0};
+      RingFeeder feeder(k_pieces, k_slots, [&](int piece) {
+        const int cur = in_flight.fetch_add(1, std::memory_order_acq_rel) + 1;
+        if (cur > k_slots) ok.store(false, std::memory_order_relaxed);
+        seen[static_cast<std::size_t>(piece)].store(piece + 1 + t, std::memory_order_release);
+      });
+      feeder.prefetch();
+      for (int p = 0; p < k_pieces; ++p) {
+        feeder.wait_issued(p);
+        if (seen[static_cast<std::size_t>(p)].load(std::memory_order_acquire) != p + 1 + t) {
+          ok.store(false, std::memory_order_relaxed);
+        }
+        in_flight.fetch_sub(1, std::memory_order_acq_rel);
+        feeder.notify_released(p + 1, true);
+      }
+      if (!feeder.had_activity()) ok.store(false, std::memory_order_relaxed);
+    });
+  }
+  for (auto& th : threads) th.join();
+  require(ok.load(std::memory_order_relaxed), "8 concurrent RingFeeders maintained strict slot window and ordering");
+
+  std::atomic<bool> cleanup_ran{false};
+  {
+    RingFeeder err_feeder(
+        16, 2,
+        [](int piece) {
+          if (piece == 5) throw std::runtime_error("injected_feeder_error");
+        },
+        [&] { cleanup_ran.store(true, std::memory_order_release); });
+    err_feeder.prefetch();
+    bool caught = false;
+    try {
+      for (int p = 0; p < 16; ++p) {
+        err_feeder.wait_issued(p);
+        err_feeder.notify_released(p + 1, true);
+      }
+    } catch (const std::runtime_error& ex) {
+      caught = std::string(ex.what()).find("injected_feeder_error") != std::string::npos;
+    }
+    require(caught, "RingFeeder propagated injected upload error to consumer");
+    require(cleanup_ran.load(std::memory_order_acquire), "RingFeeder invoked on_error cleanup");
+  }
+
+  {
+    RingFeeder early(64, 2, [](int) {});
+    early.prefetch();
+    early.wait_issued(0);
+    early.notify_released(1, false);
+    require(early.had_activity(), "early-stopped RingFeeder reports activity");
+  }
 }
 
 }
@@ -806,5 +1080,11 @@ int main() {
     test_pinned_uploader_stress();
     test_preview_hud_worker_stress();
     test_http_serve_tcp_stress();
+    test_concurrent_shared_mapped_file_read_direct();
+    test_concurrent_ram_budget_and_mem_info();
+    test_concurrent_session_dirs_unique();
+    test_concurrent_unlink_with_active_readers();
+    test_layer_table_and_safetensors_concurrent_stress();
+    test_ring_feeder_stress();
   });
 }

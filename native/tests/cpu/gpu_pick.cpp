@@ -1,12 +1,15 @@
 #include "check.h"
 #include "core/os.h"
 #include "core/safetensors.h"
+#include "models/common/vram.h"
 #include "models/h3/options.h"
 #include "gpu/profile.h"
 
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <string>
+#include <tuple>
 #include <vector>
 
 using namespace h3;
@@ -30,10 +33,38 @@ void write_tiny_st(const fs::path& path, const std::vector<std::string>& names) 
   write_safetensors(path, views);
 }
 
+
+void test_dram_peak() {
+  struct Bus {
+    const char* gpu;
+    int mem_clock_khz;
+    int bus_bits;
+    bool is_integrated;
+    double peak_gbps;
+  };
+  const Bus buses[] = {
+      {"RTX 3090", 9751000, 384, false, 936.096},
+      {"RTX 4090", 10501000, 384, false, 1008.096},
+      {"A100 40GB", 1215000, 5120, false, 1555.2},
+      {"GB10", 8533000, 256, true, 273.056},
+  };
+  for (const Bus& bus : buses) {
+    const double peak = gpu::dram_peak_gbps(bus.mem_clock_khz, bus.bus_bits, bus.is_integrated);
+    check::require(std::fabs(peak - bus.peak_gbps) <= 1e-9 * bus.peak_gbps,
+                   std::string(bus.gpu) + " DRAM peak, expected " + std::to_string(bus.peak_gbps) +
+                       " GB/s, got " + std::to_string(peak));
+  }
+  check::require(std::fabs(gpu::dram_peak_gbps(8533000, 256, false) - 546.112) <= 1e-9 * 546.112,
+                 "the discrete rule would count the GB10 bus twice");
+  check::require(gpu::dram_peak_gbps(0, 256, true) == 0.0 && gpu::dram_peak_gbps(8533000, 0, true) == 0.0,
+                 "a missing clock or bus width peaks at zero");
+}
+
 }
 
 int main() {
   return check::run("gpu_pick", [] {
+    test_dram_peak();
     const gpu::Facts rtx3090 = facts(86, 82, 6, 24);
     const gpu::Facts rtx4090 = facts(89, 128, 72, 24);
     const gpu::Facts h100 = facts(90, 132, 50, 80);
@@ -69,6 +100,24 @@ int main() {
       const gpu::Profile w4a8 = gpu::pick(row.facts, {.weights = linear::Format::int4, .linear = linear::Path::w4a8});
       check::require(gpu::name(w4a8.precision) == row.int4_precision,
                      std::string(row.gpu) + " explicit dit=w4a8, got " + gpu::name(w4a8.precision));
+    }
+
+    for (const auto& [name, cc, sms, l2, vram_gb, want_prec] :
+         std::vector<std::tuple<const char*, int, int, std::size_t, std::size_t, const char*>>{
+             {"rtx3070-8gb", 86, 46, 4, 8, "int8.base.mma_int8.mma_int8"},
+             {"rtx4070-12gb", 89, 46, 36, 12, "int8.base.mma_fp8.mma_fp8"},
+             {"rtx4080-16gb", 89, 76, 64, 16, "int8.base.mma_fp8.mma_fp8"},
+             {"rtx5080-16gb", 120, 84, 64, 16, "int8.base.mma_fp8.mma_fp8"},
+         }) {
+      const gpu::Facts consumer = facts(cc, sms, l2, vram_gb);
+      const gpu::Profile p = gpu::pick(consumer, {});
+      check::require(gpu::name(p.precision) == want_prec && p.facts.vram == (vram_gb << 30),
+                     std::string(name) + " precision and VRAM facts");
+      const std::size_t inflated_cuda_free = (vram_gb + 16) << 30;
+      const std::size_t physical_nvml_free = (vram_gb - 2) << 30;
+      const std::size_t wddm_budget = vram::usable_from_free(inflated_cuda_free, physical_nvml_free, true, 0, 0, 0);
+      check::require(wddm_budget == vram::budget_from_raw(physical_nvml_free) && wddm_budget < consumer.vram,
+                     std::string(name) + " WDDM free-VRAM clamp must stay below physical VRAM");
     }
 
     const gpu::Overrides explicit_w4a4{.weights = linear::Format::int4, .linear = linear::Path::base};

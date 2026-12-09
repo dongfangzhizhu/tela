@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <limits>
 #include <span>
 
 namespace h3::vram {
@@ -10,11 +11,22 @@ constexpr std::size_t k_ctx_overhead_bytes = std::size_t(450) << 20;
 constexpr std::size_t k_min_safety_bytes = std::size_t(128) << 20;
 constexpr std::size_t k_max_safety_bytes = std::size_t(512) << 20;
 
+constexpr std::size_t sat_add(std::size_t a, std::size_t b) noexcept {
+  return a > std::numeric_limits<std::size_t>::max() - b ? std::numeric_limits<std::size_t>::max() : a + b;
+}
 constexpr std::size_t sat_sub(std::size_t a, std::size_t b) noexcept { return a > b ? a - b : 0; }
 constexpr std::size_t safety_bytes(std::size_t raw) noexcept {
   return std::clamp(raw / 16, k_min_safety_bytes, k_max_safety_bytes);
 }
 constexpr std::size_t budget_from_raw(std::size_t raw) noexcept { return sat_sub(raw, safety_bytes(raw)); }
+constexpr std::size_t usable_from_free(std::size_t cuda_free_bytes, std::size_t nvml_free_bytes, bool has_nvml_free,
+                                       std::size_t owned_bytes, std::size_t cap_bytes,
+                                       std::size_t fixed_bytes = 0) noexcept {
+  const std::size_t free_bytes = has_nvml_free ? std::min(cuda_free_bytes, nvml_free_bytes) : cuda_free_bytes;
+  const std::size_t hw = sat_add(free_bytes, owned_bytes);
+  const std::size_t raw = cap_bytes > 0 ? std::min(hw, sat_sub(cap_bytes, k_ctx_overhead_bytes)) : hw;
+  return sat_sub(budget_from_raw(raw), fixed_bytes);
+}
 
 std::size_t usable_bytes(int device, std::size_t owned_bytes, std::size_t cap_bytes, std::size_t fixed_bytes = 0);
 int fit_resident(std::size_t avail_bytes, std::span<const std::size_t> block_bytes,

@@ -34,6 +34,8 @@ struct Options {
   std::vector<lora::File> loras;
   int device = 0;
   std::size_t vram_budget_bytes = 0;
+  std::size_t ram_budget_bytes = 0;
+  std::filesystem::path spill_dir;
   int gpu_limit = 100;
   PreviewMode preview = PreviewMode::auto_;
   bool is_cache = true;
@@ -53,6 +55,8 @@ struct Options {
   bool has_reset = false;
   bool has_explicit_models = false;
   bool has_explicit_vram_budget = false;
+  bool has_explicit_ram_budget = false;
+  bool has_explicit_spill_dir = false;
   bool has_explicit_gpu_limit = false;
   bool has_explicit_preload_codecs = false;
   bool has_explicit_text_encoder = false;
@@ -68,7 +72,13 @@ void apply_env_defaults(Options& opts);
 std::vector<std::pair<int, std::string>> read_preset_lines(std::string_view value);
 bool apply_option(Options& opts, std::string_view normalized_key, std::string_view value, bool& has_loras);
 void apply_pairs(Options& opts, std::span<const std::string_view> pairs, bool& has_loras);
+void dedupe_auto_preset_loras(std::vector<lora::File>& loras, std::size_t& auto_preset_lora_count);
 Options parse(std::span<const std::string_view> pairs, Options base = {});
+using parse::ValidationError;
+
+std::span<const OptionDef> option_defs() noexcept;
+const OptionDef* find_option(std::string_view normalized_key, const Family* family = nullptr) noexcept;
+const OptionDef* find_option_by_role(OptionRole role, const Family* family = nullptr) noexcept;
 bool is_engine_option_key(std::string_view normalized_key) noexcept;
 std::filesystem::path find_preset(std::string_view name, const std::filesystem::path& exe_dir = {});
 std::filesystem::path find_default_preset(const std::filesystem::path& exe_dir = {});

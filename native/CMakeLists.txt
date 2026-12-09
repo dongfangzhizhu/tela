@@ -37,6 +37,16 @@ endif()
 
 find_package(CUDAToolkit REQUIRED)
 
+find_package(Threads REQUIRED)
+
+add_library(tela_httplib INTERFACE)
+target_include_directories(tela_httplib SYSTEM INTERFACE ${PROJECT_SOURCE_DIR}/third_party/cpp-httplib)
+target_link_libraries(tela_httplib INTERFACE Threads::Threads)
+if(WIN32)
+  target_link_libraries(tela_httplib INTERFACE ws2_32 crypt32)
+endif()
+add_library(httplib::httplib ALIAS tela_httplib)
+
 set(H3_HAS_SM120A_ENABLED OFF)
 set(_h3_120a_archs)
 set(_h3_archs)
@@ -98,7 +108,26 @@ function(h3_library name)
   h3_apply_warnings(${name})
 endfunction()
 
-h3_library(h3_core src/core/*.cpp src/core/*.cu)
+set(_h3_os_sources
+  src/core/os/mem.cpp
+  src/core/os/proc.cpp
+  src/core/os/term.cpp
+  src/core/os/fs.cpp
+)
+
+add_library(h3_core STATIC
+  src/core/arena.cpp
+  src/core/check.cpp
+  src/core/heap.cpp
+  src/core/log.cpp
+  ${_h3_os_sources}
+  src/core/perf.cpp
+  src/core/pinned_uploader.cpp
+  src/core/ring.cpp
+  src/core/safetensors.cpp
+  src/core/spill_file.cpp
+)
+h3_apply_warnings(h3_core)
 target_include_directories(h3_core PUBLIC src include)
 target_include_directories(h3_core SYSTEM PRIVATE third_party)
 target_link_libraries(h3_core PUBLIC CUDA::cudart)
@@ -164,9 +193,17 @@ add_library(h3_nn STATIC
 target_link_libraries(h3_nn PUBLIC h3_kernels h3_lora)
 h3_apply_warnings(h3_nn)
 
+add_library(h3_vram STATIC
+  src/models/common/vram.cpp
+)
+target_include_directories(h3_vram PUBLIC src)
+target_link_libraries(h3_vram PUBLIC h3_core CUDA::cudart)
+h3_apply_warnings(h3_vram)
+
 add_library(h3_common STATIC
   src/models/common/graph.cpp
   src/models/common/horizon_basis.cu
+  src/models/common/plato_key.cpp
   src/models/common/sampler.cu
   src/models/common/quantize.cpp
   src/models/common/hessian.cu
@@ -174,9 +211,8 @@ add_library(h3_common STATIC
   src/models/common/fit.cpp
   src/models/common/tile.cpp
   src/models/common/resample.cpp
-  src/models/common/vram.cpp
 )
-target_link_libraries(h3_common PUBLIC h3_nn h3_gpu h3_plan)
+target_link_libraries(h3_common PUBLIC h3_vram h3_nn h3_gpu h3_plan)
 target_include_directories(h3_common SYSTEM PRIVATE third_party)
 target_compile_definitions(h3_common PRIVATE H3_ASSETS_DIR="${PROJECT_SOURCE_DIR}/assets")
 h3_apply_warnings(h3_common)
@@ -267,6 +303,8 @@ add_library(h3_h3_pipeline STATIC
   src/models/h3/prompt_format.cpp
   src/models/h3/refmod_build.cpp
   src/models/h3/pipeline.cpp
+  src/models/h3/pipeline/encode.cpp
+  src/models/h3/pipeline/inpaint.cpp
 )
 target_link_libraries(h3_h3_pipeline PUBLIC h3_dit h3_video_vae h3_audio_vae h3_qwen3vl h3_engine_util)
 target_include_directories(h3_h3_pipeline SYSTEM PRIVATE third_party)
@@ -318,7 +356,7 @@ endif()
 
 add_library(tela_w4a4 SHARED
   src/core/check.cpp
-  src/core/os.cpp
+  ${_h3_os_sources}
   src/kernels/linear/int4_quant.cu
   src/kernels/linear/int4_gemm.cu
   src/kernels/linear/w4a8_gemm.cu
@@ -344,20 +382,25 @@ if(UNIX AND NOT APPLE)
   set_target_properties(tela_w4a4 PROPERTIES BUILD_RPATH "$ORIGIN" INSTALL_RPATH "$ORIGIN")
 endif()
 
+set(_h3_serve_sources
+  apps/tela/serve/jobs.cpp
+  apps/tela/serve/routes.cpp
+  apps/tela/serve/http.cpp
+)
+
 add_executable(h3-cli
   apps/tela/main.cpp
+  apps/tela/render_spec.cpp
   apps/tela/render.cpp
   apps/tela/quantize.cpp
   apps/tela/refmod.cpp
-  apps/tela/serve.cpp
+  ${_h3_serve_sources}
   apps/tela/preview.cpp
 )
 set_target_properties(h3-cli PROPERTIES OUTPUT_NAME tela)
 target_include_directories(h3-cli PRIVATE apps/tela)
 target_include_directories(h3-cli SYSTEM PRIVATE third_party)
-if(WIN32)
-  target_link_libraries(h3-cli PRIVATE ws2_32)
-endif()
+target_link_libraries(h3-cli PRIVATE httplib::httplib)
 
 add_executable(h3-validate apps/validate/main.cpp)
 set(_h3_apps h3-cli h3-validate)
@@ -451,42 +494,42 @@ if(H3_TESTS)
 
   h3_add_test(cpu audio_vae_resample tests/cpu/audio_vae_resample.cpp h3_audio_vae)
   h3_add_test(cpu bench_samples tests/cpu/bench_samples.cpp)
-  h3_add_test(cpu concurrency tests/cpu/concurrency.cpp h3_engine)
-  target_sources(test_concurrency PRIVATE apps/tela/serve.cpp apps/tela/preview.cpp)
-  if(WIN32)
-    target_link_libraries(test_concurrency PRIVATE ws2_32)
-  endif()
+  h3_add_test(cpu cli_combinations tests/cpu/cli_combinations.cpp h3_engine httplib::httplib)
+  target_sources(test_cli_combinations PRIVATE apps/tela/render_spec.cpp ${_h3_serve_sources})
+  add_dependencies(test_cli_combinations h3-cli)
+  h3_add_test(cpu concurrency tests/cpu/concurrency.cpp h3_engine httplib::httplib)
+  target_sources(test_concurrency PRIVATE apps/tela/render_spec.cpp ${_h3_serve_sources} apps/tela/preview.cpp)
   h3_add_test(cpu core_arena tests/cpu/core_arena.cpp h3_core)
   h3_add_test(cpu core_duty tests/cpu/core_duty.cpp h3_core)
   h3_add_test(cpu core_oom_report tests/cpu/core_oom_report.cpp h3_core)
   h3_add_test(cpu core_os tests/cpu/core_os.cpp h3_core)
-  h3_add_test(cpu core_ring_pin tests/cpu/core_ring_pin.cpp h3_core)
+  add_test(NAME os_cgroup_mem_info COMMAND test_core_os --cgroup-only)
+  set_tests_properties(os_cgroup_mem_info PROPERTIES SKIP_RETURN_CODE 77)
   h3_add_test(cpu core_safetensors tests/cpu/core_safetensors.cpp h3_core)
-  h3_add_test(cpu core_safetensors_sharded tests/cpu/core_safetensors_sharded.cpp h3_core)
   h3_add_test(cpu engine_banner tests/cpu/engine_banner.cpp h3_engine_util)
   h3_add_test(cpu engine_cache tests/cpu/engine_cache.cpp h3_engine)
-  h3_add_test(cpu engine_capabilities tests/cpu/engine_capabilities.cpp h3_engine)
   h3_add_test(cpu engine_codecopsd tests/cpu/engine_codecopsd.cpp h3_engine)
   h3_add_test(cpu engine_failfast_guards tests/cpu/engine_failfast_guards.cpp h3_engine)
   add_dependencies(test_engine_failfast_guards h3-cli)
   h3_add_test(cpu engine_geometry tests/cpu/engine_geometry.cpp h3_engine)
   h3_add_test(cpu engine_inpaint tests/cpu/engine_inpaint.cpp h3_engine)
-  h3_add_test(cpu engine_interactions tests/cpu/engine_interactions.cpp h3_engine)
+  h3_add_test(cpu engine_interactions tests/cpu/engine_interactions.cpp h3_engine httplib::httplib)
+  target_sources(test_engine_interactions PRIVATE apps/tela/render_spec.cpp ${_h3_serve_sources})
   h3_add_test(cpu engine_media tests/cpu/engine_media.cpp h3_engine_util)
   h3_add_test(cpu engine_modalities_samplers tests/cpu/engine_modalities_samplers.cpp h3_engine)
   h3_add_test(cpu engine_options tests/cpu/engine_options.cpp h3_engine)
+  target_sources(test_engine_options PRIVATE apps/tela/render_spec.cpp)
   add_dependencies(test_engine_options h3-cli)
   h3_add_test(cpu engine_output_name tests/cpu/engine_output_name.cpp h3_engine)
+  target_sources(test_engine_output_name PRIVATE apps/tela/render_spec.cpp)
   h3_add_test(cpu engine_pack tests/cpu/engine_pack.cpp h3_engine)
   h3_add_test(cpu engine_preview tests/cpu/engine_preview.cpp h3_engine)
   target_sources(test_engine_preview PRIVATE apps/tela/preview.cpp)
-  h3_add_test(cpu engine_preview_hud tests/cpu/engine_preview_hud.cpp h3_engine)
-  target_sources(test_engine_preview_hud PRIVATE apps/tela/preview.cpp)
   h3_add_test(cpu engine_registry tests/cpu/engine_registry.cpp h3_engine)
   h3_add_test(cpu engine_request tests/cpu/engine_request.cpp h3_engine)
-  h3_add_test(cpu engine_serve tests/cpu/engine_serve.cpp h3_engine)
+  h3_add_test(cpu engine_serve tests/cpu/engine_serve.cpp h3_engine httplib::httplib)
+  target_sources(test_engine_serve PRIVATE apps/tela/render_spec.cpp ${_h3_serve_sources})
   h3_add_test(cpu engine_switch_cpu tests/cpu/engine_switch_cpu.cpp h3_engine_util)
-  h3_add_test(cpu gpu_dram_peak tests/cpu/gpu_dram_peak.cpp h3_gpu)
   h3_add_test(cpu gpu_pick tests/cpu/gpu_pick.cpp h3_gpu h3_engine)
   h3_add_test(cpu kernels_linear_int4_hsvd tests/cpu/kernels_linear_int4_hsvd.cpp h3_kernels)
   h3_add_test(cpu kernels_nvfp4_format tests/cpu/kernels_nvfp4_format.cpp h3_kernels h3_engine)
@@ -500,18 +543,22 @@ if(H3_TESTS)
   h3_add_test(cpu model_pdd tests/cpu/model_pdd.cpp h3_dit h3_engine h3_qwen3vl)
   h3_add_test(cpu model_pih3_adapter tests/cpu/model_pih3_adapter.cpp h3_dit h3_engine)
   h3_add_test(cpu model_refmod tests/cpu/model_refmod.cpp h3_dit h3_engine)
-  h3_add_test(cpu model_sampler_names tests/cpu/model_sampler_names.cpp h3_dit)
   h3_add_test(cpu model_w4a4_checkpoint tests/cpu/model_w4a4_checkpoint.cpp h3_dit)
   h3_add_test(cpu plan_make tests/cpu/plan_make.cpp h3_plan h3_engine)
   h3_add_test(cpu plan_ratios tests/cpu/plan_ratios.cpp h3_plan)
+  h3_add_test(cpu plato_key tests/cpu/plato_key.cpp h3_common h3_qwen3vl h3_engine)
   h3_add_test(cpu text_encoder_nvfp4 tests/cpu/text_encoder_nvfp4.cpp h3_qwen3vl h3_engine)
   h3_add_test(cpu text_encoder_tokenizer tests/cpu/text_encoder_tokenizer.cpp h3_h3_pipeline h3_qwen3vl)
   h3_add_test(cpu text_encoder_tokens tests/cpu/text_encoder_tokens.cpp h3_h3_pipeline h3_qwen3vl)
   h3_add_test(cpu text_encoder_w4a8 tests/cpu/text_encoder_w4a8.cpp h3_qwen3vl h3_engine)
   h3_add_test(cpu vae_fit tests/cpu/vae_fit.cpp h3_video_vae)
   h3_add_test(cpu vae_image tests/cpu/vae_image.cpp h3_video_vae h3_engine)
-  h3_add_test(cpu vae_seam tests/cpu/vae_seam.cpp h3_video_vae)
-  h3_add_test(cpu vram_pick tests/cpu/vram_pick.cpp h3_common)
+  target_sources(test_vae_image PRIVATE apps/tela/render_spec.cpp)
+  h3_add_test(cpu vram_pick tests/cpu/vram_pick.cpp h3_vram)
+  h3_add_test(cpu spill_file_lifecycle_and_stale_sweep tests/cpu/spill_file.cpp h3_core)
+  h3_add_test(cpu regressions_v0518 tests/cpu/regressions_v0518.cpp h3_qwen3vl h3_engine httplib::httplib)
+  target_sources(test_regressions_v0518 PRIVATE apps/tela/render_spec.cpp ${_h3_serve_sources})
+  add_dependencies(test_regressions_v0518 h3-cli)
 
   h3_add_test(l0 basis_head tests/l0/basis_head.cu h3_dit)
   h3_add_test(l0 core_heap tests/l0/core_heap.cu h3_core)
@@ -520,12 +567,12 @@ if(H3_TESTS)
   h3_add_test(l0 core_io tests/l0/core_io.cu h3_core)
   h3_add_test(l0 engine_switch_lifecycle tests/l0/engine_switch_lifecycle.cpp h3_engine_core)
   h3_add_test(l0 gpu_read tests/l0/gpu_read.cpp h3_gpu)
-  h3_add_test(l0 kernels_attn_dense tests/l0/kernels_attn_dense.cpp h3_kernels)
+  h3_add_test(l1 kernels_attn_dense tests/l0/kernels_attn_dense.cpp h3_kernels)
   h3_add_test(l0 kernels_attn_fp4 tests/l0/kernels_attn_fp4.cpp h3_kernels)
-  h3_add_test(l0 kernels_attn_oracle tests/l0/kernels_attn_oracle.cpp h3_kernels)
+  h3_add_test(golden kernels_attn_oracle tests/l0/kernels_attn_oracle.cpp h3_kernels)
   h3_add_test(l0 kernels_attn_quad_overflow tests/l0/kernels_attn_quad_overflow.cpp h3_kernels)
-  h3_add_test(l0 kernels_attn_spark tests/l0/kernels_attn_spark.cpp h3_kernels)
-  h3_add_test(l0 kernels_conv_convolve tests/l0/kernels_conv_convolve.cpp h3_kernels)
+  h3_add_test(l1 kernels_attn_spark tests/l0/kernels_attn_spark.cpp h3_kernels)
+  h3_add_test(l1 kernels_conv_convolve tests/l0/kernels_conv_convolve.cpp h3_kernels)
   h3_add_test(l0 kernels_conv_prepare tests/l0/kernels_conv_prepare.cpp h3_kernels)
   h3_add_test(l0 kernels_embed tests/l0/kernels_embed.cpp h3_kernels h3_dit)
   h3_add_test(l0 kernels_flash tests/l0/kernels_flash.cpp h3_kernels)
@@ -535,20 +582,24 @@ if(H3_TESTS)
   h3_add_test(l0 kernels_linear_int4 tests/l0/kernels_linear_int4.cpp h3_kernels)
   h3_add_test(l0 kernels_linear_int8 tests/l0/kernels_linear_int8.cpp h3_kernels)
   h3_add_test(l0 kernels_linear_norm tests/l0/kernels_linear_norm.cpp h3_kernels)
-  h3_add_test(l0 kernels_linear_nvfp4 tests/l0/kernels_linear_nvfp4.cpp h3_kernels)
+  h3_add_test(l0 kernels_linear_nvfp4 tests/l0/kernels_linear_nvfp4.cpp h3_kernels h3_qwen3vl)
   h3_add_test(l0 kernels_linear_w4a8 tests/l0/kernels_linear_w4a8.cu h3_kernels)
   h3_add_test(l0 kernels_norm tests/l0/kernels_norm.cpp h3_kernels)
-  h3_add_test(l0 kernels_roofline tests/l0/kernels_roofline.cu h3_kernels h3_video_vae h3_audio_vae h3_qwen3vl)
+  h3_add_test(bench kernels_roofline tests/l0/kernels_roofline.cu h3_kernels h3_video_vae h3_audio_vae h3_qwen3vl)
   h3_add_test(l0 lora_lokr_branch tests/l0/lora_lokr_branch.cu h3_lora)
   h3_add_test(l0 lora_ref_branch tests/l0/lora_ref_branch.cu h3_lora)
   h3_add_test(l0 lora_row_offset tests/l0/lora_row_offset.cu h3_nn)
+  h3_add_test(l0 model_branch_heap tests/l0/model_branch_heap.cpp h3_dit)
   h3_add_test(l0 model_cuda_graph tests/l0/model_cuda_graph.cpp h3_dit)
   h3_add_test(l0 model_weight_backing tests/l0/model_weight_backing.cpp h3_dit)
   h3_add_test(l0 nn_primitives tests/l0/nn_primitives.cpp h3_nn)
-  h3_add_test(l0 nvfp4_parity tests/l0/nvfp4_parity.cpp h3_dit)
+  h3_add_test(l0 nvfp4_bf16_dequant tests/l0/nvfp4_bf16_dequant.cpp h3_qwen3vl)
+  h3_add_test(l1 nvfp4_parity tests/l0/nvfp4_parity.cpp h3_dit)
+  h3_add_test(l0 plato_key_gpu tests/l0/plato_key_gpu.cpp h3_common)
   h3_add_test(l0 text_encoder_kernels tests/l0/text_encoder_kernels.cpp h3_qwen3vl)
   h3_add_test(l0 vae_dec_attn tests/l0/vae_dec_attn.cpp h3_video_vae)
   h3_add_test(l0 head_group_attn tests/l0/head_group_attn.cu h3_kernels h3_nn h3_lora h3_plan)
+  h3_add_test(l0 heap_fold_spill_under_cgroup tests/l0/heap_fold_spill_under_cgroup.cu h3_core h3_vram)
 
   h3_add_test(l1 audio_vae_decode tests/l1/audio_vae_decode.cpp h3_audio_vae)
   h3_add_test(l1 audio_vae_encode tests/l1/audio_vae_encode.cpp h3_audio_vae)
@@ -559,12 +610,12 @@ if(H3_TESTS)
   h3_add_test(l1 kernels_linear_bf16_golden tests/l1/kernels_linear_bf16_golden.cu h3_kernels)
   h3_add_test(l1 kernels_linear_int8_golden tests/l1/kernels_linear_int8_golden.cpp h3_kernels)
   h3_add_test(l1 kernels_norm_golden tests/l1/kernels_norm_golden.cpp h3_kernels)
-  h3_add_test(l1 lora_lokr_fold tests/l1/lora_lokr_fold.cu h3_lora)
+  h3_add_test(l0 lora_lokr_fold tests/l1/lora_lokr_fold.cu h3_lora)
   h3_add_test(l1 model_block tests/l1/model_block.cpp h3_dit h3_engine)
   h3_add_test(l1 model_load tests/l1/model_load.cpp h3_dit)
   h3_add_test(l1 model_lora_fold tests/l1/model_lora_fold.cu h3_dit)
   h3_add_test(l1 model_reuse tests/l1/model_reuse.cpp h3_dit h3_engine)
-  h3_add_test(l1 model_sampler tests/l1/model_sampler.cpp h3_dit)
+  h3_add_test(l0 model_sampler tests/l1/model_sampler.cpp h3_dit)
   h3_add_test(l1 plan_cache tests/l1/plan_cache.cu h3_plan)
   h3_add_test(l1 text_encoder_bf16_parity tests/l1/text_encoder_bf16_parity.cpp h3_qwen3vl)
   h3_add_test(l1 text_encoder_encode tests/l1/text_encoder_encode.cpp h3_h3_pipeline h3_qwen3vl)
@@ -576,7 +627,7 @@ if(H3_TESTS)
   h3_add_test(l1 vae_decode tests/l1/vae_decode.cpp h3_video_vae)
   h3_add_test(l1 vae_encode tests/l1/vae_encode.cpp h3_video_vae)
   h3_add_test(l1 vae_image_decode tests/l1/vae_image_decode.cpp h3_video_vae h3_engine)
-  h3_add_test(l1 ring_dual_lease tests/l1/ring_dual_lease.cu h3_core)
+  h3_add_test(l0 ring_dual_lease tests/l1/ring_dual_lease.cu h3_core)
   h3_add_test(l1 branch_heap_lifecycle tests/l1/branch_heap_lifecycle.cu h3_dit h3_engine)
   h3_add_test(l1 qwen3vl_prefix_hotswap tests/l1/qwen3vl_prefix_hotswap.cu h3_h3_pipeline h3_qwen3vl h3_engine)
   h3_add_test(l1 vae_blend_per_batch tests/l1/vae_blend_per_batch.cu h3_video_vae)

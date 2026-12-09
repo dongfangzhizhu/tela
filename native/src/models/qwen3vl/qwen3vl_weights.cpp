@@ -46,9 +46,13 @@ namespace {
 namespace fs = std::filesystem;
 
 constexpr std::size_t k_align = 256;
+static_assert(k_align == LayerTable::k_align_bytes);
 constexpr int k_pack_threads = 12;
-constexpr char k_w4_magic[8] = {'H', '3', 'T', 'E', 'W', '4', 'G', '3'};
+constexpr std::array<char, 8> k_w4_magic = {'H', '3', 'T', 'E', 'W', '4', 'G', '3'};
 constexpr std::uint64_t k_w4_version = 5;
+constexpr std::array<char, 8> k_comfy_nvfp4_magic = {'H', '3', 'T', 'E', 'N', 'V', '4', 'C'};
+constexpr std::uint64_t k_comfy_nvfp4_version = 1;
+constexpr std::size_t k_cache_free_headroom_bytes = std::size_t(4) << 30;
 constexpr std::array<std::string_view, 1> k_empty_root = {""};
 
 using detail::release_checkpoint_pages;
@@ -181,6 +185,7 @@ void run_parallel(int num_threads, std::size_t count, Fn&& fn) {
 }
 
 bool should_pin_host(std::size_t bytes) {
+  if (os::prefers_nvme_spill(bytes)) return false;
   if (bytes > os::host_pin_limit_bytes()) return false;
   const os::HostMemInfo mem = os::host_mem_info();
   if (mem.total_bytes == 0) return true;
@@ -636,90 +641,219 @@ void pack_w4_rows(const W4Job& job, int row_begin, int row_end) {
   }
 }
 
-struct W4CacheHeader {
+struct PackedCacheHeader {
   char magic[8];
   std::uint64_t version, total_bytes, ckpt_bytes, ckpt_mtime, pad[507];
 };
-static_assert(sizeof(W4CacheHeader) == 4096);
+static_assert(sizeof(PackedCacheHeader) == 4096);
 
-fs::path w4_cache_path(const fs::path& ckpt_path, std::uint64_t& ckpt_bytes, std::uint64_t& ckpt_mtime) {
-  ckpt_bytes = ckpt_mtime = 0;
+struct PackedCacheSpec {
+  fs::path path;
+  std::array<char, 8> magic{};
+  std::uint64_t version = 0;
+  std::uint64_t ckpt_bytes = 0;
+  std::uint64_t ckpt_mtime = 0;
+  const char* tag = "";
+};
+
+bool read_ckpt_stamp(const fs::path& ckpt_path, std::uint64_t& bytes, std::uint64_t& mtime) {
+  bytes = mtime = 0;
   std::error_code ec;
-  if (ckpt_path.empty() || !fs::is_regular_file(ckpt_path, ec)) return {};
-  ckpt_bytes = fs::file_size(ckpt_path, ec);
-  if (ec) return {};
+  if (ckpt_path.empty() || !fs::is_regular_file(ckpt_path, ec)) return false;
+  bytes = fs::file_size(ckpt_path, ec);
+  if (ec) return false;
   const auto mt = fs::last_write_time(ckpt_path, ec);
-  if (ec) return {};
-  ckpt_mtime = static_cast<std::uint64_t>(mt.time_since_epoch().count());
-
-  const fs::path root = parse::default_cache_dir();
-  if (root.empty()) return {};
-  return root / "text-w4a16" / (ckpt_path.stem().string() + "_w4g32_v5_" + std::to_string(ckpt_bytes) + ".bin");
-}
-
-bool try_load_w4_cache(const fs::path& path, std::byte* dst, std::size_t total, std::uint64_t ckpt_bytes,
-                       std::uint64_t ckpt_mtime) {
-  std::error_code ec;
-  if (path.empty() || !fs::is_regular_file(path, ec)) return false;
-  os::MappedFile mapped;
-  try {
-    mapped = os::MappedFile(path);
-  } catch (...) {
-    return false;
-  }
-  if (mapped.size() != sizeof(W4CacheHeader) + total) return false;
-  W4CacheHeader hdr{};
-  std::memcpy(&hdr, mapped.data(), sizeof(hdr));
-  if (std::memcmp(hdr.magic, k_w4_magic, 8) != 0 || hdr.version != k_w4_version ||
-      hdr.total_bytes != total || hdr.ckpt_bytes != ckpt_bytes || hdr.ckpt_mtime != ckpt_mtime)
-    return false;
-
-  const ByteSource src{mapped.data() + sizeof(hdr), total, &mapped, sizeof(hdr)};
-  const bool was_warm = detail::source_uses_mmap(src);
-  PinnedUploader loader("text_w4_cache");
-  loader.read_host(dst, src);
-  if (was_warm) detail::release_mapped_pages(mapped);
+  if (ec) return false;
+  mtime = static_cast<std::uint64_t>(mt.time_since_epoch().count());
   return true;
 }
 
-void try_save_w4_cache(const fs::path& path, const std::byte* src, std::size_t total, std::uint64_t ckpt_bytes,
-                       std::uint64_t ckpt_mtime) {
-  if (path.empty()) return;
-  std::error_code ec;
-  fs::create_directories(path.parent_path(), ec);
-  if (ec) return;
-  quant::sweep_stale_temps(path.parent_path(), "text_w4");
-  const auto sp = fs::space(path.parent_path(), ec);
-  if (ec || sp.available < total + (std::size_t(6) << 30)) return;
-  fs::path tmp = path;
-  tmp += ".tmp." + std::to_string(os::process_id());
-  std::FILE* fp = os::open_file_write(tmp);
-  if (!fp) return;
-  bool ok = false;
-  try {
-    W4CacheHeader hdr{};
-    std::memcpy(hdr.magic, k_w4_magic, 8);
-    hdr.version = k_w4_version, hdr.total_bytes = total, hdr.ckpt_bytes = ckpt_bytes, hdr.ckpt_mtime = ckpt_mtime;
-    auto write_all = [&](const void* buf, std::size_t len) {
+PackedCacheSpec w4_cache_spec(const fs::path& ckpt_path, bool load_vision) {
+  PackedCacheSpec spec{{}, k_w4_magic, k_w4_version, 0, 0, "text_w4"};
+  if (!read_ckpt_stamp(ckpt_path, spec.ckpt_bytes, spec.ckpt_mtime)) return spec;
+  const fs::path root = parse::default_cache_dir();
+  if (!root.empty()) {
+    spec.path = root / "text-w4a16" /
+                (ckpt_path.stem().string() + "_w4g32_v5_" + std::to_string(spec.ckpt_bytes) +
+                 (load_vision ? "" : "_txt") + ".bin");
+  }
+  return spec;
+}
+
+PackedCacheSpec comfy_nvfp4_cache_spec(const fs::path& ckpt_path, bool load_vision, bool has_pre_scale) {
+  PackedCacheSpec spec{{}, k_comfy_nvfp4_magic, k_comfy_nvfp4_version, 0, 0, "text_nvfp4_comfy"};
+  if (!read_ckpt_stamp(ckpt_path, spec.ckpt_bytes, spec.ckpt_mtime)) return spec;
+  const fs::path root = parse::default_cache_dir();
+  if (!root.empty()) {
+    spec.path = root / "text-nvfp4-comfy" /
+                (ckpt_path.stem().string() + "_nvfp4_v1_" + std::to_string(spec.ckpt_bytes) + "_" +
+                 std::to_string(spec.ckpt_mtime) + (load_vision ? "_vis" : "_txt") +
+                 (has_pre_scale ? "_pre" : "_nopre") + ".bin");
+  }
+  return spec;
+}
+
+struct PackedLayerCache {
+  static bool header_matches(const os::MappedFile& mapped, const PackedCacheSpec& spec, std::size_t total) noexcept {
+    if (mapped.size() != sizeof(PackedCacheHeader) + total) return false;
+    PackedCacheHeader hdr{};
+    std::memcpy(&hdr, mapped.data(), sizeof(hdr));
+    return std::memcmp(hdr.magic, spec.magic.data(), 8) == 0 && hdr.version == spec.version &&
+           hdr.total_bytes == total && hdr.ckpt_bytes == spec.ckpt_bytes && hdr.ckpt_mtime == spec.ckpt_mtime;
+  }
+
+  static std::shared_ptr<const os::MappedFile> open_mapped(const PackedCacheSpec& spec, std::size_t total) {
+    std::error_code ec;
+    if (spec.path.empty() || !fs::is_regular_file(spec.path, ec)) return nullptr;
+    std::shared_ptr<os::MappedFile> mapped;
+    try {
+      mapped = std::make_shared<os::MappedFile>(spec.path);
+    } catch (...) {
+      return nullptr;
+    }
+    if (!header_matches(*mapped, spec, total)) return nullptr;
+    detail::release_mapped_pages(*mapped);
+    return mapped;
+  }
+
+  static bool load_ram(const PackedCacheSpec& spec, std::byte* dst, std::size_t total) {
+    std::error_code ec;
+    if (spec.path.empty() || !fs::is_regular_file(spec.path, ec)) return false;
+    os::MappedFile mapped;
+    try {
+      mapped = os::MappedFile(spec.path);
+    } catch (...) {
+      return false;
+    }
+    if (!header_matches(mapped, spec, total)) return false;
+    const ByteSource src{mapped.data() + sizeof(PackedCacheHeader), total, &mapped, sizeof(PackedCacheHeader)};
+    const bool was_warm = detail::source_uses_mmap(src);
+    PinnedUploader loader(spec.tag);
+    loader.read_host(dst, src);
+    if (was_warm) detail::release_mapped_pages(mapped);
+    return true;
+  }
+
+  class Writer {
+   public:
+    Writer() noexcept = default;
+    ~Writer() noexcept { abort(); }
+    Writer(const Writer&) = delete;
+    Writer& operator=(const Writer&) = delete;
+    Writer(Writer&& o) noexcept
+        : fp_(std::exchange(o.fp_, nullptr)), tmp_(std::move(o.tmp_)), dst_(std::move(o.dst_)),
+          written_(std::exchange(o.written_, 0)), expected_(std::exchange(o.expected_, 0)) {}
+    Writer& operator=(Writer&& o) noexcept {
+      if (this != &o) {
+        abort();
+        fp_ = std::exchange(o.fp_, nullptr), tmp_ = std::move(o.tmp_), dst_ = std::move(o.dst_);
+        written_ = std::exchange(o.written_, 0), expected_ = std::exchange(o.expected_, 0);
+      }
+      return *this;
+    }
+
+    static std::optional<Writer> open(const PackedCacheSpec& spec, std::size_t total) {
+      if (spec.path.empty()) return std::nullopt;
+      std::error_code ec;
+      const fs::path dir = spec.path.parent_path();
+      fs::create_directories(dir, ec);
+      if (ec || !fs::is_directory(dir, ec)) return std::nullopt;
+      quant::sweep_stale_temps(dir, spec.tag);
+      const auto sp = fs::space(dir, ec);
+      if (ec || sp.available < k_cache_free_headroom_bytes || sp.available - k_cache_free_headroom_bytes < total)
+        return std::nullopt;
+      fs::path tmp = spec.path;
+      tmp += ".tmp." + std::to_string(os::process_id());
+      std::FILE* fp = os::open_file_write(tmp);
+      if (!fp) return std::nullopt;
+      Writer w;
+      w.fp_ = fp, w.tmp_ = std::move(tmp), w.dst_ = spec.path, w.expected_ = total;
+      PackedCacheHeader hdr{};
+      std::memcpy(hdr.magic, spec.magic.data(), 8);
+      hdr.version = spec.version, hdr.total_bytes = total;
+      hdr.ckpt_bytes = spec.ckpt_bytes, hdr.ckpt_mtime = spec.ckpt_mtime;
+      if (!w.write_raw(&hdr, sizeof(hdr))) {
+        w.abort();
+        return std::nullopt;
+      }
+      return w;
+    }
+
+    bool write_bytes(const void* buf, std::size_t len) {
+      if (!fp_ || !write_raw(buf, len)) return false;
+      written_ += len;
+      return true;
+    }
+
+    bool write_piece(const void* buf, std::size_t raw_bytes) {
+      if (!write_bytes(buf, raw_bytes)) return false;
+      const std::size_t pad = round_up(raw_bytes, k_align) - raw_bytes;
+      if (pad == 0) return true;
+      alignas(k_align) static constexpr std::byte k_zeros[k_align]{};
+      return write_bytes(k_zeros, pad);
+    }
+
+    bool finish() {
+      if (!fp_ || written_ != expected_) {
+        abort();
+        return false;
+      }
+      bool ok = false;
+      try {
+        ok = (std::fflush(fp_) == 0);
+        if (ok) os::sync_file(fp_, tmp_);
+        ok = (std::fclose(fp_) == 0) && ok;
+        fp_ = nullptr;
+        if (ok) os::atomic_replace(tmp_, dst_, true);
+      } catch (...) {
+        ok = false;
+      }
+      if (fp_) {
+        std::fclose(fp_);
+        fp_ = nullptr;
+      }
+      if (!ok) {
+        std::error_code ec;
+        fs::remove(tmp_, ec);
+      }
+      tmp_.clear();
+      return ok;
+    }
+
+    void abort() noexcept {
+      if (fp_) {
+        std::fclose(fp_);
+        fp_ = nullptr;
+      }
+      if (!tmp_.empty()) {
+        std::error_code ec;
+        fs::remove(tmp_, ec);
+        tmp_.clear();
+      }
+    }
+
+   private:
+    bool write_raw(const void* buf, std::size_t len) {
       const auto* ptr = static_cast<const std::byte*>(buf);
       while (len > 0) {
         const std::size_t chunk = std::min<std::size_t>(len, std::size_t(64) << 20);
-        if (std::fwrite(ptr, 1, chunk, fp) != chunk) return false;
+        if (std::fwrite(ptr, 1, chunk, fp_) != chunk) return false;
         ptr += chunk, len -= chunk;
       }
       return true;
-    };
-    ok = write_all(&hdr, sizeof(hdr)) && write_all(src, total) && std::fflush(fp) == 0;
-    if (ok) os::sync_file(fp, tmp);
-    ok = (std::fclose(fp) == 0) && ok;
-    fp = nullptr;
-    if (ok) os::atomic_replace(tmp, path, true);
-  } catch (...) {
-    ok = false;
+    }
+
+    std::FILE* fp_ = nullptr;
+    fs::path tmp_, dst_;
+    std::size_t written_ = 0, expected_ = 0;
+  };
+
+  static void save_ram(const PackedCacheSpec& spec, const std::byte* src, std::size_t total) {
+    if (auto w = Writer::open(spec, total)) {
+      if (w->write_bytes(src, total)) (void)w->finish();
+    }
   }
-  if (fp) std::fclose(fp);
-  if (!ok) fs::remove(tmp, ec);
-}
+};
 
 void load_final_norm(const Safetensors& ckpt, const Config& cfg, Host& host) {
   if (!cfg.has_final_norm) return;
@@ -739,6 +873,47 @@ int pick_vision_pieces(const Config& cfg, bool load_vision, bool prefer_w4) noex
   return (prefer_w4 && is_32b_vision_layout(cfg)) ? k_vision_pieces_w4 : vision_pieces;
 }
 
+struct PieceLayout {
+  std::vector<std::size_t> starts;
+  std::vector<std::size_t> ends;
+  std::size_t total = 0;
+  std::size_t slot = 0;
+};
+
+template <class WalkLayer>
+PieceLayout measure_pieces(const Config& cfg, int v_pieces, WalkLayer&& walk_layer) {
+  const int total_pieces = v_pieces + cfg.layers;
+  Placer sizing(std::vector<std::byte*>(static_cast<std::size_t>(total_pieces), nullptr));
+  if (v_pieces > 0) walk_vision(sizing, cfg, v_pieces);
+  for (int layer = 0; layer < cfg.layers; ++layer) walk_layer(sizing, v_pieces + layer);
+  PieceLayout out;
+  out.starts.resize(static_cast<std::size_t>(total_pieces));
+  out.ends.resize(static_cast<std::size_t>(total_pieces));
+  for (int p = 0; p < total_pieces; ++p) {
+    out.starts[std::size_t(p)] = out.total;
+    out.ends[std::size_t(p)] = sizing.end(p);
+    out.total += round_up(sizing.end(p), k_align);
+    out.slot = std::max(out.slot, sizing.end(p));
+  }
+  return out;
+}
+
+void try_pin_table(LayerTable& store, bool allow_pin) {
+  if (store.spilled() || !allow_pin) return;
+  if (should_pin_host(store.total_bytes())) {
+    if (!store.pin(0, "text_weights_unpinned")) {
+      log("[tela:perf]", "event=text_weights_pin_fallback reason=pinned_alloc_failed impact=pageable_bounce");
+    }
+  } else {
+    perf::state().note("text_weights_unpinned", "host_ram_budget_pageable");
+    log("[tela:perf]", "event=text_weights_pin_fallback reason=host_ram_budget impact=pageable_bounce");
+  }
+  if (!store.is_pinned()) {
+    log("text_weights", std::format("host=pageable gb={:.2f} slot_mb={:.1f} (using pinned bounce staging)",
+                                    double(store.total_bytes()) / 1e9, double(store.slot_bytes()) / 1048576.0));
+  }
+}
+
 struct AllocatedHost {
   Host host;
   std::vector<std::byte*> bases;
@@ -747,40 +922,17 @@ struct AllocatedHost {
 
 template <class WalkLayer>
 AllocatedHost allocate_host(const Config& cfg, WeightPrecision precision, int v_pieces, WalkLayer&& walk_layer_fn,
-                            bool allow_pageable = true, bool allow_pin = true) {
-  const int total_pieces = v_pieces + cfg.layers;
-  Placer sizing(std::vector<std::byte*>(std::size_t(total_pieces), nullptr));
-  if (v_pieces > 0) walk_vision(sizing, cfg, v_pieces);
-  for (int layer = 0; layer < cfg.layers; ++layer) walk_layer_fn(sizing, v_pieces + layer);
-
+                            bool allow_pin = true) {
+  const PieceLayout lay = measure_pieces(cfg, v_pieces, walk_layer_fn);
   AllocatedHost out;
   out.host.precision = precision;
   out.host.vision_piece_count = v_pieces;
-  std::vector<std::size_t> starts(static_cast<std::size_t>(total_pieces));
-  for (int p = 0; p < total_pieces; ++p) {
-    starts[std::size_t(p)] = out.total;
-    out.total += round_up(sizing.end(p), k_align);
-    out.host.pieces.slot_bytes = std::max(out.host.pieces.slot_bytes, sizing.end(p));
-  }
+  out.host.pieces.slot_bytes = lay.slot;
+  out.total = lay.total;
 
+  if (!allow_pin) return out;
   const std::size_t pin_headroom = os::host_pin_headroom_bytes();
-  if (allow_pageable) {
-    out.host.region = Pinned::unpinned(out.total);
-    if (allow_pin && should_pin_host(out.total)) {
-      if (!out.host.region->pin(0, out.total, pin_headroom, "text_weights_unpinned")) {
-        log("[tela:perf]", "event=text_weights_pin_fallback reason=pinned_alloc_failed impact=pageable_bounce");
-      }
-    } else if (allow_pin) {
-      perf::state().note("text_weights_unpinned", "host_ram_budget_pageable");
-      log("[tela:perf]", "event=text_weights_pin_fallback reason=host_ram_budget impact=pageable_bounce");
-    }
-    if (!out.host.is_pinned()) {
-      log("text_weights", std::format("host=pageable gb={:.2f} slot_mb={:.1f} (using pinned bounce staging)",
-                                        double(out.total) / 1e9, double(out.host.pieces.slot_bytes) / 1048576.0));
-    }
-  } else if (!allow_pin) {
-    return out;
-  } else if (should_pin_host(out.total)) {
+  if (should_pin_host(out.total)) {
     try {
       out.host.region = try_pin(out.total, pin_headroom);
       if (out.host.region && !out.host.region->is_pinned()) out.host.region.reset();
@@ -797,11 +949,11 @@ AllocatedHost allocate_host(const Config& cfg, WeightPrecision precision, int v_
 
   std::byte* const base = out.host.data();
   if (!base) return out;
-  out.bases.resize(std::size_t(total_pieces));
-  out.host.pieces.copies.resize(std::size_t(total_pieces));
-  for (int p = 0; p < total_pieces; ++p) {
-    out.bases[std::size_t(p)] = base + starts[std::size_t(p)];
-    out.host.pieces.copies[std::size_t(p)] = {{out.bases[std::size_t(p)], 0, sizing.end(p)}};
+  out.bases.resize(lay.starts.size());
+  out.host.pieces.copies.resize(lay.starts.size());
+  for (std::size_t p = 0; p < lay.starts.size(); ++p) {
+    out.bases[p] = base + lay.starts[p];
+    out.host.pieces.copies[p] = {{out.bases[p], 0, lay.ends[p]}};
   }
   return out;
 }
@@ -947,7 +1099,7 @@ AllocatedHost load_host_layers(const Safetensors& checkpoint, const Config& cfg,
                                int v_pieces, const char* tag, bool allow_pin, WalkSize&& walk_size,
                                WalkLoad&& walk_load, PostPack&& post_pack, bool force_release_pages = false) {
   const std::string lm(cfg.lm_root());
-  AllocatedHost alloc = allocate_host(cfg, precision, v_pieces, walk_size, false, allow_pin);
+  AllocatedHost alloc = allocate_host(cfg, precision, v_pieces, walk_size, allow_pin);
   load_final_norm(checkpoint, cfg, alloc.host);
   if (!alloc.host.is_pinned()) {
     Placer view(std::vector<std::byte*>(std::size_t(v_pieces + cfg.layers), nullptr), &checkpoint);
@@ -971,8 +1123,194 @@ AllocatedHost load_host_layers(const Safetensors& checkpoint, const Config& cfg,
   return alloc;
 }
 
+void load_vision_pieces(const Safetensors& checkpoint, const Config& cfg, int v_pieces, const PieceLayout& lay,
+                        LayerTable& store, PinnedUploader& loader) {
+  if (v_pieces <= 0) return;
+  std::vector<std::byte> vis_buf;
+  std::vector<std::byte*> bases(lay.starts.size(), nullptr);
+  if (store.spilled()) {
+    std::size_t vis_total = 0;
+    for (int p = 0; p < v_pieces; ++p) vis_total += round_up(lay.ends[std::size_t(p)], k_align);
+    vis_buf.resize(vis_total);
+    for (int p = 0; p < v_pieces; ++p) bases[std::size_t(p)] = vis_buf.data() + lay.starts[std::size_t(p)];
+  } else {
+    for (int p = 0; p < v_pieces; ++p) bases[std::size_t(p)] = store.stage(p);
+  }
+  Placer vp(bases, &checkpoint);
+  walk_vision(vp, cfg, v_pieces);
+  loader.read_host_batch(to_host_copies(checkpoint, vp.jobs()));
+  for (int p = 0; p < v_pieces; ++p) store.commit(p, bases[std::size_t(p)]);
+}
+
+void bind_packed_cache(Host& host, const PieceLayout& lay, std::shared_ptr<const os::MappedFile> mf) {
+  host.pieces.slot_bytes = lay.slot;
+  host.pieces.copies.resize(lay.starts.size());
+  for (std::size_t p = 0; p < lay.starts.size(); ++p) {
+    host.pieces.copies[p] = {{mf->data() + sizeof(PackedCacheHeader) + lay.starts[p], 0, lay.ends[p], mf.get()}};
+  }
+  host.mapped_files.push_back(std::move(mf));
+}
+
+template <class PackLayerFn>
+bool load_packed_layers(const Safetensors& checkpoint, const Config& cfg, int v_pieces, const PieceLayout& lay,
+                        const PackedCacheSpec& spec, const fs::path& spill_dir, bool allow_pin, const char* pack_tag,
+                        Host& host, PackLayerFn&& pack_layer) {
+  if (os::prefers_nvme_spill(lay.total)) {
+    if (auto mf = PackedLayerCache::open_mapped(spec, lay.total)) {
+      bind_packed_cache(host, lay, std::move(mf));
+      return true;
+    }
+    if (auto writer = PackedLayerCache::Writer::open(spec, lay.total)) {
+      PinnedUploader loader(pack_tag);
+      bool ok = true;
+      if (v_pieces > 0) {
+        std::size_t vis_total = 0;
+        for (int p = 0; p < v_pieces; ++p) vis_total += round_up(lay.ends[std::size_t(p)], k_align);
+        std::vector<std::byte> vis_buf(vis_total, std::byte{0});
+        std::vector<std::byte*> bases(lay.starts.size(), nullptr);
+        for (int p = 0; p < v_pieces; ++p) bases[std::size_t(p)] = vis_buf.data() + lay.starts[std::size_t(p)];
+        Placer vp(bases, &checkpoint);
+        walk_vision(vp, cfg, v_pieces);
+        loader.read_host_batch(to_host_copies(checkpoint, vp.jobs()));
+        for (int p = 0; p < v_pieces && ok; ++p)
+          ok = writer->write_piece(bases[std::size_t(p)], lay.ends[std::size_t(p)]);
+      }
+      std::size_t max_lm = 0;
+      for (int layer = 0; layer < cfg.layers; ++layer)
+        max_lm = std::max(max_lm, lay.ends[std::size_t(v_pieces + layer)]);
+      std::vector<std::byte> stage_mem(max_lm + k_align, std::byte{0});
+      auto* stage =
+          reinterpret_cast<std::byte*>(round_up(reinterpret_cast<std::uintptr_t>(stage_mem.data()), k_align));
+      for (int layer = 0; layer < cfg.layers && ok; ++layer) {
+        const int idx = v_pieces + layer;
+        pack_layer(layer, idx, stage, loader);
+        ok = writer->write_piece(stage, lay.ends[std::size_t(idx)]);
+        if ((layer + 1) % 4 == 0) release_checkpoint_pages(checkpoint);
+      }
+      release_checkpoint_pages(checkpoint);
+      if (ok && writer->finish()) {
+        if (auto mf = PackedLayerCache::open_mapped(spec, lay.total)) {
+          bind_packed_cache(host, lay, std::move(mf));
+          return false;
+        }
+      }
+    }
+  }
+
+  host.store = LayerTable::open(lay.ends, spill_dir);
+  bool hit = false;
+  if (!host.store.spilled()) hit = PackedLayerCache::load_ram(spec, host.store.ram()->data(), lay.total);
+  if (!hit) {
+    PinnedUploader loader(pack_tag);
+    load_vision_pieces(checkpoint, cfg, v_pieces, lay, host.store, loader);
+    for (int layer = 0; layer < cfg.layers; ++layer) {
+      const int idx = v_pieces + layer;
+      pack_layer(layer, idx, host.store.stage(idx), loader);
+      host.store.commit(idx);
+      if (host.store.spilled() && (layer + 1) % 4 == 0) release_checkpoint_pages(checkpoint);
+    }
+    release_checkpoint_pages(checkpoint);
+    if (!host.store.spilled()) PackedLayerCache::save_ram(spec, host.store.ram()->data(), lay.total);
+  }
+  try_pin_table(host.store, allow_pin);
+  host.pieces = host.store.pieces();
+  return hit;
+}
+
+void enqueue_comfy_nvfp4_layer(const Safetensors& checkpoint, const Config& cfg, const std::string& p,
+                               std::byte* layer_base, bool has_pre_scale, std::vector<HostCopy>& copies,
+                               std::vector<ComfyCodeSlice>& code_slices, std::vector<ComfyScaleJob>& scale_jobs,
+                               std::vector<PreScaleJob>& pre_scale_jobs) {
+  const int q = cfg.q_dim(), kv = cfg.kv_dim();
+  constexpr std::size_t k_code_chunk_bytes = std::size_t(4) << 20;
+  LayerNvfp4 l = layer_nvfp4_at(layer_base, 0, true, has_pre_scale, cfg);
+  auto queue_norm = [&](const __nv_bfloat16* dst_ptr, const std::string& name, int count) {
+    const TensorView& tv = expect_tensor(checkpoint, name, Dtype::bf16, {count});
+    copies.push_back({const_cast<__nv_bfloat16*>(dst_ptr), checkpoint.slice(tv.data, tv.bytes)});
+  };
+  struct SplitSpec { const char* suffix; int row_offset, rows; };
+  auto queue_group = [&](linear::Weight& dst, std::initializer_list<SplitSpec> splits) {
+    float s2_common = 0.0f;
+    std::array<float, 3> s2_vals{};
+    std::size_t idx = 0;
+    for (const SplitSpec& sp : splits) {
+      const float s2 = read_scalar_f32(checkpoint, p + sp.suffix + ".weight_scale_2");
+      s2_vals[idx++] = s2;
+      s2_common = std::max(s2_common, s2);
+    }
+    *dst.scale = s2_common;
+    idx = 0;
+    for (const SplitSpec& sp : splits) {
+      const std::string base = p + sp.suffix;
+      const TensorView& wv = expect_tensor(checkpoint, base + ".weight", Dtype::u8, {sp.rows, dst.cols / 2});
+      const TensorView& sv = expect_tensor(checkpoint, base + ".weight_scale", Dtype::f8_e4m3,
+                                           {sp.rows, dst.cols / linear::nvfp4::k_block_elems});
+      const auto* src_u8 = reinterpret_cast<const std::uint8_t*>(wv.data);
+      auto* dst_u8 = static_cast<std::uint8_t*>(dst.codes) + std::size_t(sp.row_offset) * (dst.cols / 2);
+      for (std::size_t off = 0; off < wv.bytes; off += k_code_chunk_bytes)
+        code_slices.push_back({src_u8 + off, dst_u8 + off, std::min(k_code_chunk_bytes, wv.bytes - off)});
+      const float s2 = s2_vals[idx++];
+      const float ratio = (s2 == s2_common || s2_common <= 0.0f) ? 1.0f : (s2 / s2_common);
+      scale_jobs.push_back({reinterpret_cast<const std::uint8_t*>(sv.data),
+                            reinterpret_cast<std::uint32_t*>(const_cast<std::uint8_t*>(dst.block_scale)), sp.rows,
+                            dst.cols, sp.row_offset, dst.rows, ratio});
+    }
+  };
+  queue_norm(l.ln1, p + "input_layernorm.weight", cfg.hidden);
+  queue_norm(l.ln2, p + "post_attention_layernorm.weight", cfg.hidden);
+  if (cfg.has_qk_norm) {
+    queue_norm(l.q_norm, p + "self_attn.q_norm.weight", cfg.head_dim);
+    queue_norm(l.k_norm, p + "self_attn.k_norm.weight", cfg.head_dim);
+  }
+  queue_group(l.qkv, {{"self_attn.q_proj", 0, q}, {"self_attn.k_proj", q, kv}, {"self_attn.v_proj", q + kv, kv}});
+  queue_group(l.o, {{"self_attn.o_proj", 0, cfg.hidden}});
+  queue_group(l.gate_up, {{"mlp.gate_proj", 0, cfg.ffn}, {"mlp.up_proj", cfg.ffn, cfg.ffn}});
+  queue_group(l.down, {{"mlp.down_proj", 0, cfg.hidden}});
+  if (has_pre_scale) {
+    auto queue_pre = [&](const std::string& name, const __nv_bfloat16* dst_ptr, int cols) {
+      const __nv_bfloat16* src_ptr = nullptr;
+      if (checkpoint.has(name))
+        src_ptr = reinterpret_cast<const __nv_bfloat16*>(expect_tensor(checkpoint, name, Dtype::bf16, {cols}).data);
+      pre_scale_jobs.push_back({src_ptr, const_cast<__nv_bfloat16*>(dst_ptr), cols});
+    };
+    queue_pre(p + "self_attn.o_proj.pre_quant_scale", l.o.smooth_scale, q);
+    queue_pre(p + "mlp.down_proj.pre_quant_scale", l.down.smooth_scale, cfg.ffn);
+  }
+}
+
+void run_comfy_nvfp4_jobs(PinnedUploader& loader, const std::vector<HostCopy>& copies,
+                          const std::vector<ComfyCodeSlice>& code_slices,
+                          const std::vector<ComfyScaleJob>& scale_jobs,
+                          const std::vector<PreScaleJob>& pre_scale_jobs) {
+  loader.read_host_batch(copies);
+  run_parallel(k_pack_threads, code_slices.size(), [&](std::size_t i) {
+    detail::swap_fp4_nibbles(code_slices[i].src, code_slices[i].dst, code_slices[i].bytes);
+  });
+  run_parallel(k_pack_threads, scale_jobs.size(), [&](std::size_t i) {
+    const ComfyScaleJob& j = scale_jobs[i];
+    detail::repack_swizzled_nvfp4_scales(j.src_swizzled, j.dst_packed, j.src_rows, j.cols, j.dst_row_offset,
+                                         j.dst_total_rows, j.scale_ratio);
+  });
+  run_parallel(k_pack_threads, pre_scale_jobs.size(), [&](std::size_t i) {
+    const PreScaleJob& j = pre_scale_jobs[i];
+    if (j.src) detail::invert_pre_quant_scale(j.src, j.dst, j.cols);
+    else std::fill(j.dst, j.dst + j.cols, detail::f32_to_bf16(1.0f));
+  });
+}
+
+void run_w4_pack_jobs(const Safetensors& checkpoint, PinnedUploader& loader, const std::vector<Job>& jobs,
+                      const std::vector<W4Job>& w4_jobs) {
+  struct Slice { const W4Job* job; int row_begin, row_end; };
+  std::vector<Slice> slices;
+  for (const W4Job& j : w4_jobs)
+    for (int r = 0; r < j.rows; r += 1024) slices.push_back({&j, r, std::min(j.rows, r + 1024)});
+  loader.read_host_batch(to_host_copies(checkpoint, jobs));
+  run_parallel(k_pack_threads, slices.size(),
+               [&](std::size_t i) { pack_w4_rows(*slices[i].job, slices[i].row_begin, slices[i].row_end); });
+}
+
 Host load_comfy_nvfp4(const Safetensors& checkpoint, const Config& cfg, WeightPrecision precision, bool load_vision,
-                      bool allow_pin) {
+                      bool allow_pin, const fs::path& spill_dir) {
   const auto t0 = std::chrono::steady_clock::now();
   const std::string lm(cfg.lm_root());
   bool has_pre_scale = false;
@@ -989,119 +1327,39 @@ Host load_comfy_nvfp4(const Safetensors& checkpoint, const Config& cfg, WeightPr
   }
 
   const int v_pieces = pick_vision_pieces(cfg, load_vision, true);
-  AllocatedHost alloc = allocate_host(
-      cfg, precision, v_pieces,
-      [&](Placer& p, int slot) { walk_layer_nvfp4(p, slot, "", cfg, 0, true, has_pre_scale); }, true, allow_pin);
-  load_final_norm(checkpoint, cfg, alloc.host);
-  alloc.host.nvfp4_hadamard = 0;
-  alloc.host.nvfp4_scales_packed = true;
-  alloc.host.nvfp4_has_pre_scale = has_pre_scale;
+  const PieceLayout lay = measure_pieces(cfg, v_pieces, [&](Placer& p, int slot) {
+    walk_layer_nvfp4(p, slot, "", cfg, 0, true, has_pre_scale);
+  });
+  const PackedCacheSpec spec = comfy_nvfp4_cache_spec(checkpoint.path(), load_vision, has_pre_scale);
+  Host host;
+  host.precision = precision;
+  host.vision_piece_count = v_pieces;
+  host.nvfp4_hadamard = 0;
+  host.nvfp4_scales_packed = true;
+  host.nvfp4_has_pre_scale = has_pre_scale;
+  load_final_norm(checkpoint, cfg, host);
 
-  Placer vision_loading(alloc.bases, &checkpoint);
-  if (v_pieces > 0) walk_vision(vision_loading, cfg, v_pieces);
-  std::vector<HostCopy> copies = to_host_copies(checkpoint, vision_loading.jobs());
-
+  std::vector<HostCopy> copies;
   std::vector<ComfyCodeSlice> code_slices;
   std::vector<ComfyScaleJob> scale_jobs;
   std::vector<PreScaleJob> pre_scale_jobs;
-  scale_jobs.reserve(std::size_t(cfg.layers) * 7);
-  if (has_pre_scale) pre_scale_jobs.reserve(std::size_t(cfg.layers) * 2);
-
-  const int q = cfg.q_dim(), kv = cfg.kv_dim();
-  constexpr std::size_t k_code_chunk_bytes = std::size_t(4) << 20;
-
-  auto queue_norm = [&](const __nv_bfloat16* dst_ptr, const std::string& name, int count) {
-    const TensorView& tv = expect_tensor(checkpoint, name, Dtype::bf16, {count});
-    copies.push_back({const_cast<__nv_bfloat16*>(dst_ptr), checkpoint.slice(tv.data, tv.bytes)});
-  };
-
-  struct SplitSpec {
-    const char* suffix;
-    int row_offset;
-    int rows;
-  };
-  auto queue_group = [&](const std::string& prefix, linear::Weight& dst, std::initializer_list<SplitSpec> splits) {
-    float s2_common = 0.0f;
-    std::array<float, 3> s2_vals{};
-    std::size_t idx = 0;
-    for (const SplitSpec& sp : splits) {
-      const float s2 = read_scalar_f32(checkpoint, prefix + sp.suffix + ".weight_scale_2");
-      s2_vals[idx++] = s2;
-      s2_common = std::max(s2_common, s2);
-    }
-    *dst.scale = s2_common;
-    idx = 0;
-    for (const SplitSpec& sp : splits) {
-      const std::string base = prefix + sp.suffix;
-      const TensorView& wv = expect_tensor(checkpoint, base + ".weight", Dtype::u8, {sp.rows, dst.cols / 2});
-      const TensorView& sv = expect_tensor(checkpoint, base + ".weight_scale", Dtype::f8_e4m3,
-                                           {sp.rows, dst.cols / linear::nvfp4::k_block_elems});
-      const auto* src_u8 = reinterpret_cast<const std::uint8_t*>(wv.data);
-      auto* dst_u8 = static_cast<std::uint8_t*>(dst.codes) + std::size_t(sp.row_offset) * (dst.cols / 2);
-      for (std::size_t off = 0; off < wv.bytes; off += k_code_chunk_bytes) {
-        code_slices.push_back({src_u8 + off, dst_u8 + off, std::min(k_code_chunk_bytes, wv.bytes - off)});
-      }
-      const float s2 = s2_vals[idx++];
-      const float ratio = (s2 == s2_common || s2_common <= 0.0f) ? 1.0f : (s2 / s2_common);
-      scale_jobs.push_back({reinterpret_cast<const std::uint8_t*>(sv.data),
-                            reinterpret_cast<std::uint32_t*>(const_cast<std::uint8_t*>(dst.block_scale)), sp.rows,
-                            dst.cols, sp.row_offset, dst.rows, ratio});
-    }
-  };
-
-  for (int layer = 0; layer < cfg.layers; ++layer) {
-    const std::string p = lm + "layers." + std::to_string(layer) + ".";
-    LayerNvfp4 l = layer_nvfp4_at(alloc.bases[std::size_t(v_pieces + layer)], 0, true, has_pre_scale, cfg);
-    queue_norm(l.ln1, p + "input_layernorm.weight", cfg.hidden);
-    queue_norm(l.ln2, p + "post_attention_layernorm.weight", cfg.hidden);
-    if (cfg.has_qk_norm) {
-      queue_norm(l.q_norm, p + "self_attn.q_norm.weight", cfg.head_dim);
-      queue_norm(l.k_norm, p + "self_attn.k_norm.weight", cfg.head_dim);
-    }
-    queue_group(p, l.qkv, {{"self_attn.q_proj", 0, q}, {"self_attn.k_proj", q, kv}, {"self_attn.v_proj", q + kv, kv}});
-    queue_group(p, l.o, {{"self_attn.o_proj", 0, cfg.hidden}});
-    queue_group(p, l.gate_up, {{"mlp.gate_proj", 0, cfg.ffn}, {"mlp.up_proj", cfg.ffn, cfg.ffn}});
-    queue_group(p, l.down, {{"mlp.down_proj", 0, cfg.hidden}});
-    if (has_pre_scale) {
-      auto queue_pre = [&](const std::string& name, const __nv_bfloat16* dst_ptr, int cols) {
-        const __nv_bfloat16* src_ptr = nullptr;
-        if (checkpoint.has(name)) {
-          const TensorView& tv = expect_tensor(checkpoint, name, Dtype::bf16, {cols});
-          src_ptr = reinterpret_cast<const __nv_bfloat16*>(tv.data);
-        }
-        pre_scale_jobs.push_back({src_ptr, const_cast<__nv_bfloat16*>(dst_ptr), cols});
-      };
-      queue_pre(p + "self_attn.o_proj.pre_quant_scale", l.o.smooth_scale, q);
-      queue_pre(p + "mlp.down_proj.pre_quant_scale", l.down.smooth_scale, cfg.ffn);
-    }
-  }
-
-  PinnedUploader loader("text_nvfp4_comfy_load");
-  loader.read_host_batch(copies);
-  run_parallel(k_pack_threads, code_slices.size(), [&](std::size_t i) {
-    detail::swap_fp4_nibbles(code_slices[i].src, code_slices[i].dst, code_slices[i].bytes);
-  });
-  run_parallel(k_pack_threads, scale_jobs.size(), [&](std::size_t i) {
-    const ComfyScaleJob& j = scale_jobs[i];
-    detail::repack_swizzled_nvfp4_scales(j.src_swizzled, j.dst_packed, j.src_rows, j.cols, j.dst_row_offset,
-                                         j.dst_total_rows, j.scale_ratio);
-  });
-  run_parallel(k_pack_threads, pre_scale_jobs.size(), [&](std::size_t i) {
-    const PreScaleJob& j = pre_scale_jobs[i];
-    if (j.src) {
-      detail::invert_pre_quant_scale(j.src, j.dst, j.cols);
-    } else {
-      const __nv_bfloat16 one = detail::f32_to_bf16(1.0f);
-      std::fill(j.dst, j.dst + j.cols, one);
-    }
-  });
-  release_checkpoint_pages(checkpoint);
+  const bool hit = load_packed_layers(
+      checkpoint, cfg, v_pieces, lay, spec, spill_dir, allow_pin, "text_nvfp4_comfy_load", host,
+      [&](int layer, int, std::byte* dst, PinnedUploader& loader) {
+        copies.clear(), code_slices.clear(), scale_jobs.clear(), pre_scale_jobs.clear();
+        enqueue_comfy_nvfp4_layer(checkpoint, cfg, lm + "layers." + std::to_string(layer) + ".", dst, has_pre_scale,
+                                  copies, code_slices, scale_jobs, pre_scale_jobs);
+        run_comfy_nvfp4_jobs(loader, copies, code_slices, scale_jobs, pre_scale_jobs);
+      });
 
   const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-  log("text_nvfp4", std::format("layout=comfy_awq host={} gb={:.2f} slot_mb={:.1f} pre_scale={} load_s={:.2f}",
-                                alloc.host.is_pinned() ? "pinned" : "pageable", double(alloc.total) / 1e9,
-                                double(alloc.host.pieces.slot_bytes) / 1048576.0, has_pre_scale ? "yes" : "no", sec));
-  return std::move(alloc.host);
+  const char* host_kind = !host.store ? "mmap"
+                                      : (host.store.spilled() ? "spill" : (host.is_pinned() ? "pinned" : "pageable"));
+  log("text_nvfp4",
+      std::format("layout=comfy_awq mode={} host={} gb={:.2f} slot_mb={:.1f} pre_scale={} load_s={:.2f} cache={}",
+                  hit ? "cache_hit" : "packed", host_kind, double(lay.total) / 1e9, double(lay.slot) / 1048576.0,
+                  has_pre_scale ? "yes" : "no", sec, spec.path.empty() ? "off" : spec.path.filename().string()));
+  return host;
 }
 
 template <class T>
@@ -1606,48 +1864,37 @@ Host load_bf16(const Safetensors& checkpoint, const Config& cfg, bool load_visio
   return std::move(alloc.host);
 }
 
-Host load_w4(const Safetensors& checkpoint, const Config& cfg, const fs::path& checkpoint_path, bool load_vision) {
+Host load_w4(const Safetensors& checkpoint, const Config& cfg, const fs::path& checkpoint_path, bool load_vision,
+             const fs::path& spill_dir) {
   const auto t0 = std::chrono::steady_clock::now();
   const int v_pieces = pick_vision_pieces(cfg, load_vision, true);
   const std::string lm(cfg.lm_root());
-  AllocatedHost alloc =
-      allocate_host(cfg, WeightPrecision::int4, v_pieces, [&](Placer& p, int slot) { walk_layer_w4(p, slot, "", cfg); });
-  load_final_norm(checkpoint, cfg, alloc.host);
+  const PieceLayout lay = measure_pieces(cfg, v_pieces, [&](Placer& p, int slot) { walk_layer_w4(p, slot, "", cfg); });
+  const PackedCacheSpec spec = w4_cache_spec(checkpoint_path, load_vision);
+  Host host;
+  host.precision = WeightPrecision::int4;
+  host.vision_piece_count = v_pieces;
+  load_final_norm(checkpoint, cfg, host);
 
-  std::uint64_t ckpt_bytes = 0, ckpt_mtime = 0;
-  const fs::path cache = w4_cache_path(checkpoint_path, ckpt_bytes, ckpt_mtime);
-  const bool hit = try_load_w4_cache(cache, alloc.host.data(), alloc.total, ckpt_bytes, ckpt_mtime);
-  if (!hit) {
-    Placer loading(alloc.bases, &checkpoint);
-    std::vector<W4Job> w4_jobs;
-    w4_jobs.reserve(std::size_t(cfg.layers) * 7);
-    if (v_pieces > 0) walk_vision(loading, cfg, v_pieces);
-    for (int layer = 0; layer < cfg.layers; ++layer)
-      walk_layer_w4(loading, v_pieces + layer, lm + "layers." + std::to_string(layer) + ".", cfg, &w4_jobs);
-
-    struct Slice {
-      const W4Job* job;
-      int row_begin, row_end;
-    };
-    std::vector<Slice> slices;
-    for (const W4Job& j : w4_jobs)
-      for (int r = 0; r < j.rows; r += 1024) slices.push_back({&j, r, std::min(j.rows, r + 1024)});
-
-    const std::vector<HostCopy> copies = to_host_copies(checkpoint, loading.jobs());
-    PinnedUploader loader("text_w4_pack");
-    loader.read_host_batch(copies);
-    run_parallel(k_pack_threads, slices.size(),
-                 [&](std::size_t i) { pack_w4_rows(*slices[i].job, slices[i].row_begin, slices[i].row_end); });
-    release_checkpoint_pages(checkpoint);
-    try_save_w4_cache(cache, alloc.host.data(), alloc.total, ckpt_bytes, ckpt_mtime);
-  }
+  const bool hit = load_packed_layers(
+      checkpoint, cfg, v_pieces, lay, spec, spill_dir, true, "text_w4_pack", host,
+      [&](int layer, int idx, std::byte* dst, PinnedUploader& loader) {
+        std::vector<std::byte*> bases(lay.starts.size(), nullptr);
+        bases[std::size_t(idx)] = dst;
+        Placer loading(bases, &checkpoint);
+        std::vector<W4Job> w4_jobs;
+        w4_jobs.reserve(7);
+        walk_layer_w4(loading, idx, lm + "layers." + std::to_string(layer) + ".", cfg, &w4_jobs);
+        run_w4_pack_jobs(checkpoint, loader, loading.jobs(), w4_jobs);
+      });
 
   const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  const char* host_kind = !host.store ? "mmap"
+                                      : (host.store.spilled() ? "spill" : (host.is_pinned() ? "pinned" : "pageable"));
   log("text_w4", std::format("mode={} fmt=w4g32 host={} gb={:.2f} slot_mb={:.1f} load_s={:.2f} cache={}",
-                               hit ? "cache_hit" : "packed", alloc.host.is_pinned() ? "pinned" : "pageable",
-                               double(alloc.total) / 1e9, double(alloc.host.pieces.slot_bytes) / 1048576.0, sec,
-                               cache.empty() ? "off" : cache.filename().string()));
-  return std::move(alloc.host);
+                             hit ? "cache_hit" : "packed", host_kind, double(lay.total) / 1e9,
+                             double(lay.slot) / 1048576.0, sec, spec.path.empty() ? "off" : spec.path.filename().string()));
+  return host;
 }
 
 Host load_w4a8(const Safetensors& checkpoint, const Config& cfg, bool load_vision, bool allow_pin) {
@@ -1865,7 +2112,7 @@ void export_w4a8(const fs::path& checkpoint, const fs::path& out_path, cudaStrea
 }
 
 Host load_nvfp4(const Safetensors& checkpoint, const Config& cfg, WeightPrecision precision, bool load_vision,
-                bool allow_pin) {
+                bool allow_pin, const fs::path& spill_dir) {
   if (!is_nvfp4_precision(precision))
     throw std::invalid_argument("load_nvfp4: expected WeightPrecision::nvfp4 or nvfp4a8");
   if (!is_nvfp4_checkpoint(checkpoint)) {
@@ -1873,7 +2120,7 @@ Host load_nvfp4(const Safetensors& checkpoint, const Config& cfg, WeightPrecisio
                              ": checkpoint is not NVFP4 Qwen3-VL; export via `tela quantize --format nvfp4`");
   }
   if (detail::is_comfy_nvfp4_checkpoint(checkpoint))
-    return load_comfy_nvfp4(checkpoint, cfg, precision, load_vision, allow_pin);
+    return load_comfy_nvfp4(checkpoint, cfg, precision, load_vision, allow_pin, spill_dir);
   const auto t0 = std::chrono::steady_clock::now();
   const int hadamard = quant::detail::parse_nvfp4_hadamard(checkpoint, checkpoint.path());
   std::vector<Nvfp4ScaleJob> scale_jobs;

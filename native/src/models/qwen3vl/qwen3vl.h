@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/ring.h"
+#include "core/spill_file.h"
 #include "core/safetensors.h"
 #include "kernels/linear/linear.h"
 
@@ -112,9 +113,27 @@ struct OpenOptions {
   std::size_t vram_budget_bytes = 0;
   std::span<const std::pair<std::string_view, std::int32_t>> added_tokens = {};
   std::array<int, 2> saliency_layers = {24, 40};
+  std::filesystem::path spill_dir;
+  std::filesystem::path plato_key;
+  int target_hidden = 0;
 };
 
+inline constexpr std::array<int, 2> resolve_saliency_layers(int layers,
+                                                            std::array<int, 2> requested = {24, 40}) noexcept {
+  if (layers <= 0) return {0, 0};
+  if (layers < 50 && (requested == std::array<int, 2>{24, 40} || requested[0] < 0 || requested[0] >= layers ||
+                      requested[1] < 0 || requested[1] >= layers)) {
+    const int l0 = static_cast<int>(0.48 * layers);
+    const int l1 = static_cast<int>(0.80 * layers);
+    return {l0 < 0 ? 0 : (l0 >= layers ? layers - 1 : l0), l1 < 0 ? 0 : (l1 >= layers ? layers - 1 : l1)};
+  }
+  return {requested[0] < 0 ? 0 : (requested[0] >= layers ? layers - 1 : requested[0]),
+          requested[1] < 0 ? 0 : (requested[1] >= layers ? layers - 1 : requested[1])};
+}
+
 struct Host {
+  LayerTable store;
+  std::vector<std::shared_ptr<const os::MappedFile>> mapped_files;
   std::unique_ptr<Pinned> region;
   Pieces pieces;
   WeightPrecision precision = WeightPrecision::int8;
@@ -128,8 +147,11 @@ struct Host {
   bool nvfp4_has_pre_scale = false;
   std::vector<__nv_bfloat16> final_norm;
 
-  bool is_pinned() const { return region && region->is_pinned(); }
-  std::byte* data() const { return region ? region->data() : nullptr; }
+  bool is_pinned() const { return (region && region->is_pinned()) || store.is_pinned(); }
+  std::byte* data() const {
+    if (region) return region->data();
+    return store.ram() ? store.ram()->data() : nullptr;
+  }
 };
 
 struct Layer {
@@ -206,10 +228,10 @@ bool is_bf16_checkpoint(const Safetensors& checkpoint);
 Host load(const Safetensors& checkpoint, const Config& cfg, bool load_vision = true, bool allow_pin = true);
 Host load_bf16(const Safetensors& checkpoint, const Config& cfg, bool load_vision = true, bool allow_pin = true);
 Host load_w4(const Safetensors& checkpoint, const Config& cfg, const std::filesystem::path& checkpoint_path = {},
-             bool load_vision = true);
+             bool load_vision = true, const std::filesystem::path& spill_dir = {});
 Host load_w4a8(const Safetensors& checkpoint, const Config& cfg, bool load_vision = true, bool allow_pin = true);
 Host load_nvfp4(const Safetensors& checkpoint, const Config& cfg, WeightPrecision precision = WeightPrecision::nvfp4,
-                bool load_vision = true, bool allow_pin = true);
+                bool load_vision = true, bool allow_pin = true, const std::filesystem::path& spill_dir = {});
 void export_w4a8(const std::filesystem::path& checkpoint, const std::filesystem::path& out_path, cudaStream_t stream,
                  const W4A8ExportOptions& opts = {});
 void export_nvfp4(const std::filesystem::path& checkpoint, const std::filesystem::path& out_path, cudaStream_t stream,
@@ -299,6 +321,8 @@ struct Close {
 };
 
 WeightPrecision default_precision();
+std::size_t checkpoint_store_bytes(const std::filesystem::path& path);
+std::size_t estimate_host_bytes(const std::filesystem::path& path, WeightPrecision precision);
 std::unique_ptr<Encoder, Close> open(const std::filesystem::path& checkpoint, const std::filesystem::path& tokenizer,
                                      const OpenOptions& opts = {});
 const Config& config(const Encoder& encoder) noexcept;

@@ -3,6 +3,7 @@
 
 #include <array>
 #include <cstddef>
+#include <limits>
 #include <vector>
 
 namespace {
@@ -139,6 +140,68 @@ void check_boundaries_and_tiebreak() {
   require(vram::fit_resident(0, blocks, extra) == 0, "fit_resident zero avail");
 }
 
+void check_sat_sub_and_budget_from_raw() {
+  constexpr std::size_t k_max = std::numeric_limits<std::size_t>::max();
+  require(vram::sat_add(10, 20) == 30, "sat_add normal");
+  require(vram::sat_add(k_max - 10, 100) == k_max, "sat_add saturates on overflow");
+  require(vram::sat_add(k_max, 1) == k_max, "sat_add saturates at SIZE_MAX");
+
+  const std::vector<std::size_t> wrap_blocks{k_max - 10, 100};
+  const std::vector<vram::Option> wrap_opts{{.fixed_bytes = 0, .workspace_bytes = 0, .ring_bytes = 0}};
+  const vram::Pick p_wrap = vram::pick(1 * GiB, wrap_blocks, wrap_opts, 25.0, 1.0);
+  require(p_wrap.index == 0 && p_wrap.resident_blocks == 0 && p_wrap.peak_bytes == 0,
+          "vram::pick must saturate instead of wrapping infeasible blocks into 100% resident");
+  require(vram::fit_resident(1 * GiB, wrap_blocks) == 0, "fit_resident saturates on huge block sizes");
+
+  const std::vector<vram::Option> base_wrap_opts{{.fixed_bytes = k_max - 10, .workspace_bytes = 100, .ring_bytes = 0}};
+  const vram::Pick p_base_wrap = vram::pick(1 * GiB, {}, base_wrap_opts, 25.0, 1.0);
+  require(p_base_wrap.index == -1 && p_base_wrap.peak_bytes == k_max,
+          "vram::pick base overflow must remain infeasible");
+
+  require(vram::sat_sub(10, 3) == 7, "sat_sub normal");
+  require(vram::sat_sub(3, 10) == 0, "sat_sub underflow clamp");
+  require(vram::sat_sub(0, 0) == 0, "sat_sub zero");
+  require(vram::budget_from_raw(0) == 0, "budget_from_raw 0");
+  require(vram::budget_from_raw(64 * MiB) == 0, "budget_from_raw below min safety clamps to 0");
+  require(vram::budget_from_raw(3 * GiB) == 3 * GiB - 192 * MiB, "budget_from_raw 3 GiB");
+  require(vram::budget_from_raw(24 * GiB) == 24 * GiB - 512 * MiB, "budget_from_raw 24 GiB");
+  require(!check::error_of([] { (void)vram::usable_bytes(999, 0, 0, 0); }).empty(), "usable_bytes throws on invalid device");
+}
+
+void check_usable_from_free_wddm_clamp() {
+  const std::size_t cuda_free = 14950 * MiB;
+  const std::size_t nvml_free = 4400 * MiB;
+  require(vram::usable_from_free(cuda_free, nvml_free, true, 0, 0, 0) == vram::budget_from_raw(nvml_free),
+          "WDDM over-report must clamp to physical NVML free bytes");
+  require(vram::usable_from_free(cuda_free, nvml_free, false, 0, 0, 0) == vram::budget_from_raw(cuda_free),
+          "fallback without NVML keeps cudaMemGetInfo free bytes");
+  require(vram::usable_from_free(4000 * MiB, 8000 * MiB, true, 0, 0, 0) == vram::budget_from_raw(4000 * MiB),
+          "min(cuda_free, nvml_free) never inflates above cuda_free");
+  require(vram::usable_from_free(cuda_free, 800 * MiB, true, 3600 * MiB, 0, 0) == vram::budget_from_raw(4400 * MiB),
+          "owned_bytes adds back to clamped physical free");
+  require(vram::usable_from_free(cuda_free, 12 * GiB, true, 0, 8 * GiB, 512 * MiB) ==
+              vram::sat_sub(vram::budget_from_raw(8 * GiB - vram::k_ctx_overhead_bytes), 512 * MiB),
+          "explicit cap_bytes and fixed_bytes still apply after NVML clamp");
+
+  const std::vector<std::size_t> blocks(50, 370 * MiB);
+  const std::vector<vram::Option> opts{
+      {.fixed_bytes = 5 * MiB, .workspace_bytes = 2900 * MiB, .ring_bytes = 740 * MiB, .extra_ms = 0.0},
+      {.fixed_bytes = 5 * MiB, .workspace_bytes = 1700 * MiB, .ring_bytes = 306 * MiB, .extra_ms = 2.0},
+  };
+  for (const auto& [tier_gb, nvml_free_gb] : std::array<std::pair<std::size_t, std::size_t>, 3>{
+           {{16, 14}, {12, 10}, {8, 6}}}) {
+    const std::size_t wddm_inflated = (tier_gb + 14) * GiB;
+    const std::size_t clamped_budget = vram::usable_from_free(wddm_inflated, nvml_free_gb * GiB, true, 0, 0, 0);
+    const std::size_t unclamped_budget = vram::usable_from_free(wddm_inflated, nvml_free_gb * GiB, false, 0, 0, 0);
+    const vram::Pick p_clamped = vram::pick(clamped_budget, blocks, opts, 24.0, 8.0);
+    const vram::Pick p_unclamped = vram::pick(unclamped_budget, blocks, opts, 24.0, 8.0);
+    require(p_clamped.index >= 0 && p_clamped.resident_blocks < 50 && p_clamped.peak_bytes <= nvml_free_gb * GiB,
+            "WDDM-clamped consumer GPU must stream blocks within physical NVML free VRAM");
+    require(p_clamped.resident_blocks < p_unclamped.resident_blocks,
+            "WDDM clamp must prevent inflated shared-RAM cuda_free from over-allocating resident blocks");
+  }
+}
+
 }
 
 int main() {
@@ -150,5 +213,7 @@ int main() {
     check_sub3gb_ref2va_and_720p();
     check_qwen3vl_and_vae_empty_blocks();
     check_boundaries_and_tiebreak();
+    check_sat_sub_and_budget_from_raw();
+    check_usable_from_free_wddm_clamp();
   });
 }

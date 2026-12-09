@@ -32,7 +32,6 @@ namespace {
 namespace fs = std::filesystem;
 
 struct ResidencyPolicy {
-  static constexpr std::size_t k_tight_vram = std::size_t(12) << 30;
   static constexpr std::size_t k_overlap_min_vram = std::size_t(18) << 30;
   static constexpr std::size_t k_overlap_min_free = std::size_t(7680) << 20;
   static constexpr std::size_t k_resident_floor = std::size_t(8) << 30;
@@ -97,7 +96,7 @@ std::vector<h3_picture> checked_sheets(const h3_inputs& in, const Geometry& g, c
 
 std::vector<h3_video> checked_guides(const h3_inputs& in, const Geometry& g, const char* stage) {
   if (g.guides.empty()) return {};
-  std::vector<h3_video> guides = input_guides(in);
+  std::vector<h3_video> guides = input_guides(in, g.audio_mode);
   if (guides.size() != g.guides.size())
     throw std::runtime_error(std::string(stage) + ": guide count does not match geometry");
   return guides;
@@ -105,7 +104,7 @@ std::vector<h3_video> checked_guides(const h3_inputs& in, const Geometry& g, con
 
 std::vector<h3_audio_ref> checked_standalone_audios(const h3_inputs& in, const Geometry& g, const char* stage) {
   if (g.standalone_audios.empty()) return {};
-  std::vector<h3_audio_ref> audios = standalone_audios(in);
+  std::vector<h3_audio_ref> audios = standalone_audios(in, g.audio_mode);
   if (audios.size() != g.standalone_audios.size())
     throw std::runtime_error(std::string(stage) + ": standalone audio count does not match geometry");
   return audios;
@@ -208,7 +207,7 @@ struct Codecs::Impl {
         is_preload_codecs(p.is_preload_codecs.value_or(parse::default_preload_codecs())) {
     std::error_code ec;
     if (paths.text_precision != text_encoder::WeightPrecision::w4a8 && !paths.text_encoder.empty() &&
-        std::filesystem::is_regular_file(paths.text_encoder, ec) && !ec) {
+        std::filesystem::exists(paths.text_encoder, ec) && !ec) {
       try {
         if (text_encoder::is_w4a8_checkpoint(Safetensors(paths.text_encoder)))
           paths.text_precision = text_encoder::WeightPrecision::w4a8;
@@ -287,7 +286,13 @@ struct Codecs::Impl {
   bool can_keep_resident() const {
     const bool preload = is_preload_codecs.load(std::memory_order_acquire);
     const std::size_t budget = vram_budget.load(std::memory_order_acquire);
-    if (!preload || (budget > 0 && budget <= ResidencyPolicy::k_tight_vram)) return false;
+    if (!preload) return false;
+    std::size_t free_bytes = 0, total_bytes = 0;
+    if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) {
+      (void)cudaGetLastError();
+      total_bytes = 0;
+    }
+    if (!allows_resident_codecs(preload, budget, total_bytes)) return false;
     bool any_resident = false;
     {
       std::lock_guard<std::mutex> lock(state_mu);
@@ -300,10 +305,12 @@ struct Codecs::Impl {
     const bool text_is_w4 = paths.text_precision == text_encoder::WeightPrecision::int4 ||
                             paths.text_precision == text_encoder::WeightPrecision::w4a8 ||
                             text_encoder::is_nvfp4_precision(paths.text_precision);
-    const std::size_t min_total = text_is_w4 ? (std::size_t(40) << 30) : (std::size_t(36) << 30);
+    const std::size_t text_bytes = text_encoder::estimate_host_bytes(paths.text_encoder, paths.text_precision);
+    const std::size_t min_total = text_is_w4 ? (text_bytes * 2) : ((text_bytes * 3) / 2);
     const std::size_t min_avail =
-        !any_resident ? (text_is_w4 ? (std::size_t(24) << 30) : (std::size_t(12) << 30))
-                      : ResidencyPolicy::k_resident_floor;
+        !any_resident ? (text_is_w4 ? (text_bytes + (std::size_t(2) << 30))
+                                    : std::min(text_bytes / 2, std::size_t(12) << 30))
+                      : std::min(text_bytes / 2, ResidencyPolicy::k_resident_floor);
     return total > min_total && avail >= min_avail;
   }
 
@@ -331,6 +338,9 @@ struct Codecs::Impl {
         .vram_budget_bytes = vram_budget.load(std::memory_order_acquire),
         .added_tokens = model::prompt_format::added_tokens(),
         .saliency_layers = {24, 40},
+        .spill_dir = paths.spill_dir,
+        .plato_key = paths.plato_key,
+        .target_hidden = model::text_dim,
     };
     auto loaded = text_encoder::open(paths.text_encoder, tokenizer_dir, opts);
     std::lock_guard<std::mutex> lock(state_mu);
@@ -356,7 +366,7 @@ struct Codecs::Impl {
     consume_prefetch();
     return ensure_slot(video_dec, [&] {
       check_file(paths.video_vae_decode, "video VAE decoder");
-      return init_video_dec(vae::Decoder::load(paths.video_vae_decode, paths.vae_decode_precision),
+      return init_video_dec(vae::Decoder::load(paths.video_vae_decode, paths.vae_decode_precision, 0, nullptr, paths.spill_dir),
                             paths.vae_decode_precision);
     });
   }
@@ -365,7 +375,7 @@ struct Codecs::Impl {
     consume_prefetch();
     return ensure_slot(image_dec, [&] {
       check_file(paths.image_vae, "image VAE");
-      return init_image_dec(vae::ImageDecoder::load(paths.image_vae));
+      return init_image_dec(vae::ImageDecoder::load(paths.image_vae, 0, nullptr, paths.spill_dir));
     });
   }
 
@@ -453,6 +463,7 @@ void Codecs::set_encode_overlap(bool active) noexcept {
 
 Codecs::Codecs(const CodecPaths& paths) {
   if (!paths.text_encoder.empty()) check_file(paths.text_encoder, "text encoder");
+  if (!paths.plato_key.empty()) check_file(paths.plato_key, "PlatoKey");
   if (!paths.image_vae.empty()) check_file(paths.image_vae, "image VAE");
   impl_ = std::make_unique<Impl>(paths);
 }
@@ -572,7 +583,8 @@ Prompt Codecs::encode_prompt(const h3_inputs& in, const Geometry& g, Arena& aren
     for (std::size_t si = 0; si < pics.size(); ++si)
       if (window_scope_includes(g.sheets[si].window_mask, window_index)) pic_indices.push_back(int(si) + 1);
     for (int rm = 0; rm < g.visual_refmod_count; ++rm) pic_indices.push_back(int(pics.size()) + rm + 1);
-    clip.prefix_segments = remake_prefix_segments(g.frames, pic_indices, include_video);
+    const int prompt_frames = g.guides.empty() ? g.frames : g.guides[0].frames;
+    clip.prefix_segments = remake_prefix_segments(prompt_frames, pic_indices, include_video);
     log("text_encoder", "mode=remake_text_only");
     text_encoder::Encoder& enc = impl_->ensure_text();
     text_encoder::Batch batch =
@@ -588,14 +600,15 @@ Prompt Codecs::encode_prompt(const h3_inputs& in, const Geometry& g, Arena& aren
     const int qh = g.sheets[i].vision_height > 0 ? g.sheets[i].vision_height : g.sheets[i].height;
     fitted.push_back({qw, qh, int(i) + 1, vae::fit_sheet(pics[i].rgb, pics[i].width, pics[i].height, qw, qh)});
   }
+  int next_label = int(pics.size()) + 1;
   if (g.has_first_frame) {
     if (!keyframes || !keyframes->first.rgb) throw std::runtime_error("encode_prompt: first_frame pixels missing");
-    fitted.push_back({g.width, g.height, 0,
-                      vae::fit_sheet(keyframes->first.rgb, keyframes->first.width, keyframes->first.height, g.width, g.height)});
+    fitted.push_back({g.width, g.height, next_label++,
+                      vae::fit_cover(keyframes->first.rgb, keyframes->first.width, keyframes->first.height, g.width, g.height)});
   }
   if (g.has_last_frame) {
     if (!keyframes || !keyframes->last.rgb) throw std::runtime_error("encode_prompt: last_frame pixels missing");
-    fitted.push_back({g.width, g.height, 0,
+    fitted.push_back({g.width, g.height, next_label++,
                       vae::fit_cover(keyframes->last.rgb, keyframes->last.width, keyframes->last.height, g.width, g.height)});
   }
 
@@ -720,26 +733,24 @@ std::vector<Keyframe> Codecs::encode_keyframes(const KeyframeInputs& keyframes, 
   vae::Encoder& enc = impl_->ensure_video_enc();
   ensure_arena(arena, enc.scratch_bytes(1, g.height, g.width));
   std::vector<Keyframe> out;
-  if (!g.pins.empty()) {
-    out.reserve(g.pins.size());
-    for (std::size_t i = 0; i < g.pins.size(); ++i) {
-      const h3_picture& pic = keyframes.pinned[i];
-      if (!pic.rgb) throw std::runtime_error("encode_keyframes: pinned sheet pixels missing");
-      const bool same_size = pic.width == g.width && pic.height == g.height;
-      const std::vector<std::uint8_t> rgb =
-          same_size ? std::vector<std::uint8_t>{} : vae::fit_cover(pic.rgb, pic.width, pic.height, g.width, g.height);
-      std::vector<float> latent =
-          enc.encode(same_size ? pic.rgb : rgb.data(), 1, g.height, g.width, arena.at(0), arena.capacity(), stream);
-      out.push_back(Keyframe{g.pins[i], std::move(latent), 1, g.height / 16, g.width / 16});
-    }
-    return out;
+  out.reserve(g.pins.size() + (g.has_first_frame ? 1 : 0) + (g.has_last_frame ? 1 : 0));
+  for (std::size_t i = 0; i < g.pins.size(); ++i) {
+    const h3_picture& pic = keyframes.pinned[i];
+    if (!pic.rgb) throw std::runtime_error("encode_keyframes: pinned sheet pixels missing");
+    const bool same_size = pic.width == g.width && pic.height == g.height;
+    const std::vector<std::uint8_t> rgb =
+        same_size ? std::vector<std::uint8_t>{} : vae::fit_cover(pic.rgb, pic.width, pic.height, g.width, g.height);
+    std::vector<float> latent =
+        enc.encode(same_size ? pic.rgb : rgb.data(), 1, g.height, g.width, arena.at(0), arena.capacity(), stream);
+    out.push_back(Keyframe{g.pins[i], std::move(latent), 1, g.height / 16, g.width / 16});
   }
-  out.reserve((g.has_first_frame ? 1 : 0) + (g.has_last_frame ? 1 : 0));
   std::vector<std::uint8_t> first_rgb;
+  std::size_t first_idx = 0;
   if (g.has_first_frame) {
     if (!keyframes.first.rgb) throw std::runtime_error("encode_keyframes: first_frame pixels missing");
-    first_rgb = vae::fit_sheet(keyframes.first.rgb, keyframes.first.width, keyframes.first.height, g.width, g.height);
+    first_rgb = vae::fit_cover(keyframes.first.rgb, keyframes.first.width, keyframes.first.height, g.width, g.height);
     std::vector<float> latent = enc.encode(first_rgb.data(), 1, g.height, g.width, arena.at(0), arena.capacity(), stream);
+    first_idx = out.size();
     out.push_back(Keyframe{0, std::move(latent), 1, g.height / 16, g.width / 16});
   }
   if (g.has_last_frame) {
@@ -748,7 +759,7 @@ std::vector<Keyframe> Codecs::encode_keyframes(const KeyframeInputs& keyframes, 
         vae::fit_cover(keyframes.last.rgb, keyframes.last.width, keyframes.last.height, g.width, g.height);
     std::vector<float> latent =
         (!first_rgb.empty() && last_rgb == first_rgb)
-            ? out.front().latent
+            ? out[first_idx].latent
             : enc.encode(last_rgb.data(), 1, g.height, g.width, arena.at(0), arena.capacity(), stream);
     out.push_back(Keyframe{g.frames - 1, std::move(latent), 1, g.height / 16, g.width / 16});
   }
@@ -909,8 +920,14 @@ std::size_t Codecs::encode_scratch_bytes(const Geometry& g, bool need_prompt, bo
   std::size_t text_need = 0;
   if (need_prompt) {
     const auto prec = impl_->paths.text_precision;
+    text_encoder::Config te_cfg = text_encoder::Config::qwen3vl_32b();
+    {
+      std::lock_guard<std::mutex> lock(impl_->state_mu);
+      if (impl_->text) te_cfg = text_encoder::config(*impl_->text);
+    }
     if (g.is_remake) {
-      text_need = text_encoder::estimate_vram_bytes(prec, 512, 0, 0, impl_->vram_budget.load(std::memory_order_acquire), false);
+      text_need = text_encoder::estimate_vram_bytes(prec, 512, 0, 0,
+                                                    impl_->vram_budget.load(std::memory_order_acquire), false, te_cfg);
     } else {
       int sheet_vtokens = 0;
       for (const SheetGeometry& s : g.sheets) {
@@ -930,7 +947,7 @@ std::size_t Codecs::encode_scratch_bytes(const Geometry& g, bool need_prompt, bo
       const int extra_text = (g.guides.size() > 1 ? int(g.guides.size()) * 16 : 0) +
                              (g.standalone_audios.size() > 1 ? int(g.standalone_audios.size()) * 8 : 0);
       text_need = text_encoder::estimate_vram_bytes(prec, vision_rows + 160 + extra_text, vision_rows, cached_rows,
-                                                    impl_->vram_budget.load(std::memory_order_acquire), true);
+                                                    impl_->vram_budget.load(std::memory_order_acquire), true, te_cfg);
     }
   }
 
@@ -969,10 +986,11 @@ Codecs::PrefetchGuard Codecs::prefetch(std::span<const Stage> stages, int thread
     else if (st == Stage::image_dec) total_bytes += vae::ImageDecoder::host_bytes(impl_->paths.image_vae);
     else if (st == Stage::audio_dec) total_bytes += audio_vae::decode_weight_bytes();
   }
-  constexpr std::size_t k_prefetch_headroom_bytes = std::size_t(4) << 30;
   const os::HostMemInfo mem = os::host_mem_info();
+  const std::size_t headroom_bytes =
+      mem.total_bytes > 0 ? std::min(std::size_t(4) << 30, mem.total_bytes / 4) : (std::size_t(4) << 30);
   const std::size_t avail_bytes = mem.effective_available_bytes();
-  if (mem.total_bytes > 0 && avail_bytes < total_bytes + k_prefetch_headroom_bytes) return {};
+  if (mem.total_bytes > 0 && avail_bytes < total_bytes + headroom_bytes) return {};
 
   auto cancel = std::make_shared<std::atomic<bool>>(false);
   auto fut = std::async(
@@ -983,9 +1001,9 @@ Codecs::PrefetchGuard Codecs::prefetch(std::span<const Stage> stages, int thread
           if (cancel->load(std::memory_order_acquire)) break;
           if (st == Stage::video_dec)
             res.video_dec =
-                vae::Decoder::load(paths.video_vae_decode, paths.vae_decode_precision, threads, cancel.get());
+                vae::Decoder::load(paths.video_vae_decode, paths.vae_decode_precision, threads, cancel.get(), paths.spill_dir);
           else if (st == Stage::image_dec)
-            res.image_dec = vae::ImageDecoder::load(paths.image_vae, threads, cancel.get());
+            res.image_dec = vae::ImageDecoder::load(paths.image_vae, threads, cancel.get(), paths.spill_dir);
           else if (st == Stage::audio_dec)
             res.audio_dec = audio_vae::DecoderHostModel::load(paths.audio_vae, audio_vae::Math::tf32, threads, cancel.get());
         }
@@ -1065,7 +1083,7 @@ Decoded Codecs::decode(const model::Result& result, const model::Request& reques
     if (out.audio.size() > target_samples * 2) out.audio.resize(target_samples * 2);
     return out;
   }
-  const h3_audio_ref src = forced_audio_source(in);
+  const h3_audio_ref src = forced_audio_source(in, g.audio_mode);
   const int cut = g.forced_audio().cut;
   if (src.pcm && cut > 0) {
     out.audio_rate = src.rate;

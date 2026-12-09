@@ -231,6 +231,8 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
     apply_refmod(options, value, state);
   } else if (key == "dwd-adapter") {
     set_opt_path(options.dwd_adapter, key, value);
+  } else if (key == "plato-key") {
+    set_opt_path(options.plato_key, key, value);
   } else if (key == "window-frames") {
     options.window_frames = parse_nonneg_int(key, value);
   } else if (key == "window-overlap") {
@@ -327,7 +329,7 @@ void apply_h3_extra(Options& opts, std::string_view raw, ParseState& state) {
   const auto [norm, value, _] = split_pair(raw);
   if (norm == "lora") { apply_ref_lora(opts, norm, value); return; }
   if (norm == "quant") { apply_h3_quant(opts, value); return; }
-  if (!apply_h3_only_option(opts, norm, value, state)) throw std::runtime_error("unknown option '" + norm + "'");
+  if (!apply_h3_only_option(opts, norm, value, state)) throw engine::ValidationError("unknown option '" + norm + "'", norm);
 }
 
 void apply_h3_pair(Options& options, std::string_view pair, ParseState& state) {
@@ -386,9 +388,63 @@ void apply_h3_pair(Options& options, std::string_view pair, ParseState& state) {
     }
     return;
   }
-  throw std::runtime_error("unknown option '" + norm + "'");
+  throw engine::ValidationError("unknown option '" + norm + "'", norm);
 }
 
+}
+
+
+std::span<const engine::OptionDef> option_defs() noexcept {
+  using K = engine::OptionKind;
+  using H = engine::HttpPolicy;
+  using R = engine::OptionRole;
+  static constexpr engine::OptionDef k_defs[] = {
+      {"video-vae", K::model_asset, H::deny, R::none, "vae"},
+      {"video-vae-decode", K::model_asset, H::deny, R::none, "vae"},
+      {"image-vae", K::model_asset, H::deny, R::none, "vae"},
+      {"audio-vae", K::model_asset, H::deny, R::none, "vae"},
+      {"refmod", K::model_asset, H::bare_model_id, R::none, "refmods", true},
+      {"dwd-adapter", K::model_asset, H::deny, R::none, "diffusion_models"},
+      {"plato-key", K::model_asset, H::deny, R::none, "plato_keys"},
+      {"window-frames", K::integer, H::allow},
+      {"window-overlap", K::integer, H::allow},
+      {"window-rope", K::text, H::allow},
+      {"window-blend", K::text, H::allow},
+      {"audio", K::text, H::allow},
+      {"knots", K::text, H::allow},
+      {"shift", K::text, H::allow},
+      {"guide-megapixels", K::number, H::allow},
+      {"sheet-megapixels", K::number, H::allow},
+      {"ref-tokens", K::text, H::allow},
+      {"ref-mask", K::media_input, H::upload_only},
+      {"first-frame", K::media_input, H::upload_only, R::first_frame},
+      {"last-frame", K::media_input, H::upload_only, R::last_frame},
+      {"ref-vlm-drop", K::flag, H::allow},
+      {"remake", K::flag, H::allow},
+      {"pins", K::text, H::allow},
+      {"keyframe-until", K::number, H::allow},
+      {"canvas", K::media_input, H::upload_only, R::edit_canvas},
+      {"mask", K::media_input, H::upload_only, R::edit_mask},
+      {"denoise", K::number, H::allow},
+      {"diff-diffusion", K::text, H::allow},
+      {"facefix", K::flag, H::allow},
+      {"spark", K::flag, H::allow},
+      {"spark-warmup", K::number, H::allow},
+      {"spark-min-rows", K::integer, H::allow},
+      {"spark-topk", K::number, H::allow},
+      {"spark-tau", K::number, H::allow},
+      {"step-cache", K::text, H::allow},
+      {"step-cache-thresh", K::number, H::allow},
+      {"step-cache-alpha", K::number, H::allow},
+      {"qkv-chunk", K::text, H::deny},
+      {"reuse-schedule", K::text, H::allow},
+      {"reuse", K::flag, H::allow},
+      {"reuse-blocks", K::integer, H::allow},
+      {"reuse-anchor", K::integer, H::allow},
+      {"cuda-graph", K::text, H::deny},
+      {"ref-cache", K::text, H::allow},
+  };
+  return k_defs;
 }
 
 std::filesystem::path find_default_checkpoint(std::span<const parse::ModelRoot> roots, bool prefer_nvfp4) {
@@ -431,10 +487,12 @@ std::filesystem::path find_default_checkpoint(std::span<const parse::ModelRoot> 
 }
 
 std::filesystem::path find_default_text_encoder(std::span<const parse::ModelRoot> roots, bool prefer_nvfp4) {
-  static constexpr std::string_view k_order[5] = {
+  static constexpr std::string_view k_blackwell_order[5] = {
       k_text_nvfp4_awq_file, k_text_nvfp4_file, k_text_w4a8_file, k_text_int8_file, k_text_bf16_file};
-  const auto order = prefer_nvfp4 ? std::span<const std::string_view>(k_order)
-                                  : std::span<const std::string_view>(k_order).subspan(2);
+  static constexpr std::string_view k_fallback_order[5] = {
+      k_text_w4a8_file, k_text_int8_file, k_text_nvfp4_awq_file, k_text_nvfp4_file, k_text_bf16_file};
+  const auto order = prefer_nvfp4 ? std::span<const std::string_view>(k_blackwell_order)
+                                  : std::span<const std::string_view>(k_fallback_order);
   const auto hit = parse::find_first_file(roots, "text_encoders", order);
   return hit.empty() ? std::filesystem::path(k_text_int8_file) : hit;
 }
@@ -442,7 +500,7 @@ std::filesystem::path find_default_text_encoder(std::span<const parse::ModelRoot
 text_encoder::WeightPrecision resolve_text_precision(const Options& options, bool has_fp4) {
   if (options.has_explicit_text_precision) return options.text_precision;
   std::error_code ec;
-  if (!options.text_encoder.empty() && std::filesystem::is_regular_file(options.text_encoder, ec) && !ec) {
+  if (!options.text_encoder.empty() && std::filesystem::exists(options.text_encoder, ec) && !ec) {
     std::optional<Safetensors> st;
     try {
       st.emplace(options.text_encoder);
@@ -450,14 +508,10 @@ text_encoder::WeightPrecision resolve_text_precision(const Options& options, boo
       return options.text_precision;
     }
     if (text_encoder::is_nvfp4_checkpoint(*st)) {
-      if (!has_fp4) {
-        throw std::runtime_error(
-            options.text_encoder.string() +
-            ": NVFP4 text encoder requires Blackwell (sm_120+); use a W4A8 or INT8 checkpoint on this GPU");
-      }
-      return text_encoder::WeightPrecision::nvfp4a8;
+      return has_fp4 ? text_encoder::WeightPrecision::nvfp4a8 : text_encoder::WeightPrecision::nvfp4;
     }
     if (text_encoder::is_w4a8_checkpoint(*st)) return text_encoder::WeightPrecision::w4a8;
+    if (text_encoder::is_bf16_checkpoint(*st)) return text_encoder::WeightPrecision::bf16;
     return text_encoder::WeightPrecision::int8;
   }
   return options.text_precision;
@@ -484,6 +538,7 @@ void resolve_vae_paths(Options& opts, std::span<const parse::ModelRoot> roots, b
 engine::CodecPaths make_codec_paths(const Options& o, bool refmod_only) {
   return {
       .text_encoder = refmod_only ? std::filesystem::path{} : o.text_encoder,
+      .plato_key = refmod_only ? std::filesystem::path{} : o.plato_key,
       .video_vae = o.video_vae,
       .video_vae_decode = o.video_vae_decode,
       .image_vae = refmod_only ? std::filesystem::path{} : o.image_vae,
@@ -496,6 +551,7 @@ engine::CodecPaths make_codec_paths(const Options& o, bool refmod_only) {
       .text_precision = o.text_precision,
       .vram_budget = o.vram_budget_bytes,
       .is_preload_codecs = o.is_preload_codecs,
+      .spill_dir = o.spill_dir,
   };
 }
 
@@ -523,6 +579,8 @@ Options parse(const engine::Options& common) {
   if (!common.checkpoint.empty()) opts.checkpoint = common.checkpoint;
   if (!common.has_explicit_models && !common.models.empty()) opts.models = common.models;
   if (!common.has_explicit_vram_budget && common.vram_budget_bytes != 0) opts.vram_budget_bytes = common.vram_budget_bytes;
+  if (!common.has_explicit_ram_budget && common.ram_budget_bytes != 0) opts.ram_budget_bytes = common.ram_budget_bytes;
+  if (!common.has_explicit_spill_dir && !common.spill_dir.empty()) opts.spill_dir = common.spill_dir;
   if (!common.has_explicit_gpu_limit) opts.gpu_limit = common.gpu_limit;
   if (!common.has_explicit_preload_codecs) opts.is_preload_codecs = common.is_preload_codecs;
   return opts;
@@ -580,12 +638,6 @@ gpu::Profile pick_profile(const gpu::Facts& facts, const Options& options) {
     throw std::runtime_error("vae-video-dec=int4 is unsupported on compute capability " +
                              std::to_string(facts.cc / 10) + "." + std::to_string(facts.cc % 10) +
                              " (s4x4 MMA removed on sm_90+); use --quant vae-video-dec=int8");
-  }
-  if (text_encoder::is_nvfp4_precision(options.text_precision) &&
-      !gpu::supported(linear::Format::nvfp4, linear::Path::base, facts)) {
-    throw std::runtime_error("text=nvfp4 requires Blackwell (sm_120+); got compute capability " +
-                             std::to_string(facts.cc / 10) + "." + std::to_string(facts.cc % 10) +
-                             "; use --quant text=w4a8, --quant text=int8, or --quant text=int4");
   }
   gpu::Overrides overrides = options.overrides;
   if (!overrides.weights) {

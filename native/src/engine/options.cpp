@@ -9,6 +9,8 @@
 #include <fstream>
 #include <stdexcept>
 #include <string>
+#include <system_error>
+#include <utility>
 #include <vector>
 
 namespace h3::engine {
@@ -24,7 +26,7 @@ using parse::split;
 using parse::split_pair;
 using parse::toggle;
 using parse::trim;
-using parse::vram_budget_bytes;
+using parse::budget_bytes;
 
 void apply_lora(Options& opts, std::string_view key, std::string_view value, bool& has_loras) {
   if (value == "none" || value == "off") {
@@ -185,8 +187,18 @@ bool apply_option(Options& opts, std::string_view norm, std::string_view value, 
     return true;
   }
   if (norm == "vram-budget") {
-    opts.vram_budget_bytes = vram_budget_bytes(norm, value);
+    opts.vram_budget_bytes = budget_bytes(norm, value);
     opts.has_explicit_vram_budget = true;
+    return true;
+  }
+  if (norm == "ram-budget") {
+    opts.ram_budget_bytes = budget_bytes(norm, value);
+    opts.has_explicit_ram_budget = true;
+    return true;
+  }
+  if (norm == "spill-dir") {
+    set_path(opts.spill_dir, norm, value);
+    opts.has_explicit_spill_dir = true;
     return true;
   }
   if (norm == "gpu-limit") {
@@ -231,14 +243,64 @@ bool apply_option(Options& opts, std::string_view norm, std::string_view value, 
   return false;
 }
 
-bool is_engine_option_key(std::string_view normalized_key) noexcept {
-  static constexpr std::array<std::string_view, 27> k_keys = {
-      "reset", "preset", "checkpoint", "models", "text-encoder", "tokenizer", "act-scales", "hessians",
-      "capture-hessians", "lora", "format", "hadamard", "device", "encode-cache", "preload-codecs",
-      "one-shot", "oneshot", "vram-budget", "gpu-limit", "preview", "residency", "cfg", "prompt-neg",
-      "quant", "sampler", "steps", "megapixels",
+std::span<const OptionDef> option_defs() noexcept {
+  static constexpr OptionDef k_defs[] = {
+      {"reset", OptionKind::flag, HttpPolicy::deny},
+      {"preset", OptionKind::host_path, HttpPolicy::deny},
+      {"checkpoint", OptionKind::model_asset, HttpPolicy::bare_model_id, OptionRole::none, "diffusion_models"},
+      {"models", OptionKind::host_path, HttpPolicy::deny},
+      {"text-encoder", OptionKind::model_asset, HttpPolicy::deny, OptionRole::none, "text_encoders"},
+      {"tokenizer", OptionKind::model_asset, HttpPolicy::deny, OptionRole::none, "text_encoders"},
+      {"act-scales", OptionKind::host_path, HttpPolicy::deny},
+      {"hessians", OptionKind::host_path, HttpPolicy::deny},
+      {"capture-hessians", OptionKind::host_path, HttpPolicy::deny},
+      {"lora", OptionKind::model_asset, HttpPolicy::deny, OptionRole::none, "loras", true},
+      {"format", OptionKind::text, HttpPolicy::deny},
+      {"hadamard", OptionKind::flag, HttpPolicy::deny},
+      {"device", OptionKind::integer, HttpPolicy::deny},
+      {"encode-cache", OptionKind::flag, HttpPolicy::deny},
+      {"preload-codecs", OptionKind::flag, HttpPolicy::deny},
+      {"one-shot", OptionKind::flag, HttpPolicy::deny},
+      {"oneshot", OptionKind::flag, HttpPolicy::deny},
+      {"vram-budget", OptionKind::text, HttpPolicy::deny},
+      {"ram-budget", OptionKind::text, HttpPolicy::deny},
+      {"spill-dir", OptionKind::host_path, HttpPolicy::deny},
+      {"gpu-limit", OptionKind::integer, HttpPolicy::deny},
+      {"preview", OptionKind::text, HttpPolicy::deny},
+      {"residency", OptionKind::text, HttpPolicy::deny},
+      {"cfg", OptionKind::number, HttpPolicy::allow},
+      {"prompt-neg", OptionKind::text, HttpPolicy::allow},
+      {"quant", OptionKind::text, HttpPolicy::deny, OptionRole::none, nullptr, true},
+      {"sampler", OptionKind::text, HttpPolicy::allow},
+      {"steps", OptionKind::integer, HttpPolicy::allow},
+      {"megapixels", OptionKind::number, HttpPolicy::allow},
   };
-  return std::find(k_keys.begin(), k_keys.end(), normalized_key) != k_keys.end();
+  return k_defs;
+}
+
+const OptionDef* find_option(std::string_view normalized_key, const Family* family) noexcept {
+  for (const OptionDef& def : option_defs())
+    if (def.key == normalized_key) return &def;
+  if (family && family->options) {
+    for (const OptionDef& def : family->options())
+      if (def.key == normalized_key) return &def;
+  }
+  return nullptr;
+}
+
+const OptionDef* find_option_by_role(OptionRole role, const Family* family) noexcept {
+  if (role == OptionRole::none) return nullptr;
+  for (const OptionDef& def : option_defs())
+    if (def.role == role) return &def;
+  if (family && family->options) {
+    for (const OptionDef& def : family->options())
+      if (def.role == role) return &def;
+  }
+  return nullptr;
+}
+
+bool is_engine_option_key(std::string_view normalized_key) noexcept {
+  return find_option(normalized_key, nullptr) != nullptr;
 }
 
 std::filesystem::path find_preset(std::string_view name, const std::filesystem::path& exe_dir) {
@@ -272,12 +334,44 @@ std::filesystem::path find_default_preset(const std::filesystem::path& exe_dir) 
 void apply_env_defaults(Options& opts) {
   if (!opts.has_explicit_models) opts.models = parse::resolve_models_dir();
   if (!opts.has_explicit_vram_budget) opts.vram_budget_bytes = parse::default_vram_budget_bytes();
+  if (!opts.has_explicit_ram_budget) opts.ram_budget_bytes = parse::default_ram_budget_bytes();
+  if (!opts.has_explicit_spill_dir) opts.spill_dir = parse::default_spill_dir();
   if (!opts.has_explicit_gpu_limit) opts.gpu_limit = parse::default_gpu_limit();
   if (!opts.has_explicit_preload_codecs) opts.is_preload_codecs = parse::default_preload_codecs();
 }
 
 void apply_pairs(Options& opts, std::span<const std::string_view> pairs, bool& has_loras) {
   for (const std::string_view pair : pairs) apply_pair(opts, pair, has_loras);
+}
+
+void dedupe_auto_preset_loras(std::vector<lora::File>& loras, std::size_t& auto_preset_lora_count) {
+  const std::size_t preset_n = std::min(auto_preset_lora_count, loras.size());
+  auto same_file = [](const std::filesystem::path& a, const std::filesystem::path& b) {
+    if (a.empty() || b.empty()) return false;
+    if (a == b) return true;
+    std::error_code ec;
+    if (std::filesystem::equivalent(a, b, ec) && !ec) return true;
+    return a.lexically_normal() == b.lexically_normal();
+  };
+  std::size_t write = 0;
+  for (std::size_t i = 0; i < preset_n; ++i) {
+    bool overridden = false;
+    for (std::size_t j = preset_n; j < loras.size(); ++j) {
+      if (same_file(loras[i].path, loras[j].path)) {
+        overridden = true;
+        break;
+      }
+    }
+    if (!overridden) {
+      if (write != i) loras[write] = std::move(loras[i]);
+      ++write;
+    }
+  }
+  if (write < preset_n) {
+    loras.erase(loras.begin() + static_cast<std::ptrdiff_t>(write),
+                loras.begin() + static_cast<std::ptrdiff_t>(preset_n));
+  }
+  auto_preset_lora_count = write;
 }
 
 Options parse(std::span<const std::string_view> pairs, Options base) {
