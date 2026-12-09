@@ -654,6 +654,23 @@ curl -s -X POST http://127.0.0.1:8765/free
 
 `tela serve` accepts `--crf <0..51>` and `--pix-fmt <yuv420p|yuv444p>` as server-wide `.mp4` defaults (falling back to `$TELA_CRF` / `16` and `yuv420p`), overridable per request via JSON `"crf"` and `"pix_fmt"`. A thin zero-dependency ComfyUI custom node pack talking to `/v1/*` lives in [`comfyui/`](../comfyui/README.md). `--port <n>` is shorthand for `--listen 127.0.0.1:<n>` and rejects values outside `1..65535`.
 
+### Multi-client sharing · `X-Tela-Client`
+
+One `tela serve` can be shared by a whole LAN, so jobs are bucketed per client. Every request may carry an `X-Tela-Client: <name>` header (≤128 bytes); the video job or image artifact it creates is owned by that name, and `GET /v1/videos`, `GET /v1/videos/{id}`, `.../content`, `.../events`, `DELETE /v1/videos/{id}`, and `GET /v1/images/{id}/content` only return what the caller owns.
+
+- **No header** means the anonymous bucket: `curl` keeps its own jobs and never sees a browser's, and vice versa.
+- **`X-Tela-Client: *`** is the operator view and sees every client's jobs. Only the WebUI's `--shared` mode sends it; treat it as an admin credential.
+- **Another client's id returns `404`, never `403`**, so a job's existence is not leaked.
+- Bucketing is not authentication. Put `--api-key` in front of a server that is reachable by anyone you would not hand `*` to.
+
+```bash
+curl -s -X POST http://127.0.0.1:8765/v1/videos \
+  -H "X-Tela-Client: alice" -H "Content-Type: application/json" \
+  -d '{"prompt":"a red apple","frames":24}'
+curl -s http://127.0.0.1:8765/v1/videos -H "X-Tela-Client: alice"   # alice's jobs
+curl -s http://127.0.0.1:8765/v1/videos -H "X-Tela-Client: bob"     # empty
+```
+
 ---
 
 ## Subcommands
