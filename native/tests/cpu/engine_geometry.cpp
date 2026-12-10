@@ -212,6 +212,33 @@ int main() {
     }
 
     {
+      // Reference image sizing: no suffix fits the generation's pixel area (ComfyUI ref_image_size="match");
+      // :max caps the short edge at 2048 and never upscales (ComfyUI ref_image_size="max").
+      const std::uint8_t dummy[12]{};
+      engine::PackSettings s;
+      const auto sheet = [&](int w, int h, int short_edge, double mp) {
+        const h3_picture pic[1] = {{dummy, w, h, mp, 0ull, short_edge}};
+        h3_inputs in{};
+        in.width = 1344, in.height = 768, in.sheets = pic, in.sheet_count = 1;
+        const engine::Geometry g = engine::geometry(in, s);
+        return pair(g.sheets[0].width, g.sheets[0].height);
+      };
+      const auto want_sheet = [&](int w, int h, int short_edge, double mp, const char* want, const char* what) {
+        const std::string got = sheet(w, h, short_edge, mp);
+        check::require(got == want, std::string(what) + ": got " + got + ", want " + want);
+      };
+      want_sheet(2048, 1152, 0, 0.0, "1344x768", "a ref sheet without a size suffix fits the 1344x768 canvas");
+      want_sheet(2048, 1152, 2048, 0.0, "2048x1152", "ref :max keeps a 2048 short edge instead of the canvas area");
+      want_sheet(4096, 2304, 2048, 0.0, "3648x2048", "ref :max caps a larger short edge at 2048");
+      want_sheet(1024, 1024, 2048, 0.0, "1024x1024", "ref :max never upscales");
+      want_sheet(4096, 2304, 0, 4.0, "2720x1536", "a ref area suffix still differs from :max on non-square refs");
+      check::require(check::error_of([&] { (void)sheet(1024, 1024, 16, 0.0); }).find("short edge must be at least 32") !=
+                         std::string::npos,
+                     "ref :max rejects a short edge below the 32px canvas grid");
+      std::printf("ref sizing: canvas-area default, :max short-edge cap, and no-upscale guards ok\n");
+    }
+
+    {
       const std::uint8_t dummy[12]{};
       const float pcm = 0.1f;
       const h3_audio_ref refs3[3] = {{&pcm, 96000, 48000, 2}, {&pcm, 64000, 32000, 1}, {&pcm, 48000, 16000, 2}};

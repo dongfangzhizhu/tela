@@ -769,6 +769,29 @@ int main() {
               "apply_spec_field splits local audio path and forced window");
     }
 
+    {
+      const cli::ParsedRef max_ref = cli::parse_ref_spec("face.png:max");
+      require(max_ref.kind == cli::RefKind::image && max_ref.mp == 0.0 && max_ref.short_edge == cli::k_ref_max_short_edge,
+              "parse_ref_spec maps face.png:max to the 2048 short-edge cap");
+      const cli::ParsedRef max_win = cli::parse_ref_spec("face.png:max:w1-2");
+      require(max_win.short_edge == cli::k_ref_max_short_edge && max_win.window_mask != 0,
+              "parse_ref_spec combines :max with a window scope");
+      const cli::ParsedRef area_ref = cli::parse_ref_spec("face.png:0.92mp");
+      require(area_ref.mp == 0.92 && area_ref.short_edge == 0, "parse_ref_spec leaves an explicit area suffix alone");
+      const cli::ParsedRef drive_ref = cli::parse_ref_spec(R"(C:\refs\face.png:max)");
+      require(drive_ref.short_edge == cli::k_ref_max_short_edge && drive_ref.path == R"(C:\refs\face.png)",
+              "parse_ref_spec reads :max after a Windows drive path");
+      for (const char* bad_ref : {"face.png:max:max", "face.png:max:0.92mp", "clip.mp4:max", "voice.wav:max"}) {
+        bool threw = false;
+        try {
+          (void)cli::parse_ref_spec(bad_ref);
+        } catch (const std::exception&) {
+          threw = true;
+        }
+        require(threw, std::string("parse_ref_spec rejects ") + bad_ref);
+      }
+    }
+
     const model::Options two = parse({"lora=a", "lora=b:0.5:branch"});
     require(two.loras.size() == 2 && two.loras[0].path == "a" && two.loras[0].strength == 1.f && two.loras[0].apply == lora::Apply::fold &&
                 two.loras[1].path == "b" && two.loras[1].strength == 0.5f && two.loras[1].apply == lora::Apply::branch,
@@ -1020,7 +1043,7 @@ int main() {
                   "--window-rope", "bogus", "-o", (scratch / "out.mp4").string()},
                  {"window-rope"});
       {
-        require(h3_abi_version() == 5u, "h3_abi_version == 5");
+        require(h3_abi_version() == 6u, "h3_abi_version == 6");
         require(h3_inputs_bytes() == sizeof(h3_inputs), "h3_inputs_bytes");
         require(h3_outputs_bytes() == sizeof(h3_outputs), "h3_outputs_bytes");
         require(h3_picture_bytes() == sizeof(h3_picture), "h3_picture_bytes");
@@ -1118,7 +1141,7 @@ int main() {
 
       {
         const CliResult ver = run_h3(h3_bin, {"--version"});
-        require(ver.code == 0 && ver.output.find("sfumato tela " H3_VERSION " (abi v5)") != std::string::npos,
+        require(ver.code == 0 && ver.output.find("sfumato tela " H3_VERSION " (abi v6)") != std::string::npos,
                 "--version output: " + ver.output);
         const CliResult hlp = run_h3(h3_bin, {"--help"});
         require(hlp.code == 0 && hlp.output.find("tela doctor") != std::string::npos &&

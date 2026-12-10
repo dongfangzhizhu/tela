@@ -141,7 +141,7 @@ int main() {
               "corrupt safetensors header returns nullopt cleanly in probe_model");
     }
 
-    require(h3_abi_version() == 5u, "ABI version is 5");
+    require(h3_abi_version() == 6u, "ABI version is 6");
     require(h3_outputs_bytes() == sizeof(h3_outputs), "h3_outputs_bytes matches sizeof(h3_outputs)");
     require(h3_audio_ref_bytes() == sizeof(h3_audio_ref), "h3_audio_ref_bytes matches sizeof(h3_audio_ref)");
     require(h3_output_spec_bytes() == sizeof(h3_output_spec), "h3_output_spec_bytes matches sizeof(h3_output_spec)");

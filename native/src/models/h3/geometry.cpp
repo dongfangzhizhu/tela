@@ -26,6 +26,16 @@ std::pair<int, int> fit_mp(int width, int height, double megapixels, int multipl
           std::max(multiple, round_to(height * scale, multiple))};
 }
 
+// Refs never upscale.
+// An explicit short-edge cap wins, otherwise fit the area to `pixels`.
+std::pair<int, int> fit_ref_sheet(const h3_picture& pic, double pixels) {
+  const double scale =
+      pic.short_edge > 0 ? std::min(1.0, double(pic.short_edge) / double(std::min(pic.width, pic.height)))
+                         : std::min(1.0, std::sqrt(pixels / (double(pic.width) * pic.height)));
+  return {std::max(k_canvas_multiple, round_to(pic.width * scale, k_canvas_multiple)),
+          std::max(k_canvas_multiple, round_to(pic.height * scale, k_canvas_multiple))};
+}
+
 std::pair<int, int> reference_canvas(int width, int height) {
   const double ratio = double(width) / height;
   double w = ratio >= 1 ? k_canvas_short_edge * ratio : k_canvas_short_edge, h = ratio >= 1 ? k_canvas_short_edge : k_canvas_short_edge / ratio;
@@ -97,7 +107,7 @@ std::vector<h3_picture> input_sheets(const h3_inputs& in) {
     return {in.sheets, in.sheets + in.sheet_count};
   }
   if (!in.sheet && in.sheet_width == 0 && in.sheet_height == 0) return {};
-  return {h3_picture{in.sheet, in.sheet_width, in.sheet_height, 0.0, 0}};
+  return {h3_picture{in.sheet, in.sheet_width, in.sheet_height, 0.0, 0, 0}};
 }
 
 std::vector<h3_audio_ref> input_audios(const h3_inputs& in) {
@@ -201,6 +211,8 @@ Geometry geometry(const h3_inputs& in, const PackSettings& settings, const Keyfr
       refuse(pics.size() == 1 ? "the sheet has no pixels" : "sheet " + std::to_string(i + 1) + " has no pixels");
     if (!std::isfinite(pics[i].megapixels) || pics[i].megapixels < 0)
       refuse("sheet " + std::to_string(i + 1) + " megapixels must be non-negative");
+    if (pics[i].short_edge > 0 && pics[i].short_edge < k_canvas_multiple)
+      refuse("sheet " + std::to_string(i + 1) + " short edge must be at least " + std::to_string(k_canvas_multiple));
   }
   if (in.frames < 0) refuse("frames must be non-negative");
   const int visual_refmod_count = std::max(0, settings.visual_refmod_count);
@@ -317,18 +329,16 @@ Geometry geometry(const h3_inputs& in, const PackSettings& settings, const Keyfr
   const int remake_short_edge = std::min(g.width, g.height);
   g.sheets.reserve(pics.size());
   for (const h3_picture& pic : pics) {
-    if (settings.is_remake && pic.megapixels <= 0 && !settings.sheet_megapixels) {
+    const bool sized = pic.short_edge > 0 || pic.megapixels > 0 || settings.sheet_megapixels.has_value();
+    if (!sized && settings.is_remake) {
       const auto [sw, sh] = size_short_edge(pic.width, pic.height, remake_short_edge, remake_short_edge);
       g.sheets.push_back({sw, sh, 0, 0, pic.window_mask});
-    } else if (settings.is_image_model && pic.megapixels <= 0 && !settings.sheet_megapixels) {
+    } else if (!sized && settings.is_image_model) {
       const auto [vw, vh] = size_short_edge(pic.width, pic.height, 1024, 2048);
       const auto [qw, qh] = size_short_edge(pic.width, pic.height, 1024, 1024);
       g.sheets.push_back({vw, vh, qw, qh, pic.window_mask});
     } else {
-      const double sheet_pixels = pic.megapixels > 0 ? pic.megapixels * 1024 * 1024 : default_pixels;
-      const double scale = std::min(1.0, std::sqrt(sheet_pixels / (double(pic.width) * pic.height)));
-      const int sw = std::max(k_canvas_multiple, round_to(pic.width * scale, k_canvas_multiple));
-      const int sh = std::max(k_canvas_multiple, round_to(pic.height * scale, k_canvas_multiple));
+      const auto [sw, sh] = fit_ref_sheet(pic, pic.megapixels > 0 ? pic.megapixels * 1024 * 1024 : default_pixels);
       g.sheets.push_back({sw, sh, sw, sh, pic.window_mask});
     }
   }

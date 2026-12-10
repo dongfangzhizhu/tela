@@ -345,14 +345,21 @@ ParsedRef parse_ref_spec(const std::string& spec) {
   std::string path_str = spec;
   std::optional<SizeSpec> size;
   std::uint64_t window_mask = 0;
+  int short_edge = 0;
   const std::size_t sep = spec.find_last_of("/\\");
   while (true) {
     const std::size_t colon = path_str.rfind(':');
     if (colon == std::string::npos || (sep != std::string::npos && colon <= sep)) break;
     const std::string_view suffix = std::string_view(path_str).substr(colon + 1);
     if (const std::optional<SizeSpec> parsed_sz = parse_size(suffix)) {
-      if (size) throw BadRequest("--ref specifies duplicate size suffix in '" + spec + "'", "refs");
+      if (size || short_edge > 0) throw BadRequest("--ref specifies duplicate size suffix in '" + spec + "'", "refs");
       size = *parsed_sz;
+      path_str.erase(colon);
+      continue;
+    }
+    if (ascii_lower(suffix) == "max") {
+      if (size || short_edge > 0) throw BadRequest("--ref specifies duplicate size suffix in '" + spec + "'", "refs");
+      short_edge = k_ref_max_short_edge;
       path_str.erase(colon);
       continue;
     }
@@ -384,15 +391,17 @@ ParsedRef parse_ref_spec(const std::string& spec) {
       mp = size->mp;
     }
   }
+  if (short_edge > 0 && *kind != RefKind::image)
+    throw BadRequest("--ref '" + spec + "': the :max size suffix applies to image refs only", "refs");
   if (window_mask != 0 && *kind == RefKind::audio)
     throw BadRequest("--ref '" + spec + "': audio refs do not take a window scope", "refs");
-  return ParsedRef{*kind, p, mp, window_mask};
+  return ParsedRef{*kind, p, mp, window_mask, short_edge};
 }
 
 void RefBundle::add(const std::string& spec) {
   const ParsedRef r = parse_ref_spec(spec);
   if (r.kind == RefKind::video) guides.push_back({r.path, r.mp, r.window_mask});
-  else if (r.kind == RefKind::image) sheets.push_back({r.path, r.mp, r.window_mask});
+  else if (r.kind == RefKind::image) sheets.push_back({r.path, r.mp, r.window_mask, r.short_edge});
   else audios.push_back(r.path);
 }
 
@@ -461,7 +470,7 @@ std::vector<h3_picture> make_sheet_views(const std::vector<engine::Picture>& she
   views.reserve(sheets.size());
   for (std::size_t i = 0; i < sheets.size(); ++i)
     views.push_back({sheets[i].rgb.data(), sheets[i].width, sheets[i].height, i < refs.size() ? refs[i].mp : 0.0,
-                     i < refs.size() ? refs[i].window_mask : 0ull});
+                     i < refs.size() ? refs[i].window_mask : 0ull, i < refs.size() ? refs[i].short_edge : 0});
   return views;
 }
 
