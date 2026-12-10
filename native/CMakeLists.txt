@@ -437,6 +437,7 @@ endif()
 set(_h3_serve_sources
   apps/tela/serve/jobs.cpp
   apps/tela/serve/routes.cpp
+  apps/tela/serve/webui.cpp
   apps/tela/serve/http.cpp
 )
 
@@ -453,6 +454,10 @@ set_target_properties(h3-cli PROPERTIES OUTPUT_NAME tela)
 target_include_directories(h3-cli PRIVATE apps/tela)
 target_include_directories(h3-cli SYSTEM PRIVATE third_party)
 target_link_libraries(h3-cli PRIVATE httplib::httplib)
+add_custom_command(TARGET h3-cli POST_BUILD
+  COMMAND ${CMAKE_COMMAND} -E copy_directory
+          "${CMAKE_CURRENT_SOURCE_DIR}/apps/tela/ui" "$<TARGET_FILE_DIR:h3-cli>/webui"
+  COMMENT "Staging tela webui assets next to the executable")
 if(MSVC)
   target_sources(h3-cli PRIVATE apps/tela/tela.manifest)
 endif()
@@ -499,6 +504,7 @@ install(TARGETS h3 tela_w4a4
 install(DIRECTORY include/h3 DESTINATION include)
 install(DIRECTORY assets/ DESTINATION assets)
 install(DIRECTORY presets/ DESTINATION presets)
+install(DIRECTORY apps/tela/ui/ DESTINATION share/tela/webui)
 
 if(UNIX)
   install(CODE "
@@ -583,6 +589,8 @@ if(H3_TESTS)
   h3_add_test(cpu serve_auth tests/cpu/serve_auth.cpp h3_engine httplib::httplib)
   target_sources(test_serve_auth PRIVATE apps/tela/render_spec.cpp ${_h3_serve_sources})
   add_dependencies(test_serve_auth h3-cli)
+  h3_add_test(cpu serve_webui tests/cpu/serve_webui.cpp h3_engine httplib::httplib)
+  target_sources(test_serve_webui PRIVATE apps/tela/render_spec.cpp ${_h3_serve_sources})
   h3_add_test(cpu engine_switch_cpu tests/cpu/engine_switch_cpu.cpp h3_engine_util)
   h3_add_test(cpu gpu_pick tests/cpu/gpu_pick.cpp h3_gpu h3_engine)
   h3_add_test(cpu kernels_linear_int4_hsvd tests/cpu/kernels_linear_int4_hsvd.cpp h3_kernels)

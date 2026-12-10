@@ -16,6 +16,18 @@
 #include <vector>
 
 namespace h3::cli {
+
+std::string serve_detail::normalize_client_id(std::string_view raw) {
+  while (!raw.empty() && (raw.front() == ' ' || raw.front() == '\t')) raw.remove_prefix(1);
+  while (!raw.empty() && (raw.back() == ' ' || raw.back() == '\t')) raw.remove_suffix(1);
+  if (raw.empty() || raw.size() > serve_detail::k_max_client_id_bytes) return {};
+  for (const char c : raw) {
+    const bool alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+    if (!alnum && c != '-' && c != '_') return {};
+  }
+  return std::string(raw);
+}
+
 namespace {
 
 namespace fs = std::filesystem;
@@ -31,6 +43,10 @@ using serve_detail::VideoRecord;
 const char* status_text(VideoJobStatus st) noexcept {
   static constexpr const char* k_names[] = {"queued", "in_progress", "completed", "failed"};
   return k_names[static_cast<std::size_t>(st)];
+}
+
+bool owns_job(const VideoRecord& rec, std::string_view owner) noexcept {
+  return std::string_view(rec.owner) == owner;
 }
 
 std::string format_seconds_str(double sec) {
@@ -125,43 +141,45 @@ std::optional<nlohmann::json> serve_detail::ServerCore::enqueue_video(const std:
   return reply;
 }
 
-std::vector<nlohmann::json> serve_detail::ServerCore::list_videos(bool asc) {
+std::vector<nlohmann::json> serve_detail::ServerCore::list_videos(bool asc, std::string_view owner) {
   std::vector<nlohmann::json> ordered;
   std::lock_guard<std::mutex> lk(jobs_mu);
   reap_expired_locked(*this);
   if (asc) {
     for (const std::string& id : job_order)
-      if (const auto it = jobs.find(id); it != jobs.end()) ordered.push_back(format_video_job(*it->second));
+      if (const auto it = jobs.find(id); it != jobs.end() && owns_job(*it->second, owner))
+        ordered.push_back(format_video_job(*it->second));
   } else {
     for (auto it = job_order.rbegin(); it != job_order.rend(); ++it)
-      if (const auto jt = jobs.find(*it); jt != jobs.end()) ordered.push_back(format_video_job(*jt->second));
+      if (const auto jt = jobs.find(*it); jt != jobs.end() && owns_job(*jt->second, owner))
+        ordered.push_back(format_video_job(*jt->second));
   }
   return ordered;
 }
 
-std::optional<nlohmann::json> serve_detail::ServerCore::get_video_json(const std::string& id) {
+std::optional<nlohmann::json> serve_detail::ServerCore::get_video_json(const std::string& id, std::string_view owner) {
   std::lock_guard<std::mutex> lk(jobs_mu);
   reap_expired_locked(*this);
   const auto it = jobs.find(id);
-  if (it == jobs.end()) return std::nullopt;
+  if (it == jobs.end() || !owns_job(*it->second, owner)) return std::nullopt;
   return format_video_job(*it->second);
 }
 
-ArtifactLookup serve_detail::ServerCore::get_video_artifact(const std::string& id) {
+ArtifactLookup serve_detail::ServerCore::get_video_artifact(const std::string& id, std::string_view owner) {
   std::lock_guard<std::mutex> lk(jobs_mu);
   reap_expired_locked(*this);
   const auto it = jobs.find(id);
-  if (it == jobs.end()) return {ArtifactLookup::Status::not_found, nullptr};
+  if (it == jobs.end() || !owns_job(*it->second, owner)) return {ArtifactLookup::Status::not_found, nullptr};
   if (it->second->status != VideoJobStatus::completed || !it->second->artifact) return {ArtifactLookup::Status::not_ready, nullptr};
   return {ArtifactLookup::Status::ok, it->second->artifact};
 }
 
-DeleteResult serve_detail::ServerCore::delete_video(const std::string& id) {
+DeleteResult serve_detail::ServerCore::delete_video(const std::string& id, std::string_view owner) {
   bool trigger_cancel = false;
   {
     std::lock_guard<std::mutex> lk(jobs_mu);
     const auto it = jobs.find(id);
-    if (it == jobs.end()) return DeleteResult::not_found;
+    if (it == jobs.end() || !owns_job(*it->second, owner)) return DeleteResult::not_found;
     if (it->second->status == VideoJobStatus::in_progress) {
       if (!backend.cancel) return DeleteResult::conflict;
       it->second->cancelled = true;
@@ -176,12 +194,12 @@ DeleteResult serve_detail::ServerCore::delete_video(const std::string& id) {
   return DeleteResult::ok;
 }
 
-void serve_detail::ServerCore::handle_video_events(httplib::Response& res, std::string_view id) {
+void serve_detail::ServerCore::handle_video_events(httplib::Response& res, std::string_view id, std::string_view owner) {
   std::shared_ptr<VideoRecord> rec;
   {
     std::lock_guard<std::mutex> lk(jobs_mu);
     const auto it = jobs.find(std::string(id));
-    if (it == jobs.end()) {
+    if (it == jobs.end() || !owns_job(*it->second, owner)) {
       serve_detail::send_json(res, 404, serve_detail::openai_error(404, "video job not found: " + std::string(id), "id"));
       return;
     }

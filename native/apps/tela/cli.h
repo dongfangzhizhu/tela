@@ -32,7 +32,7 @@ inline std::string usage_text() {
       "                   [-o out.mp4|out.png|folder/] [--name <template>]\n"
       "       tela render --request request.safetensors -o latent.safetensors [--quant <part>=<type> ...] [--key value ...]\n"
       "       tela refmod --ref <path>[:<size>] ... -o <name|path> [--name <label>] [--mask <path>] [--concept <type>] [--description <text>] [--retention <0..1|preset>] [--dtype f32|f16|bf16] [--models <dir>] [--device <n>]\n"
-      "       tela serve [--models <dir>] [--checkpoint <file> | --preset <file>] [--port 8765 | --listen 127.0.0.1:8765] [--api-key <key> | --api-key-file <path>] [--crf <0..51>] [--pix-fmt yuv420p|yuv444p] [--key value ...]\n"
+      "       tela serve [--models <dir>] [--checkpoint <file> | --preset <file>] [--port 8765 | --listen 127.0.0.1:8765] [--webui-dir <dir> | --no-webui] [--api-key <key> | --api-key-file <path>] [--crf <0..51>] [--pix-fmt yuv420p|yuv444p] [--key value ...]\n"
       "       tela doctor [--json] [--device <n>] [--models <dir>]\n"
       "       tela quantize --in <checkpoint> -o <out.safetensors> [--format int4|nvfp4] [--act-scales <file>] [--hessians <dir>] [--hadamard none|16] [--lora ...] [--models <dir>] [--device <n>]\n"
       "       tela --version\n"

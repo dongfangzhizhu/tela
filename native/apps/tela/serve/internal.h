@@ -16,6 +16,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -52,8 +53,23 @@ enum class VideoJobStatus : std::uint8_t { queued, in_progress, completed, faile
 enum class DeleteResult : std::uint8_t { ok, not_found, conflict };
 struct ArtifactLookup { enum class Status : std::uint8_t { ok, not_found, not_ready } status = Status::not_found; std::shared_ptr<ArtifactFile> file; };
 
+inline constexpr std::string_view k_client_id_header = "X-Tela-Client-Id";
+inline constexpr std::string_view k_client_id_query = "client";
+inline constexpr std::size_t k_max_client_id_bytes = 128;
+std::string normalize_client_id(std::string_view raw);
+
+struct StaticAsset {
+  std::filesystem::path path;
+  std::string_view content_type;
+};
+
+std::filesystem::path resolve_asset_root(const std::filesystem::path& explicit_dir);
+std::optional<StaticAsset> find_asset(const std::filesystem::path& root, std::string_view url_path);
+std::string startup_ref_lora(std::span<const std::string> options);
+std::vector<std::string> discover_codec_loras(std::span<const parse::ModelRoot> roots);
+
 struct VideoRecord {
-  std::string id, model, size_label;
+  std::string id, owner, model, size_label;
   VideoJobStatus status = VideoJobStatus::queued;
   int progress = 0;
   std::uint64_t version = 0;
@@ -79,6 +95,7 @@ struct ServerCore {
   std::string bind_host;
   int bound_port = 0, max_workers = 32;
   std::filesystem::path work_dir;
+  std::filesystem::path webui_dir;
   bool owns_work_dir = false;
 
   httplib::Server http;
@@ -121,11 +138,12 @@ struct ServerCore {
 
   std::pair<int, int> count_active_jobs();
   std::optional<nlohmann::json> enqueue_video(const std::shared_ptr<VideoRecord>& rec);
-  std::vector<nlohmann::json> list_videos(bool asc);
-  std::optional<nlohmann::json> get_video_json(const std::string& id);
-  ArtifactLookup get_video_artifact(const std::string& id);
-  DeleteResult delete_video(const std::string& id);
-  void handle_video_events(httplib::Response& res, std::string_view id);
+  std::vector<nlohmann::json> list_videos(bool asc, std::string_view owner);
+  std::optional<nlohmann::json> get_video_json(const std::string& id, std::string_view owner);
+  ArtifactLookup get_video_artifact(const std::string& id, std::string_view owner);
+  DeleteResult delete_video(const std::string& id, std::string_view owner);
+  void handle_video_events(httplib::Response& res, std::string_view id, std::string_view owner);
+  bool handle_page(const httplib::Request& req, httplib::Response& res);
   void store_image_artifact(const std::string& id, std::shared_ptr<ArtifactFile> file, std::string content_type);
   std::optional<ImageArtifact> find_image_artifact(const std::string& id);
   void run_video_worker();

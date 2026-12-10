@@ -29,6 +29,7 @@ struct ServeConfig {
   std::string api_key;
   std::string cors_origin;
   std::filesystem::path work_dir;
+  std::filesystem::path webui_dir;
   std::string log_format = "text";
   int job_ttl_s = 3600;
   std::size_t max_work_mb = 0;
@@ -37,6 +38,7 @@ struct ServeConfig {
   std::size_t max_image_artifacts = k_max_image_artifacts;
   bool allow_local_paths = false;
   bool allow_legacy_render = false;
+  bool serve_webui = true;
   std::vector<std::string> engine_options;
   engine::VideoEncodeOptions video_encode{};
 };
@@ -75,6 +77,9 @@ struct RenderBackend {
   std::filesystem::path models_dir;
   std::vector<parse::ModelRoot> model_roots;
   std::filesystem::path work_dir;
+  std::filesystem::path webui_dir;
+  std::string codec_lora_loaded;
+  std::vector<std::string> codec_lora_files;
   std::string api_key;
   std::string cors_origin;
   std::string log_format = "text";

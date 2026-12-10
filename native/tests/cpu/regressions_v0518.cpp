@@ -4,6 +4,7 @@
 #include "core/safetensors.h"
 #include "kernels/linear/nvfp4_format.h"
 #include "models/h3/pipeline/internal.h"
+#include "models/h3/prompt_format.h"
 #include "models/qwen3vl/qwen3vl.h"
 #include "serve.h"
 
@@ -514,6 +515,27 @@ void test_p2_1_pdd_branch_preserves_image_vae() {
   require(!plan.reset_cache, "P2-1: PDD :branch swap must preserve conditioning cache");
 }
 
+void test_prompt_weight_syntax_is_normalized() {
+  const std::string weighted =
+      "(smeared edges, edge ghosting:-1.5), (motion blur, trailing ghosting:-1.5), "
+      "(soft focus, blurred outline:-1.5), (face drift, identity change:-1.5), "
+      "(camera zoom, camera push-in:-1.5), (subtitles, watermark, text:-3.0)";
+  const std::string plain =
+      "smeared edges, edge ghosting, motion blur, trailing ghosting, soft focus, blurred outline, "
+      "face drift, identity change, camera zoom, camera push-in, subtitles, watermark, text";
+  require(model::prompt_format::strip_weights(weighted) == plain,
+          "negative-prompt weight syntax must be stripped before tokenization");
+
+  require(model::prompt_format::strip_weights("a (blur:-1.5) b (sharp:1.25) c") == "a blur b sharp c",
+          "positive and negative weight syntax must both be stripped");
+  require(model::prompt_format::strip_weights("a \\(keep:-1.5\\) b") == "a \\(keep:-1.5\\) b",
+          "escaped parentheses must remain literal");
+  require(model::prompt_format::strip_weights("(time 12:30) (ok:1.0)") == "(time 12:30) ok",
+          "only numeric weight suffixes may be stripped");
+  require(model::prompt_format::strip_weights("<d>[English] Hello: world</d>") == "<d>[English] Hello: world</d>",
+          "structured dialogue tags and colons must remain unchanged");
+}
+
 void test_size_aware_nvme_spill_decision() {
   RamBudgetGuard ram_guard;
   os::clear_host_ram_budget_bytes();
@@ -546,6 +568,7 @@ int main() {
     test_p1_4_cli_seconds();
     test_p1_5_serve_async_default_model();
     test_p2_1_pdd_branch_preserves_image_vae();
+    test_prompt_weight_syntax_is_normalized();
     test_size_aware_nvme_spill_decision();
   });
 }

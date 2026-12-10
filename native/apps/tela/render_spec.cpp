@@ -637,7 +637,10 @@ void apply_spec_field(RenderSpec& spec, std::string_view raw_key, std::string_vi
   const MediaResolver& res = resolver ? *resolver : fallback_res;
 
   if (key == "prompt") { spec.prompt = res.resolve_prompt(param, value); return; }
-  if (key == "prompt-neg") { spec.prompt_neg = res.resolve_prompt(param, value); return; }
+  if (key == "prompt-neg" || key == "negative-prompt" || key == "neg-prompt") {
+    spec.prompt_neg = res.resolve_prompt(param, value);
+    return;
+  }
   if (key == "model") { if (policy == SpecPolicy::http_upload) validate_model_id(value); spec.model = std::string(value); return; }
   if (key == "size") {
     if (policy == SpecPolicy::http_upload && ascii_lower(value) == "auto") { spec.size.clear(); spec.width = spec.height = 0; return; }

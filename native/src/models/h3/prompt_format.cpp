@@ -1,7 +1,10 @@
 #include "models/h3/prompt_format.h"
 
+#include "core/parse.h"
+
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <format>
 #include <string>
 #include <utility>
@@ -23,6 +26,68 @@ std::string unescape_parens(std::string_view text) {
   return out;
 }
 
+bool is_weight(std::string_view text) {
+  text = parse::trim(text);
+  if (text.empty()) return false;
+  std::size_t i = (text.front() == '+' || text.front() == '-') ? 1 : 0;
+  bool has_digit = false, has_dot = false;
+  for (; i < text.size(); ++i) {
+    const char c = text[i];
+    if (c >= '0' && c <= '9') has_digit = true;
+    else if (c == '.' && !has_dot) has_dot = true;
+    else return false;
+  }
+  return has_digit;
+}
+
+bool is_escaped(std::string_view text, std::size_t at) {
+  return at > 0 && text[at - 1] == '\\';
+}
+
+std::size_t matching_paren(std::string_view text, std::size_t open) {
+  int depth = 1;
+  for (std::size_t i = open + 1; i < text.size(); ++i) {
+    if (text[i] == '\\' && i + 1 < text.size() && (text[i + 1] == '(' || text[i + 1] == ')')) {
+      ++i;
+      continue;
+    }
+    if (text[i] == '(') ++depth;
+    else if (text[i] == ')') {
+      if (--depth == 0) return i;
+    }
+  }
+  return std::string_view::npos;
+}
+
+}
+
+std::string strip_weights(std::string_view text) {
+  std::string out;
+  out.reserve(text.size());
+  for (std::size_t i = 0; i < text.size();) {
+    if (text[i] == '\\' && i + 1 < text.size() && (text[i + 1] == '(' || text[i + 1] == ')')) {
+      out.push_back(text[i]);
+      out.push_back(text[i + 1]);
+      i += 2;
+      continue;
+    }
+    if (text[i] == '(' && !is_escaped(text, i)) {
+      const std::size_t close = matching_paren(text, i);
+      if (close != std::string_view::npos) {
+        const std::string_view inner = text.substr(i + 1, close - i - 1);
+        const std::size_t colon = inner.rfind(':');
+        const bool weight_position = colon != std::string_view::npos && colon > 0 &&
+                                     !std::isdigit(static_cast<unsigned char>(inner[colon - 1]));
+        if (weight_position && is_weight(inner.substr(colon + 1))) {
+          out.append(inner.substr(0, colon));
+          i = close + 1;
+          continue;
+        }
+      }
+    }
+    out.push_back(text[i++]);
+  }
+  return out;
 }
 
 std::span<const std::pair<std::string_view, std::int32_t>> added_tokens() {
@@ -89,7 +154,7 @@ text_encoder::Tokens format_clip(const text_encoder::Tokenizer& tok, const text_
   for (int a = 0; a < clip.standalone_audio_count; ++a)
     text_encoder::append_text(out, tok, std::format(k_audio_tag, ++audio_idx));
 
-  text_encoder::append_text(out, tok, unescape_parens(clip.prompt));
+  text_encoder::append_text(out, tok, unescape_parens(strip_weights(clip.prompt)));
   text_encoder::fill_positions(out, spans, prefix_rows, prefix_position, cfg.spatial_merge);
   return out;
 }

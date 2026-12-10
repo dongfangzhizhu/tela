@@ -134,8 +134,18 @@ void apply_cors(const serve_detail::ServerCore& s, httplib::Response& res) {
   if (s.backend.cors_origin.empty()) return;
   res.set_header("Access-Control-Allow-Origin", s.backend.cors_origin);
   res.set_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
-  res.set_header("Access-Control-Allow-Headers", "Authorization, Content-Type, X-API-Key, X-Request-Id");
+  res.set_header("Access-Control-Allow-Headers",
+                 "Authorization, Content-Type, X-API-Key, X-Request-Id, " +
+                     std::string(serve_detail::k_client_id_header));
   res.set_header("Access-Control-Max-Age", "86400");
+}
+
+std::string client_owner(const httplib::Request& req) {
+  const std::string header = req.get_header_value(std::string(serve_detail::k_client_id_header));
+  if (!header.empty()) return serve_detail::normalize_client_id(header);
+  const std::string query = std::string(serve_detail::k_client_id_query);
+  if (req.has_param(query)) return serve_detail::normalize_client_id(req.get_param_value(query));
+  return {};
 }
 
 bool attach_request_id(serve_detail::ServerCore& s, const httplib::Request& req, httplib::Response& res, std::string& req_id) {
@@ -502,6 +512,7 @@ void handle_image(serve_detail::ServerCore& s, const httplib::Request& req, http
 void handle_video_create(serve_detail::ServerCore& s, const httplib::Request& req, httplib::Response& res) {
   check_serving_ready(s);
   auto rec = std::make_shared<VideoRecord>();
+  rec->owner = client_owner(req);
   const MediaResolver resolver = make_resolver(s, rec->temp_inputs);
   const engine::Family* family = nullptr;
   std::optional<engine::ModelSpec> mspec;
@@ -581,7 +592,7 @@ void handle_video_list(serve_detail::ServerCore& s, const httplib::Request& req,
   const std::string order = req.has_param("order") ? ascii_lower(req.get_param_value("order")) : std::string("desc");
   if (order != "asc" && order != "desc") throw BadRequest("'order' must be asc or desc", "order");
 
-  std::vector<nlohmann::json> ordered = s.list_videos(order == "asc");
+  std::vector<nlohmann::json> ordered = s.list_videos(order == "asc", client_owner(req));
   std::size_t start = after.empty() ? 0 : ordered.size();
   for (std::size_t i = 0; !after.empty() && i < ordered.size(); ++i)
     if (ordered[i]["id"].get_ref<const std::string&>() == after) { start = i + 1; break; }
@@ -705,7 +716,7 @@ void serve_detail::ServerCore::register_routes() {
           if (!v.empty() && v != "video") throw BadRequest("unsupported variant '" + v + "'", "variant");
         }
         const std::string id(std::string_view(p).substr(11, p.size() - 19));
-        auto lookup = get_video_artifact(id);
+        auto lookup = get_video_artifact(id, client_owner(req));
         switch (lookup.status) {
           case ArtifactLookup::Status::ok:        stream_artifact(res, std::move(lookup.file), "video/mp4", id + ".mp4"); break;
           case ArtifactLookup::Status::not_found: send_json(res, 404, openai_error(404, "video job not found: " + id, "id")); break;
@@ -714,15 +725,16 @@ void serve_detail::ServerCore::register_routes() {
         return;
       }
       if (p.size() > 18 && p.starts_with("/v1/videos/") && p.ends_with("/events")) {
-        handle_video_events(res, std::string_view(p).substr(11, p.size() - 18));
+        handle_video_events(res, std::string_view(p).substr(11, p.size() - 18), client_owner(req));
         return;
       }
       if (p.starts_with("/v1/videos/")) {
         const std::string id(std::string_view(p).substr(11));
-        if (const auto body = get_video_json(id)) send_json(res, 200, *body);
+        if (const auto body = get_video_json(id, client_owner(req))) send_json(res, 200, *body);
         else send_json(res, 404, openai_error(404, "video job not found: " + id, "id"));
         return;
       }
+      if (handle_page(req, res)) return;
       send_not_found_or_405(*this, res, "GET", p);
     });
   });
@@ -747,7 +759,7 @@ void serve_detail::ServerCore::register_routes() {
       const std::string& p = req.path;
       if (p.starts_with("/v1/videos/") && !p.ends_with("/content") && !p.ends_with("/events")) {
         const std::string id(std::string_view(p).substr(11));
-        switch (delete_video(id)) {
+        switch (delete_video(id, client_owner(req))) {
           case DeleteResult::ok:        send_json(res, 200, {{"id", id}, {"object", "video.deleted"}, {"deleted", true}}); break;
           case DeleteResult::not_found: send_json(res, 404, openai_error(404, "video job not found: " + id, "id")); break;
           case DeleteResult::conflict:  send_json(res, 409, openai_error(409, "cannot delete a video job while in_progress", "id")); break;

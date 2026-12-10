@@ -716,6 +716,21 @@ curl -s "http://127.0.0.1:8765/v1/videos/$JOB_ID/content" -o out.mp4
 
 For the full `/v1/*` API (`/v1/models`, `/v1/images/edits`, `/free`), see [`docs/cli.md`](docs/cli.md#persistent-server--tela-serve). For zero-dependency ComfyUI nodes talking to `tela serve`, see [`comfyui/README.md`](comfyui/README.md).
 
+#### Built-in WebUI (`http://127.0.0.1:8765/`)
+
+The server also serves its own UI from the same port — static files, no Python, no second process. `cmake --install` places them in `share/tela/webui`; in-tree builds stage `webui/` next to the binary (`--webui-dir <dir>` overrides, `--no-webui` turns it off and restores the old `404` on `/`).
+
+- Bilingual (Chinese/English) with automatic selection from `navigator.languages` plus a sidebar switch.
+- Text-to-image, image-to-image/mask edit, text-to-video, image-to-video, live job list, and a VRAM/status panel — all through the existing `/v1/*`, `/health`, and `/free` routes.
+- **CodecOPSD is enabled by default**: with reference media attached, the UI sends `options: ["ref-tokens=codec:0.70", "ref-vlm-drop=on"]`; the toggle reverts to `ref-tokens=full` and the slider sets the `drop` keep-rate. Start the server with the `:ref` LoRA so codec is available:
+
+```bash
+tela serve --lora codecopsd_minimax_h3_ref2va.safetensors:1.0:ref --listen 127.0.0.1:8765
+# open http://127.0.0.1:8765/
+```
+
+When the binary lacks `codec_gazer` or the `:ref` LoRA is missing, the toggle disables itself and prints the exact command to fix it (`GET /ui/api/config` reports `codec.available`).
+
 #### API Key Authentication (`--api-key`)
 
 `tela serve` is unauthenticated by default on `127.0.0.1`. When binding a non-loopback `--listen` address (or whenever you want access control), pass `--api-key`, `--api-key-file`, or `TELA_API_KEY` to require a key on every `/v1/*` route (as well as `/free` and `/render`):

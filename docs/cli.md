@@ -651,6 +651,9 @@ Multistep solvers (`history >= 1`) require `--window-blend pin` when windowing; 
 
 | Method & Path | Mode | Purpose |
 |---|---|---|
+| `GET /` | sync | Built-in WebUI (`index.html` from the asset directory next to the binary) |
+| `GET /ui/*` | sync | WebUI static assets (`app.css`, `app.js`, `i18n.js`, `favicon.svg`) |
+| `GET /ui/api/config` | sync | WebUI capability probe (`version`, GPU, `codec_gazer`, CodecOPSD `:ref` LoRA, `api_key_required`) |
 | `GET /health` | sync | Server status (`status: "ok"`, `version`, GPU, VRAM, render & video queue counts) |
 | `POST /free` | sync | Unload/park VRAM on demand while keeping the process alive |
 | `GET /v1/models` | sync | List installed H3/Viggle `.safetensors` checkpoints in `$TELA_MODELS/diffusion_models/` |
@@ -662,6 +665,8 @@ Multistep solvers (`history >= 1`) require `--window-blend pin` when windowing; 
 | `GET /v1/videos/{id}/content` | sync | Stream completed `video/mp4` bytes |
 | `DELETE /v1/videos/{id}` | sync | Remove a completed, failed, or queued video job and delete its temporary MP4 |
 | `POST /render` *(deprecated)* | sync | 1-release compatibility shim forwarding into the same handler (`Deprecation: true` header) |
+
+Async video jobs are scoped by `X-Tela-Client-Id` (or `?client=` for direct media links). The built-in WebUI stores a UUID in `localStorage.tela.client-id` and sends it on every job request; list, inspect, download, delete, and SSE events only return jobs with the same owner. Requests without an ID share the anonymous namespace, preserving the classic API behavior for headerless clients. This is list isolation, not authentication — the header is spoofable, so use `--api-key` for access control.
 
 ```bash
 tela serve \
@@ -683,17 +688,35 @@ curl -s -X POST http://127.0.0.1:8765/v1/images/edits \
   -F "image=@face.png" -F "prompt=Golden-hour studio portrait of <Picture 1>" -F "size=736x1024"
 
 # Async multi-video Ref2VA via JSON "refs" (or repeatable multipart -F "video=@v1.mp4" -F "video=@v2.mp4")
+CLIENT_ID=$(python3 -c 'import uuid; print(uuid.uuid4())')
 JOB_ID=$(curl -s -X POST http://127.0.0.1:8765/v1/videos \
-  -H "Content-Type: application/json" \
+  -H "Content-Type: application/json" -H "X-Tela-Client-Id: $CLIENT_ID" \
   -d '{"prompt":"Combine <Picture 1>, <Video 1>, and <Video 2>","refs":["/abs/sheet.png:0.92mp","/abs/v1.mp4","/abs/v2.mp4:0.23mp"],"frames":73,"seed":1489}' | jq -r .id)
-curl -s "http://127.0.0.1:8765/v1/videos/$JOB_ID"
-curl -s "http://127.0.0.1:8765/v1/videos/$JOB_ID/content" -o out.mp4
-curl -s -X DELETE "http://127.0.0.1:8765/v1/videos/$JOB_ID"
+curl -s -H "X-Tela-Client-Id: $CLIENT_ID" "http://127.0.0.1:8765/v1/videos/$JOB_ID"
+curl -s "http://127.0.0.1:8765/v1/videos/$JOB_ID/content?client=$CLIENT_ID" -o out.mp4
+curl -s -X DELETE -H "X-Tela-Client-Id: $CLIENT_ID" "http://127.0.0.1:8765/v1/videos/$JOB_ID"
 
 curl -s -X POST http://127.0.0.1:8765/free
 ```
 
 `tela serve` accepts `--crf <0..51>` and `--pix-fmt <yuv420p|yuv444p>` as server-wide `.mp4` defaults (falling back to `$TELA_CRF` / `16` and `yuv420p`), overridable per request via JSON `"crf"` and `"pix_fmt"`. A thin zero-dependency ComfyUI custom node pack talking to `/v1/*` lives in [`comfyui/`](../comfyui/README.md). `--port <n>` is shorthand for `--listen 127.0.0.1:<n>` and rejects values outside `1..65535`.
+
+### Built-in WebUI (`GET /`)
+
+`tela serve` hosts a static WebUI on its own port — no Python, no second process. `GET /` returns `index.html` from the asset directory, which is discovered as `--webui-dir <dir>` → `<exe_dir>/webui` → `<exe_dir>/../share/tela/webui` → `./webui`. `cmake --install` puts the assets in `share/tela/webui`; in-tree builds stage them next to the binary.
+
+```bash
+tela serve --lora codecopsd_minimax_h3_ref2va.safetensors:1.0:ref
+# tela serve: listening on 127.0.0.1:8765 gpu=... (loading weights...)
+# tela serve: webui http://127.0.0.1:8765/ (assets .../webui)
+```
+
+- The page calls the existing `/v1/*`, `/health`, and `/free` routes with `fetch`, so no API behavior changes. Only additive routes were introduced: `/`, `/ui/*`, and `/ui/api/config`; the job-scoping header/query value is additive too.
+- Video jobs are isolated per browser: `localStorage.tela.client-id` is sent as `X-Tela-Client-Id`, and direct media URLs append `?client=<same id>`. Clearing site data starts a new empty job list.
+- UI language follows `navigator.languages` (Chinese when it starts with `zh`, otherwise English) and can be switched in the sidebar; the choice persists in `localStorage`.
+- **CodecOPSD is on by default** in the generation forms: with reference media attached the request carries `options: ["ref-tokens=codec:0.70", "ref-vlm-drop=on"]`. The keep-rate slider writes the `drop` value, and the toggle removes both options to fall back to `ref-tokens=full`. The control disables itself and prints the exact startup command when `/ui/api/config` reports `codec.available: false` (binary built without `codec_gazer`, or no `:ref` LoRA loaded).
+- `--no-webui` restores the previous behavior exactly: `GET /` and `/ui/*` return the same `404` error envelope as any unknown route, and the asset directory is never scanned.
+- Static responses bypass `--api-key` (only `/v1/*`, `/free`, and `/render` are gated), so the page can load and then supply the key in the sidebar; the key is stored in `localStorage` and sent as `Authorization: Bearer`. Path traversal (`/ui/../…`, encoded `..`) is rejected before the file is opened.
 
 ### API Key Authentication (`--api-key` / `--api-key-file` / `TELA_API_KEY`)
 
@@ -721,7 +744,7 @@ curl -s http://127.0.0.1:8765/v1/models -H "x-api-key: s3cret"
 
 - `tela render [flags]`: Run a single image, video, or `--shots @storyboard.json` render.
 - `tela refmod --ref <path>[:<size>] ... -o <name|path> [flags]`: Pre-encode one or more image, video, or audio references into a reusable RefMod `.safetensors` latent module (bare names save to `$TELA_MODELS/refmods/`).
-- `tela serve [--listen host:port | --port <1..65535>] [--api-key <key> | --api-key-file <path>] [flags]`: Persistent HTTP/JSON server keeping weights and Qwen KV prefix cache warm.
+- `tela serve [--listen host:port | --port <1..65535>] [--webui-dir <dir> | --no-webui] [--api-key <key> | --api-key-file <path>] [flags]`: Persistent HTTP/JSON server keeping weights and Qwen KV prefix cache warm, plus a built-in bilingual WebUI on `GET /`.
 - `tela doctor [--json]`: Inspect GPU, `sm_arch`, 6 to 24 GB residency plan, model paths, cache, and `ffmpeg`.
 - `tela quantize --in <int8.safetensors> [--format int4|nvfp4] [--act-scales <path>] [--hessians <dir>] [--hadamard none|16] [--lora <spec>] -o <out.safetensors>`: Bake a self-contained INT4 or Blackwell NVFP4 checkpoint natively in C++ and CUDA. Without `--hessians`, INT4 runs Tikhonov-damped HSVD, 10-point clip search, and Diagonal Hadamard-256 GPTQ, while NVFP4 runs SmoothQuant, AWQ, coupled `T=2` rank-32 SVDQuant, and weighted `{6, 5, 4, 3.5}` scale search. With `--hessians <dir>`, both formats run native Full-Hessian GPU FP64 Cholesky and Group-ActOrder GPTQ. Bundled `h3-act-scales.safetensors` and `h3-image-act-scales.safetensors` are selected automatically by checkpoint modality.
 
@@ -829,7 +852,7 @@ python3 tools/calibrate_plato_key.py \
 | `--pins <csv>` | empty | Pin each `--ref` image as a keyframe at the given output frame indices (e.g. `0` or `12,184`); one entry per `--ref` image, where `none` (also `off`, `-`, `x`) leaves that image a plain character sheet (e.g. `--pins none,0` pins only the second); combines with `--first-frame`/`--last-frame` when frame indices do not collide |
 | `--keyframe-until <float>` | `0.0` (`0.9` in `--preset viggle-remake`) | Drop pinned keyframes on steps where `sigma < keyframe-until` (`0.0` keeps keyframes for all steps; `0.9` keeps steps 0..3 and releases steps 4..5) |
 | `--prompt <text\|@file>` | required | Positive prompt string or `@path/to/prompt.txt` |
-| `--prompt-neg <text\|@file>` | empty | Negative prompt, used when `--cfg > 1.0` |
+| `--prompt-neg <text\|@file>` | empty | Negative prompt, used when `--cfg > 1.0`; A1111-style `(word:-1.5)` weights are stripped before tokenization and the words are kept as plain text |
 | `-o <path>` | auto in `$TELA_OUTPUT_DIR` | Output `.mp4`, `.png`, `.jpg`, `.webp`, or directory |
 | `--name <template>` | `$TELA_OUTPUT_NAME` | Filename template when `-o` is omitted or a directory (supports `%date:...%`, `%time:...%`, `%counter%`, `%prompt%`, `%guide%`, `%ref%`, `%seed%`, `%model%`, `%quant%`, `%w%`, `%h%`, `%frames%`, and `/` subfolders) |
 | `--crf <0..51>` | `16` (or `$TELA_CRF`) | H.264 `libx264` CRF quality for `.mp4` output; `0` = lossless |
