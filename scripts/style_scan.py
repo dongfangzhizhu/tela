@@ -88,9 +88,11 @@ def classify_slice(rel: str, slices: list[tuple[str, tuple[str, ...]]]) -> str |
     if rel.startswith("third_party/") or "/third_party/" in rel:
         return None
     # Vendored third-party build inputs (patched FFmpeg codec_gazer sources and
-    # installed prefixes) are external code and must not trigger project lint rules.
+    # installed prefixes) are gitignored and absent in CI. Skip only files inside
+    # those directories, not similarly named source files directly under tools/.
     if rel.startswith("tools/ffmpeg-") or rel.startswith("tools/codec_gazer"):
-        return None
+        if "/" in rel[len("tools/"):]:
+            return None
     for name, prefixes in slices:
         for p in prefixes:
             if p.endswith("/"):
