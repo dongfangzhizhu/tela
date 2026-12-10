@@ -26,6 +26,12 @@ WIN32_RE = re.compile(r"\b_WIN32\b")
 NARROW_IO_RE = re.compile(
     r"\b(?:std::)?fopen\s*\(|\b(?:std::)?ofstream\s*(?:[A-Za-z_]\w*\s*)?(?:\(|\{)|\b(?:std::filesystem|fs)::rename\s*\("
 )
+NARROW_PATH_CAST_RE = re.compile(
+    r"\b(?:std::filesystem|fs)::path\s*\(\s*(?!\)|\"\"|std::u8string|\*)"
+)
+NARROW_PATH_VAR_RE = re.compile(
+    r"(?:^|\s)(?:const\s+)?(?:std::filesystem|fs)::path\s+[A-Za-z_]\w*\s*\(\s*(?!\)|\"\"|std::u8string)[^),;{}\n]+\)\s*;"
+)
 UNCHECKED_CUDA_RE = re.compile(r"^\s*(?:cuda(?:Malloc|Free|Memcpy|MemcpyAsync|Memset|MemsetAsync|StreamSynchronize|DeviceSynchronize|EventSynchronize|HostRegister|HostUnregister))\s*\(")
 MARKER_RE = re.compile(r"\b(TODO|FIXME|HACK|XXX)\b|#\s*\[Agent\]|//\s*\[Agent\]")
 INCLUDE_RE = re.compile(r'^\s*#\s*include\s+"([^"]+)"')
@@ -86,10 +92,6 @@ def build_slices(root: Path) -> list[tuple[str, tuple[str, ...]]]:
 
 def classify_slice(rel: str, slices: list[tuple[str, tuple[str, ...]]]) -> str | None:
     if rel.startswith("third_party/") or "/third_party/" in rel:
-        return None
-    # Vendored third-party build inputs (patched FFmpeg codec_gazer sources and
-    # installed prefixes) are external code and must not trigger project lint rules.
-    if rel.startswith("tools/ffmpeg-") or rel.startswith("tools/codec_gazer"):
         return None
     for name, prefixes in slices:
         for p in prefixes:
@@ -275,6 +277,10 @@ def scan_cpp_file(
 
         if not is_test_or_tool and NARROW_IO_RE.search(code_part) and "/core/os/" not in norm_rel:
             hits.append({"line": idx, "rule": "narrow_io", "detail": stripped[:90]})
+
+        if not is_test_or_tool and "/core/os/" not in norm_rel and Path(rel).name != "parse.h":
+            if NARROW_PATH_CAST_RE.search(code_part) or (in_func_name is not None and NARROW_PATH_VAR_RE.search(code_part)):
+                hits.append({"line": idx, "rule": "narrow_path", "detail": stripped[:90]})
 
         if not is_test_or_tool and UNCHECKED_CUDA_RE.match(code_part):
             hits.append({"line": idx, "rule": "unchecked_cuda", "detail": stripped[:90]})

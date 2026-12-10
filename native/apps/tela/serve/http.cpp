@@ -72,7 +72,7 @@ std::pair<std::uint64_t, std::uint64_t> query_vram_mb(int device) {
 
 struct ServerState {
   h3_engine* engine = nullptr;
-  std::atomic<h3_engine*> cancel_engine{nullptr};
+  std::atomic<h3_engine*> live_engine{nullptr};
   int device = 0;
   engine::VideoEncodeOptions video_encode{};
   ServeOptionPolicy policy;
@@ -113,10 +113,18 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
   const auto t0 = Clock::now();
   const RefBundle refs = parse_refs(job.refs);
   check_audio_ref_mode(refs.audios.size(), job.options);
-  const LoadedRefs media = load_render_refs(refs, job.frames);
 
   const std::string req_model = !job.model.empty() ? job.model : find_option_value(job.options, "checkpoint");
-  std::string resolved_ckpt = st.policy.startup_checkpoint, target_family = st.policy.startup_family;
+  const std::string job_up = find_option_value(job.options, "upscaler");
+  const std::string job_up_low = ascii_lower(job_up);
+  const bool has_job_upscaler = !job_up.empty() && job_up_low != "off" && job_up_low != "none";
+  const bool standalone_http_upscale =
+      req_model.empty() &&
+      (st.policy.startup_is_upscaler || (has_job_upscaler && job.prompt.empty() && !has_prompt_source(job.options)));
+  const LoadedRefs media = load_render_refs(refs, job.frames, standalone_http_upscale ? 0.0 : 24.0);
+
+  std::string resolved_ckpt = standalone_http_upscale ? std::string{} : st.policy.startup_checkpoint;
+  std::string target_family = standalone_http_upscale ? std::string{} : st.policy.startup_family;
   if (!req_model.empty() && ascii_lower(req_model) != "default" && ascii_lower(req_model) != "tela") {
     const fs::path ckpt_path = parse::resolve_model(req_model, "diffusion_models", st.model_roots, "checkpoint");
     resolved_ckpt = ckpt_path.string();
@@ -286,13 +294,18 @@ int serve(const ServeConfig& cfg) {
                                                                                   : probe_model_in_roots(model, st.model_roots);
   };
   backend.vram_mb = [&] { return query_vram_mb(st.device); };
+  const bool want_preload = backend.preload_codecs;
+  backend.residency_status = [&st, want_preload]() -> engine::ResidencyStatus {
+    if (h3_engine* eng = st.live_engine.load(std::memory_order_acquire)) return engine::residency_status(eng);
+    return {.preload_requested = want_preload};
+  };
   backend.free_vram = [&] {
     std::lock_guard<std::mutex> lock(st.render_mu);
     if (!st.engine) throw std::runtime_error("engine is not loaded");
     if (h3_free_vram(st.engine)) throw std::runtime_error(h3_error(st.engine));
     return query_vram_mb(st.device);
   };
-  backend.cancel = [&] { if (h3_engine* eng = st.cancel_engine.load(std::memory_order_acquire)) h3_cancel(eng); };
+  backend.cancel = [&] { if (h3_engine* eng = st.live_engine.load(std::memory_order_acquire)) h3_cancel(eng); };
   backend.render = [&](const RenderSpec& job, const ProgressFn& on_progress) { return execute_render(st, job, on_progress); };
 
   HttpServer server(std::move(backend), cfg.host, cfg.port);
@@ -320,16 +333,25 @@ int serve(const ServeConfig& cfg) {
       {
         std::lock_guard<std::mutex> rlk(st.render_mu);
         st.engine = eng;
-        st.cancel_engine.store(eng, std::memory_order_release);
+        st.live_engine.store(eng, std::memory_order_release);
         st.policy.startup_family = init_spec.family ? init_spec.family : "";
-        st.policy.startup_checkpoint = engine::resolved_checkpoint(st.engine).string();
+        st.policy.startup_checkpoint = parse::utf8_from_path(engine::resolved_checkpoint(st.engine));
         st.last_options = build_effective_options(st.policy, st.policy.startup_checkpoint, st.policy.startup_family, {});
       }
-      const std::string loaded_name = !st.policy.startup_checkpoint.empty() ? fs::path(st.policy.startup_checkpoint).filename().string()
-                                                                           : engine::render_meta(eng).model;
+      const std::string loaded_name =
+          !st.policy.startup_checkpoint.empty()
+              ? parse::utf8_from_path(parse::path_from_utf8(st.policy.startup_checkpoint).filename())
+              : engine::render_meta(eng).model;
       engine::ModelSpec sp{};
-      if (!st.policy.startup_checkpoint.empty()) { if (auto p = probe_cached(st.policy.startup_checkpoint)) sp = p->spec; }
+      if (!st.policy.startup_checkpoint.empty()) {
+        if (auto p = probe_cached(parse::path_from_utf8(st.policy.startup_checkpoint))) sp = p->spec;
+      }
       else sp = {init_spec.family ? init_spec.family : "", 0, 16, init_spec.latent_c, init_spec.fps, init_spec.fps > 0.f, false};
+      {
+        std::lock_guard<std::mutex> rlk(st.render_mu);
+        st.policy.startup_is_upscaler = sp.is_upscaler;
+        st.last_options = build_effective_options(st.policy, st.policy.startup_checkpoint, st.policy.startup_family, {});
+      }
       { std::lock_guard<std::mutex> lk(meta_mu); active_model = loaded_name; startup_spec = sp; }
       if (!loaded_name.empty()) server.set_default_model(loaded_name);
       server.set_ready(true);
@@ -343,7 +365,7 @@ int serve(const ServeConfig& cfg) {
 
   server.run(&g_stop);
   if (loader.joinable()) loader.join();
-  { std::lock_guard<std::mutex> rlk(st.render_mu); st.cancel_engine.store(nullptr, std::memory_order_release); if (st.engine) { h3_close(st.engine); st.engine = nullptr; } }
+  { std::lock_guard<std::mutex> rlk(st.render_mu); st.live_engine.store(nullptr, std::memory_order_release); if (st.engine) { h3_close(st.engine); st.engine = nullptr; } }
   if (load_error) std::rethrow_exception(load_error);
   std::fprintf(stderr, "tela serve: shutdown complete (renders=%llu)\n", static_cast<unsigned long long>(server.renders()));
   std::fflush(stderr);

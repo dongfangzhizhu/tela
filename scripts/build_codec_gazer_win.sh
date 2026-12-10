@@ -26,6 +26,10 @@ if ! command -v mingw32-make >/dev/null 2>&1; then
   echo "error: mingw32-make not found; install a MinGW-w64 toolchain on PATH." >&2
   exit 2
 fi
+if ! command -v gawk >/dev/null 2>&1; then
+  echo "error: gawk not found; install it before building (used for AWK=gawk below)." >&2
+  exit 2
+fi
 
 readonly BUILD="$(mktemp -d)"
 trap 'rm -rf "$BUILD"' EXIT
@@ -36,6 +40,8 @@ tar -xjf "$BUILD/ffmpeg.tar.bz2" -C "$BUILD"
 cd "$BUILD/ffmpeg-5.1"
 patch -p1 < "$PATCH"
 # H.264 motion vectors require an mpegvideo-family decoder; h263 enables that gate.
+# asm/x86asm are intentionally disabled: the gazer only extracts motion vectors and
+# residuals, so decode throughput is irrelevant and the C-only path stays portable.
 ./configure --toolchain=msvc --prefix="$PREFIX" \
   --enable-static --disable-shared --disable-programs --disable-doc \
   --disable-autodetect --disable-everything --disable-avdevice --disable-avfilter \
@@ -47,4 +53,6 @@ patch -p1 < "$PATCH"
 make_no_dep="CCDEP=: CXXDEP=: ASDEP=: HOSTCCDEP=:"
 mingw32-make AWK=gawk $make_no_dep -j"$(nproc 2>/dev/null || echo 8)"
 mingw32-make AWK=gawk $make_no_dep install
-echo "codec gazer installed in $PREFIX: configure tela with -DH3_CODEC_GAZER_ROOT=$PREFIX"
+# CMake consumes a Windows-style path; convert the MSYS prefix so the hint is copy-pasteable.
+PREFIX_WIN="$(cygpath -m "$PREFIX" 2>/dev/null || echo "$PREFIX")"
+echo "codec gazer installed in $PREFIX: configure tela with -DH3_CODEC_GAZER_ROOT=$PREFIX_WIN"

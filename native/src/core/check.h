@@ -2,6 +2,7 @@
 
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -48,12 +49,17 @@ struct GpuVramSnapshot {
   std::vector<GpuProcess> processes;
 };
 
+std::string short_process_name(std::string_view raw) noexcept;
 std::string format_oom(const GpuVramSnapshot& snap, std::string_view detail = {}, std::uint64_t self_pid = 0);
 std::string oom_message(int device, std::string_view detail = {});
 bool is_preflight_oom(const GpuVramSnapshot& snap, std::uint64_t min_free_mib, std::uint64_t self_pid = 0) noexcept;
 void require_free_vram(int device, std::uint64_t min_free_mib = 4096);
 void check(cudaError_t error, const char* expr, const char* file, int line);
 void verify_device_select(cudaError_t error, int device, const char* expr, const char* file, int line);
+
+inline void throw_if_cancelled(const std::atomic<bool>* flag) {
+  if (flag && flag->load(std::memory_order_acquire)) throw std::runtime_error("cancelled");
+}
 
 }
 

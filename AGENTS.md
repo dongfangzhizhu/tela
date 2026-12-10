@@ -15,12 +15,34 @@ Every House persona reads `docs/CODING_STYLE.md` first (never external `~/.agent
 | **[FUCKING_BIG_DICK_BUILDER](docs/HOUSE/FUCKING_BIG_DICK_BUILDER.md)** | Writing or refactoring C++20/CUDA features, kernels, or structural splits. | Default implementation standard for all code tasks. |
 | **[BIG_CHIEF_UNSLOP](docs/HOUSE/BIG_CHIEF_UNSLOP.md)** | Pre-merge structural & hygiene audit on big (`>= 250` L), architectural, multi-file, or external PRs. | Skip separate auditor subagent on small `< 250`-line internal PRs covered by CI. |
 | **[GENERAL_OF_PRS](docs/HOUSE/GENERAL_OF_PRS.md)** | Reviewing, scoring (`0–10`), or redesigning external contributor PRs. | Any PR scoring `< 9.0` gets a clean redesign before merge. |
+| **[THE_ISSUE_SURGEON](docs/HOUSE/THE_ISSUE_SURGEON.md)** | Triaging, reproducing, classifying, and fixing GitHub issues. | 6-step protocol + 4-way Anti-Band-Aid gate; run the 3 auditors when unsure. |
 | **[AUDITOR_CODE_SIMPLICITY](docs/HOUSE/AUDITOR_CODE_SIMPLICITY.md)** | Locking a new spec, major refactor, or multi-module architecture. | Run in parallel with Maintainability + Extensibility ("the 3 auditors"). |
 | **[AUDITOR_CODE_MAINTAINABILITY](docs/HOUSE/AUDITOR_CODE_MAINTAINABILITY.md)** | Checking single source of truth, RAII, atomic commits, CUDA/thread safety. | Part of the 3-auditor spec/PR panel. |
 | **[AUDITOR_CODE_EXTENSIBILITY](docs/HOUSE/AUDITOR_CODE_EXTENSIBILITY.md)** | Checking multi-model boundaries, Rule of Two, C ABI, Windows portability. | Part of the 3-auditor spec/PR panel. |
-| **[AUDITOR_TEST_RIGOR](docs/HOUSE/AUDITOR_TEST_RIGOR.md)** | Designing or auditing concurrency (`5×` TSan), sanitizer, or FP64/FP32 oracle tests. | Add to the 3 auditors whenever tests or concurrency are in scope. |
 | **[ROOFLINE_WARLORD](docs/HOUSE/ROOFLINE_WARLORD.md)** | CUDA/PTX kernel optimization, register-spill audits, or silicon SOL ceilings. | Always verify `0` hot spills and apples-to-apples timings. |
 | **[THE_SEGFAULT_BUTCHER](docs/HOUSE/THE_SEGFAULT_BUTCHER.md)** | Adversarial bug hunts, live `nsys`/`perf`/`compute-sanitizer` profiling, OOM/race/security audits. | Isolated worktree off `origin/main`; Iron Proof Law (zero speculation). |
+
+## Autonomous GitHub Loop & `/gh-check`
+
+- **Zero-token delta polling:** Run `python3 docs/HOUSE/gh_poll.py check --exit-code` (ETag-cached; state in `~/.cache/tela/gh_loop_state.json`, never in the repo). Exit `0` (`NOOP`) burns zero tokens; exit `10` returns only new/changed PRs, issues, or external comments.
+- **Routing:** External PRs -> **`GENERAL_OF_PRS`**; GitHub issues -> **`THE_ISSUE_SURGEON`**. Record completed work with `mark-pr`, `mark-issue`, or `ignore-pr` so parked or already-triaged items never re-trigger.
+- **`/gh-check` escalations:** Only escalate to Francesco / `/gh-check` when human judgment or a visual A/B pick is needed — always written in plain **first-year CS English** (what broke, why, what was tested, and the exact decision needed).
+
+## Clear Technical Explanations
+
+Every update, PR summary, bug report, or architecture note for Francesco must be understandable cold on the first read by a general software engineer (knows RAM, GPU memory, latency, caching, trees, pixels, and compression — **zero** ML, transformer, diffusion, or CUDA background).
+
+- **Always cover four beats, in order:**
+  1. **What works today** — state the shipped baseline so new work is never confused with existing features.
+  2. **The problem** — what is slow, blurry, broken, or missing, and why it matters.
+  3. **What this changes** — plain-English system behavior only; skip math/kernel internals.
+  4. **What it buys & tradeoffs** — concrete numbers (runtime, GPU/host memory, quality, reliability) and caveats.
+- **Translate by purpose, never leak jargon or mystery numbers:**
+  - Never assume ML/CUDA terms are common knowledge (`attention`, `Q/K/V`, `tokens`, `latent`, `denoising`, `sigma`, `covariance`, `whitening`, `dense sink`, `PSNR/dB`, `3D-conv`, `register spills`). Explain what the step *accomplishes* in plain engineering terms — don't just parenthesize jargon or do awkward word-for-word swaps.
+  - Only keep a proper name (`Spark`, `GQA`, `Refiner`) or CLI flag when the reader needs it to distinguish features or run a command — define it in one plain phrase on first use.
+  - Never leave uninterpretable shorthand or bare metric numbers (`2+1`, `split=0.72`, `18.59 -> 18.87`, `std=0.94`). Either decode them inline (`2+1` = 2 low-res passes then 1 high-res pass; `~40%` wider spread) or state the direction/impact in plain English (e.g., "small fidelity gain vs. exact reference").
+  - Drop raw math/tensor notation (`Σ_Q`, `Q == KV`, `lat_t=0`, `z_prev`), internal filenames, kernel names, scene IDs, and low-level tuning constants (tree arity, landmark counts, on-chip memory bytes) unless explicitly asked for code-level detail.
+- **Dead-clean, adult, scannable prose:** Target ~150–250 words for a single-topic update (short bullets or tight 1–2 sentence paragraphs). Direct engineering tone — zero walls of text, zero filler, zero childish analogies ("imagine a...", "think of it like...").
 
 ## Pre-Merge Verification Gates
 
@@ -46,3 +68,8 @@ ctest --test-dir build --output-on-failure -L cpu          # 0-skip CPU suites (
 - **Zero-invention rule:** Never invent a prompt, seed, ref, or resolution for any health check, regression check, A/B benchmark, or showcase render. Always use an exact verbatim scene (ref + prompt + resolution + seed) from **[docs/calibration/canonical_scenes.md](docs/calibration/canonical_scenes.md)** (mirrored at [`sfumato-ai/tela-showcase/canonical`](https://huggingface.co/datasets/sfumato-ai/tela-showcase/tree/main/canonical)).
 - **Default showcase quant:** Pass both `--quant dit=int8 --quant text=int8` unless explicitly testing 4-bit quantization (omitting `text=int8` auto-picks INT4 when present on disk).
 - **Mandatory speech & photorealism gate:** Wrap all spoken or sung lines verbatim inside `<d>[Language] ... </d>` with `(S1)` (e.g., `<d>[Italian] ...</d>`, `<d>[English] ...</d>`), use the 6-section H3 structure (`subject_definitions`, `summary`, `retention_analysis`, `detailed_description`, `overall_soundscape`, `non_diegetic_music`), and keep photorealistic UGC flat/overcast daylight with deep front-camera focus (no golden-hour glow, shallow bokeh, or fake freckles).
+
+- **Live Overview & Immediate Page-Push Rule:**
+  - Whenever reporting status across multiple workstreams, start with one short **Live Overview Table** listing *only* currently open/active work (Item, Exact Config/Quant/Resolution, Current State, Next Step).
+  - **Flush `/gh-check` continuously:** remove merged, closed, or superseded items immediately so the page only ever shows live open work.
+  - **Immediate Render Publish:** the moment any render finishes and passes its 5-frame strip + 1:1 crop visual check, publish it straight onto `/gh-check` (playable `.mp4` for videos, never static `.gif`) *before* replying.

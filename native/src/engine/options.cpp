@@ -47,7 +47,7 @@ void apply_lora(Options& opts, std::string_view key, std::string_view value, boo
     opts.extra.push_back("lora=" + std::string(value));
     return;
   }
-  lora::File file{.path = std::filesystem::path(path_sv), .strength = strength};
+  lora::File file{.path = parse::path_from_utf8(path_sv), .strength = strength};
   if (tail.size() > 2) file.apply = named(key, value, lora::apply_names, tail[2]);
   if (!has_loras) {
     opts.loras.clear();
@@ -132,7 +132,7 @@ void apply_pair(Options& opts, std::string_view pair, bool& has_loras) {
 
 std::vector<std::pair<int, std::string>> read_preset_lines(std::string_view value) {
   const std::filesystem::path resolved = find_preset(value, os::executable_dir());
-  std::ifstream file{resolved.empty() ? std::filesystem::path(value) : resolved};
+  std::ifstream file{resolved.empty() ? parse::path_from_utf8(value) : resolved};
   if (!file) fail("preset", value, "cannot read the file");
   std::vector<std::pair<int, std::string>> out;
   std::string text;
@@ -246,6 +246,12 @@ bool apply_option(Options& opts, std::string_view norm, std::string_view value, 
     opts.cuda_graph = plan::parse_cuda_graph(norm, value);
     return true;
   }
+  if (norm == "upscaler") {
+    const std::string low = ascii_lower(value);
+    if (low == "off" || low == "none") opts.upscaler.reset();
+    else opts.upscaler = parse_upscaler_spec(norm, value);
+    return true;
+  }
   return false;
 }
 
@@ -281,6 +287,8 @@ std::span<const OptionDef> option_defs() noexcept {
       {"steps", OptionKind::integer, HttpPolicy::allow},
       {"megapixels", OptionKind::number, HttpPolicy::allow},
       {"cuda-graph", OptionKind::text, HttpPolicy::deny},
+      {"upscaler", OptionKind::model_asset, HttpPolicy::bare_model_id, OptionRole::none, "diffusion_models", false,
+       false, true},
   };
   return k_defs;
 }
@@ -314,10 +322,10 @@ std::filesystem::path find_preset(std::string_view name, const std::filesystem::
   namespace fs = std::filesystem;
   if (name.empty()) return {};
   std::error_code ec;
-  const fs::path literal(name);
+  const fs::path literal = parse::path_from_utf8(name);
   if (fs::is_regular_file(literal, ec)) return fs::weakly_canonical(literal, ec);
   if (name.find('/') != std::string_view::npos || name.find('\\') != std::string_view::npos) return {};
-  const std::string file = name.ends_with(".txt") ? std::string(name) : std::string(name) + ".txt";
+  const fs::path file = parse::path_from_utf8(name.ends_with(".txt") ? std::string(name) : std::string(name) + ".txt");
   std::vector<fs::path> candidates;
   if (!exe_dir.empty()) {
     for (const char* rel : {"../presets", "presets", "../../presets", "../../native/presets"})
@@ -326,7 +334,7 @@ std::filesystem::path find_preset(std::string_view name, const std::filesystem::
   candidates.push_back(fs::path("native/presets") / file);
   candidates.push_back(fs::path("presets") / file);
 #ifdef H3_ASSETS_DIR
-  candidates.push_back(fs::path(H3_ASSETS_DIR) / "../presets" / file);
+  candidates.push_back(parse::path_from_utf8(H3_ASSETS_DIR) / "../presets" / file);
 #endif
   for (const fs::path& p : candidates) {
     if (fs::is_regular_file(p, ec)) return fs::weakly_canonical(p, ec);
@@ -386,6 +394,56 @@ Options parse(std::span<const std::string_view> pairs, Options base) {
   bool has_loras = false;
   apply_pairs(base, pairs, has_loras);
   return base;
+}
+
+UpscalerSpec parse_upscaler_spec(std::string_view key, std::string_view value) {
+  if (value.empty()) fail(key, value, "wanted <name|path|off>[:x<scale>][:vae=<path>][:<k>=<v>...]");
+
+  std::vector<std::string_view> tokens;
+  std::size_t start = 0;
+  for (std::size_t i = 0; i < value.size(); ++i) {
+    if (value[i] != ':') continue;
+    const bool drive_at_start = (i == 1 && std::isalpha(static_cast<unsigned char>(value[0])) != 0);
+    const bool drive_after_eq =
+        (i >= 2 && value[i - 2] == '=' && std::isalpha(static_cast<unsigned char>(value[i - 1])) != 0);
+    if (drive_at_start || drive_after_eq) continue;
+    tokens.push_back(value.substr(start, i - start));
+    start = i + 1;
+  }
+  tokens.push_back(value.substr(start));
+
+  if (tokens.empty() || tokens[0].empty()) fail(key, value, "missing upscaler checkpoint before ':'");
+
+  UpscalerSpec spec;
+  spec.checkpoint = parse::path_from_utf8(tokens[0]);
+
+  for (std::size_t i = 1; i < tokens.size(); ++i) {
+    const std::string_view tok = tokens[i];
+    if (tok.empty()) fail(key, value, "empty modifier after ':'");
+    const std::size_t eq = tok.find('=');
+    if (eq == std::string_view::npos) {
+      if ((tok[0] == 'x' || tok[0] == 'X') && tok.size() > 1) {
+        if (spec.scale) fail(key, value, "duplicate scale modifier");
+        spec.scale = positive<float>(key, value, tok.substr(1));
+        continue;
+      }
+      fail(key, value, "unknown modifier '" + std::string(tok) + "' (expected :x<scale> or :<key>=<value>)");
+    }
+    if (eq == 0 || eq + 1 == tok.size())
+      fail(key, value, "modifier '" + std::string(tok) + "' must have non-empty key and value");
+    std::string mk = ascii_lower(tok.substr(0, eq));
+    std::replace(mk.begin(), mk.end(), '_', '-');
+    const std::string_view mv = tok.substr(eq + 1);
+    if (mk == "vae") {
+      if (!spec.vae.empty()) fail(key, value, "duplicate vae modifier");
+      spec.vae = parse::path_from_utf8(mv);
+    } else {
+      for (const auto& [ek, _] : spec.params)
+        if (ek == mk) fail(key, value, "duplicate '" + mk + "' modifier");
+      spec.params.emplace_back(std::move(mk), std::string(mv));
+    }
+  }
+  return spec;
 }
 
 gpu::Profile pick_profile(const gpu::Facts& facts, const Options& opts) {
