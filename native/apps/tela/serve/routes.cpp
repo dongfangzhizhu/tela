@@ -101,7 +101,11 @@ bool is_openai_ignored_image_key(std::string_view key) noexcept {
 }
 
 std::string client_of(const httplib::Request& req) {
-  std::string client(parse::trim(req.get_header_value("X-Tela-Client")));
+  std::string client(parse::trim(req.get_header_value(std::string(serve_detail::k_client_id_header))));
+  if (client.empty()) {
+    const std::string query(serve_detail::k_client_id_query);
+    if (req.has_param(query)) client = parse::trim(req.get_param_value(query));
+  }
   if (client.size() > serve_detail::k_client_max_len)
     throw BadRequest("'X-Tela-Client' header is too long", "X-Tela-Client");
   if (has_header_crlf(client)) throw BadRequest("invalid 'X-Tela-Client' header", "X-Tela-Client");
@@ -757,6 +761,7 @@ void serve_detail::ServerCore::register_routes() {
         else send_json(res, 404, openai_error(404, "video job not found: " + id, "id"));
         return;
       }
+      if (handle_page(req, res)) return;
       send_not_found_or_405(*this, res, "GET", p);
     });
   });

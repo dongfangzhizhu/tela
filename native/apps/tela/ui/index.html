@@ -1,0 +1,381 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>tela</title>
+<link rel="icon" href="/ui/favicon.svg" type="image/svg+xml" />
+<link rel="stylesheet" href="/ui/app.css" />
+</head>
+<body>
+<div class="app">
+  <aside class="side">
+    <div class="brand">
+      <span class="mark"></span>
+      <span class="name">tela</span>
+      <span class="ver" id="brandVer"></span>
+    </div>
+    <div class="engine" id="engineBox">
+      <span class="dot" id="engineDot"></span>
+      <div>
+        <div class="engine-state" id="engineState" data-i18n="engine.connecting">连接中…</div>
+        <div class="engine-gpu" id="engineGpu">—</div>
+      </div>
+    </div>
+    <nav id="nav">
+      <button data-page="status" data-i18n="nav.status">服务状态</button>
+      <button data-page="generate" data-mode="t2i" data-i18n="nav.t2i">文生图</button>
+      <button data-page="generate" data-mode="edit" data-i18n="nav.edit">图生图 / 编辑</button>
+      <button data-page="generate" data-mode="t2v" data-i18n="nav.t2v">文生视频</button>
+      <button data-page="generate" data-mode="i2v" data-i18n="nav.i2v">图生视频</button>
+      <button data-page="jobs" data-i18n="nav.jobs">任务列表</button>
+      <button data-page="api" data-i18n="nav.api">接口速查</button>
+    </nav>
+    <div class="side-foot">
+      <div class="lang" id="langSwitch">
+        <button data-lang="zh">中文</button>
+        <button data-lang="en">EN</button>
+      </div>
+      <label class="key-label" for="apiKey" data-i18n="side.apiKey">API Key（可选）</label>
+      <input id="apiKey" type="password" autocomplete="off" spellcheck="false" placeholder="sk-…" />
+    </div>
+  </aside>
+
+  <main>
+    <section class="page" id="page-status">
+      <header class="page-head">
+        <div>
+          <h1 data-i18n="status.title">服务状态</h1>
+          <p class="sub" data-i18n="status.sub">引擎、显存与 CodecOPSD 能力</p>
+        </div>
+        <div class="head-actions">
+          <button class="ghost" id="btnFree" data-i18n="status.free">释放显存</button>
+          <button class="ghost" id="btnRefreshStatus" data-i18n="common.refresh">刷新</button>
+        </div>
+      </header>
+
+      <div class="grid-2">
+        <div class="card">
+          <h2 data-i18n="status.engine">引擎</h2>
+          <dl class="kv" id="engineKv"></dl>
+          <div class="vram">
+            <div class="vram-head">
+              <span data-i18n="status.vram">显存</span>
+              <span class="mono" id="vramText">—</span>
+            </div>
+            <div class="bar"><i id="vramBar"></i></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2 data-i18n="status.codec">CodecOPSD</h2>
+          <div class="codec-line" id="codecStatus"></div>
+          <dl class="kv" id="codecKv"></dl>
+          <p class="hint" id="codecHint"></p>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2 data-i18n="status.models">可用 checkpoint</h2>
+        <table class="table">
+          <thead>
+            <tr>
+              <th data-i18n="status.modelId">模型</th>
+              <th data-i18n="status.modelFamily">家族</th>
+              <th data-i18n="status.modelKind">类型</th>
+              <th data-i18n="status.modelFormat">量化</th>
+            </tr>
+          </thead>
+          <tbody id="modelsBody"><tr><td colspan="4" class="muted" data-i18n="common.loading">加载中…</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="page" id="page-generate">
+      <header class="page-head">
+        <div>
+          <h1 id="genTitle">—</h1>
+          <p class="sub" id="genSub">—</p>
+        </div>
+        <div class="head-actions">
+          <button class="ghost" id="btnPreview" data-i18n="gen.preview">预览请求</button>
+        </div>
+      </header>
+
+      <div class="card">
+        <label class="field">
+          <span data-i18n="gen.prompt">提示词</span>
+          <textarea id="prompt" rows="4" data-i18n-ph="gen.promptPh" placeholder="描述画面、镜头与声音…"></textarea>
+        </label>
+        <label class="field">
+          <span data-i18n="gen.negative">负向提示词</span>
+          <textarea id="negative" rows="2" data-i18n-ph="gen.negativePh" placeholder="要避免的内容，留空即不启用"></textarea>
+        </label>
+        <p class="hint" id="negativeHint"></p>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2 id="refsTitle" data-i18n="gen.refs">参考素材</h2>
+          <span class="hint" id="refsHint"></span>
+        </div>
+        <input type="file" id="refFiles" multiple accept="image/*,video/*" />
+        <div class="thumbs" id="thumbs"></div>
+        <div class="row" id="guideRow">
+          <label class="field"><span data-i18n="gen.firstFrame">首帧（可选）</span><input type="file" id="firstFrame" accept="image/*" /></label>
+          <label class="field"><span data-i18n="gen.lastFrame">尾帧（可选）</span><input type="file" id="lastFrame" accept="image/*" /></label>
+          <label class="field"><span data-i18n="gen.refMask">参考遮罩（可选）</span><input type="file" id="refMask" accept="image/*" /></label>
+        </div>
+        <div class="row" id="maskRow">
+          <label class="field"><span data-i18n="gen.mask">遮罩（可选）</span><input type="file" id="maskFile" accept="image/*" /></label>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <h2 data-i18n="gen.size">尺寸</h2>
+          <div class="row">
+            <label class="field"><span data-i18n="gen.preset">预设</span><select id="sizePreset"></select></label>
+            <label class="field"><span data-i18n="gen.megapixels">百万像素</span><input id="megapixels" type="number" min="0" step="0.05" data-i18n-ph="gen.auto" placeholder="自动" /></label>
+          </div>
+          <div class="row" id="sizeRow">
+            <label class="field"><span data-i18n="gen.width">宽</span><input id="width" type="number" min="64" step="32" /></label>
+            <label class="field"><span data-i18n="gen.height">高</span><input id="height" type="number" min="64" step="32" /></label>
+          </div>
+          <p class="hint" id="sizeHint"></p>
+        </div>
+
+        <div class="card">
+          <h2 data-i18n="gen.sampling">采样</h2>
+          <div class="row">
+            <label class="field"><span data-i18n="gen.model">模型</span><select id="model"></select></label>
+            <label class="field"><span data-i18n="gen.sampler">采样器</span>
+              <select id="sampler">
+                <option value="">—</option>
+                <option value="lcm">lcm</option>
+                <option value="euler">euler</option>
+                <option value="res_multistep">res_multistep</option>
+                <option value="res_2s">res_2s</option>
+                <option value="er_sde">er_sde</option>
+                <option value="dpmpp_2m">dpmpp_2m</option>
+              </select>
+            </label>
+          </div>
+          <div class="row">
+            <label class="field"><span data-i18n="gen.seed">种子</span><input id="seed" type="number" value="-1" /></label>
+            <label class="field"><span data-i18n="gen.steps">步数</span><input id="steps" type="number" min="1" max="200" data-i18n-ph="gen.auto" placeholder="自动" /></label>
+            <label class="field"><span data-i18n="gen.cfg">CFG</span><input id="cfg" type="number" min="0" step="0.1" data-i18n-ph="gen.auto" placeholder="自动" /></label>
+          </div>
+          <p class="hint" id="modelHint"></p>
+        </div>
+      </div>
+
+      <div class="card" id="videoCard">
+        <div class="card-head">
+          <div>
+            <h2 data-i18n="gen.video">视频</h2>
+            <p class="hint" id="framesHint"></p>
+          </div>
+          <span class="tag" id="fpsTag">—</span>
+        </div>
+        <div class="row">
+          <label class="field"><span data-i18n="gen.seconds">时长（秒）</span><input id="seconds" type="number" min="0.1" max="120" step="0.5" /></label>
+          <label class="field"><span data-i18n="gen.frames">帧数</span><input id="frames" type="number" min="1" step="1" /></label>
+          <label class="field"><span data-i18n="gen.audio">音频</span>
+            <select id="audio">
+              <option value="">—</option>
+              <option value="generate">generate</option>
+              <option value="forced">forced</option>
+              <option value="none">none</option>
+            </select>
+          </label>
+        </div>
+        <div class="row">
+          <label class="field"><span data-i18n="gen.crf">CRF</span><input id="crf" type="number" min="0" max="51" placeholder="12" /></label>
+          <label class="field"><span data-i18n="gen.pixFmt">像素格式</span>
+            <select id="pixFmt">
+              <option value="">—</option>
+              <option value="yuv420p">yuv420p</option>
+              <option value="yuv444p">yuv444p</option>
+            </select>
+          </label>
+          <label class="field"><span data-i18n="gen.keyframeUntil">关键帧区间</span><input id="keyframeUntil" type="number" min="0" max="1" step="0.05" placeholder="0–1" /></label>
+        </div>
+        <div class="row">
+          <label class="field"><span data-i18n="gen.pins">pins</span><input id="pins" placeholder="0,45" /></label>
+          <label class="field"><span data-i18n="gen.remake">remake</span>
+            <select id="remake">
+              <option value="">—</option>
+              <option value="on">on</option>
+              <option value="off">off</option>
+            </select>
+          </label>
+          <label class="field"><span data-i18n="gen.refCache">ref-cache</span><input id="refCache" placeholder="off / auto / dna" /></label>
+        </div>
+        <details class="more" id="windowDetails">
+          <summary data-i18n="gen.window">分窗（windowed MultiDiffusion）</summary>
+          <div class="body">
+            <div class="row">
+              <label class="field"><span data-i18n="gen.windowFrames">window-frames</span><input id="windowFrames" type="number" min="0" /></label>
+              <label class="field"><span data-i18n="gen.windowOverlap">window-overlap</span><input id="windowOverlap" type="number" min="0" /></label>
+              <label class="field"><span data-i18n="gen.windowRope">window-rope</span>
+                <select id="windowRope">
+                  <option value="">—</option>
+                  <option value="local">local</option>
+                  <option value="global">global</option>
+                </select>
+              </label>
+              <label class="field"><span data-i18n="gen.windowBlend">window-blend</span>
+                <select id="windowBlend">
+                  <option value="">—</option>
+                  <option value="auto">auto</option>
+                  <option value="average">average</option>
+                  <option value="pin">pin</option>
+                </select>
+              </label>
+            </div>
+          </div>
+        </details>
+      </div>
+
+      <div class="card" id="imageCard">
+        <h2 data-i18n="gen.imageOut">图像输出</h2>
+        <div class="row">
+          <label class="field"><span data-i18n="gen.outputFormat">output_format</span>
+            <select id="outputFormat">
+              <option value="">png（默认）</option>
+              <option value="png">png</option>
+              <option value="jpeg">jpeg</option>
+              <option value="webp">webp</option>
+            </select>
+          </label>
+          <label class="field"><span data-i18n="gen.responseFormat">response_format</span>
+            <select id="responseFormat">
+              <option value="b64_json">b64_json</option>
+              <option value="url">url</option>
+            </select>
+          </label>
+        </div>
+      </div>
+
+      <div class="card codec" id="codecCard">
+        <div class="card-head">
+          <div>
+            <h2><span data-i18n="codec.title">CodecOPSD 参考令牌剪枝</span> <span class="tag" id="codecTag">—</span></h2>
+            <p class="hint" data-i18n="codec.sub">用 H.264 运动矢量与残差剪掉冗余参考令牌，DiT 采样快 21–33%。</p>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="codecOn" checked />
+            <span class="track"><span class="knob"></span></span>
+          </label>
+        </div>
+        <div class="codec-body" id="codecBody">
+          <div class="row">
+            <label class="field grow">
+              <span><span data-i18n="codec.drop">视频参考令牌保留率</span> <b class="mono" id="dropVal">0.70</b></span>
+              <input type="range" id="codecDrop" min="0.30" max="1" step="0.01" value="0.70" />
+            </label>
+            <label class="check">
+              <input type="checkbox" id="codecVlm" checked />
+              <span data-i18n="codec.vlm">VLM 侧同步剪枝</span>
+            </label>
+          </div>
+          <p class="hint" id="codecWarn"></p>
+        </div>
+      </div>
+
+      <details class="card more" id="advancedCard">
+        <summary data-i18n="gen.advanced">高级参数</summary>
+        <div class="body">
+          <label class="field">
+            <span data-i18n="gen.options">额外 options（每行 key=value，原样透传给引擎）</span>
+            <textarea id="options" rows="3" placeholder="vram-budget=auto&#10;step-cache=on"></textarea>
+          </label>
+          <p class="hint" data-i18n="gen.optionsHint">量化由 checkpoint 决定（见模型列表的「量化」列），不接受请求级覆盖。</p>
+        </div>
+      </details>
+
+      <div class="actions">
+        <button class="primary" id="btnSubmit" data-i18n="gen.submit">生成</button>
+        <span class="status-text" id="genMsg"></span>
+      </div>
+
+      <div class="card result" id="resultCard" hidden>
+        <div class="card-head">
+          <h2 data-i18n="gen.result">结果</h2>
+          <span class="mono dim" id="resultMeta"></span>
+        </div>
+        <div class="progress" id="jobProgress" hidden><div class="bar"><i id="jobBar"></i></div><span class="mono" id="jobPct">0%</span></div>
+        <div id="resultBody"></div>
+      </div>
+    </section>
+
+    <section class="page" id="page-jobs">
+      <header class="page-head">
+        <div>
+          <h1 data-i18n="jobs.title">任务列表</h1>
+          <p class="sub" data-i18n="jobs.sub">视频任务按创建时间倒序</p>
+        </div>
+        <div class="head-actions">
+          <button class="ghost" id="btnJobsRefresh" data-i18n="common.refresh">刷新</button>
+        </div>
+      </header>
+      <div class="card">
+        <table class="table">
+          <thead>
+            <tr>
+              <th data-i18n="jobs.id">任务</th>
+              <th data-i18n="jobs.state">状态</th>
+              <th data-i18n="jobs.size">尺寸</th>
+              <th data-i18n="jobs.frames">帧数</th>
+              <th data-i18n="jobs.elapsed">耗时</th>
+              <th></th>
+            </tr>
+          </thead>
+          <tbody id="jobsBody"><tr><td colspan="6" class="muted" data-i18n="common.loading">加载中…</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="page" id="page-api">
+      <header class="page-head">
+        <div>
+          <h1 data-i18n="api.title">接口速查</h1>
+          <p class="sub" data-i18n="api.sub">界面只调用既有接口，未改动其行为</p>
+        </div>
+      </header>
+      <div class="card">
+        <table class="table" id="apiTable"></table>
+      </div>
+      <div class="card">
+        <h2 data-i18n="api.client">任务隔离</h2>
+        <p class="hint" data-i18n="api.clientHint">WebUI 在 localStorage 保存一个浏览器标识，请求头 X-Tela-Client-Id 携带它；直接打开媒体时用 ?client= 同值。任务按该标识过滤，它只用于分列表，不是鉴权。</p>
+      </div>
+      <div class="card">
+        <h2 data-i18n="api.codec">启用 CodecOPSD</h2>
+        <p class="hint" data-i18n="api.codecHint">请求里传 options 即可，服务端需以 :ref LoRA 启动。</p>
+        <pre class="code" id="codecCurl"></pre>
+      </div>
+      <div class="card">
+        <h2 data-i18n="api.negative">负向提示词</h2>
+        <p class="hint" data-i18n="api.negativeHint">顶层字段用 prompt-neg（negative-prompt 为等价别名），不要用 negative_prompt。</p>
+        <pre class="code" id="negCurl"></pre>
+      </div>
+    </section>
+  </main>
+</div>
+
+<div class="modal" id="modal" hidden>
+  <div class="modal-box">
+    <div class="modal-head">
+      <h2 data-i18n="gen.preview">预览请求</h2>
+      <button class="ghost" id="modalClose">×</button>
+    </div>
+    <pre class="code" id="modalBody"></pre>
+  </div>
+</div>
+
+<script src="/ui/i18n.js"></script>
+<script src="/ui/app.js"></script>
+</body>
+</html>
