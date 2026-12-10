@@ -7,3 +7,11 @@ build*/
 __pycache__/
 
 .env
+
+# Patched FFmpeg 5.1 codec_gazer sources, archives and platform prefixes
+# are local build inputs, not tracked project sources.
+tools/ffmpeg-5.1/
+tools/ffmpeg-5.1.tar.bz2
+tools/codec_gazer_win/
+tools/msvc_env.txt
+tools/probe_nvcc.sh
