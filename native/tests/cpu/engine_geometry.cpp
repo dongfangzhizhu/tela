@@ -213,8 +213,7 @@ int main() {
     }
 
     {
-      // Image refs: no suffix fits the generation's pixel area (ComfyUI ref_image_size="match");
-      // :max caps the short edge at 2048 and never upscales (ComfyUI ref_image_size="max").
+      // Image refs: no suffix = canvas area (ComfyUI match), :max = 2048 short-edge cap (ComfyUI max).
       const std::uint8_t dummy[12]{};
       engine::PackSettings s;
       const auto sheet = [&](int w, int h, double mp) {
