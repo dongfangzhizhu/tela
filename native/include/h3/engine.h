@@ -25,7 +25,7 @@ extern "C" {
 #endif
 
 #define H3_VERSION "0.5.19"
-#define H3_ABI_VERSION 6u
+#define H3_ABI_VERSION 5u
 
 typedef struct h3_engine h3_engine;
 
@@ -35,9 +35,6 @@ typedef struct h3_picture {
   int width, height;
   double megapixels;
   uint64_t window_mask;
-  // > 0 caps the short edge at this many pixels without ever upscaling, and takes precedence over megapixels
-  // (ComfyUI's ref_image_size="max"); 0 sizes the picture by megapixels, where 0 means the generation's canvas area.
-  int short_edge;
 } h3_picture;
 
 typedef struct h3_video {

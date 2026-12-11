@@ -112,6 +112,7 @@ struct RefModSource {
   RefModKind kind = RefModKind::image;
   std::filesystem::path path;
   double megapixels = 0.0;
+  int short_edge = 0;
 };
 
 struct RefModBuild {

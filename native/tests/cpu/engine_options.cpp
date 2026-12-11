@@ -770,18 +770,42 @@ int main() {
     }
 
     {
+      const cli::ParsedRef match_ref = cli::parse_ref_spec("face.png:match");
+      require(match_ref.kind == cli::RefKind::image && match_ref.mp == 0.0 && match_ref.short_edge == 0,
+              "parse_ref_spec maps face.png:match to the default generation area");
       const cli::ParsedRef max_ref = cli::parse_ref_spec("face.png:max");
       require(max_ref.kind == cli::RefKind::image && max_ref.mp == 0.0 && max_ref.short_edge == cli::k_ref_max_short_edge,
               "parse_ref_spec maps face.png:max to the 2048 short-edge cap");
       const cli::ParsedRef max_win = cli::parse_ref_spec("face.png:max:w1-2");
       require(max_win.short_edge == cli::k_ref_max_short_edge && max_win.window_mask != 0,
               "parse_ref_spec combines :max with a window scope");
+      const cli::ParsedRef win_max = cli::parse_ref_spec("face.png:w1-2:max");
+      const cli::ParsedRef win_match = cli::parse_ref_spec("face.png:w0,2:match");
+      require(win_max.path == max_win.path && win_max.short_edge == max_win.short_edge &&
+                  win_max.window_mask == max_win.window_mask && win_match.short_edge == 0 && win_match.window_mask == 5ull,
+              "parse_ref_spec reads the size suffix on either side of :w");
       const cli::ParsedRef area_ref = cli::parse_ref_spec("face.png:0.92mp");
       require(area_ref.mp == 0.92 && area_ref.short_edge == 0, "parse_ref_spec leaves an explicit area suffix alone");
       const cli::ParsedRef drive_ref = cli::parse_ref_spec(R"(C:\refs\face.png:max)");
       require(drive_ref.short_edge == cli::k_ref_max_short_edge && drive_ref.path == R"(C:\refs\face.png)",
               "parse_ref_spec reads :max after a Windows drive path");
-      for (const char* bad_ref : {"face.png:max:max", "face.png:max:0.92mp", "clip.mp4:max", "voice.wav:max"}) {
+      const cli::RefBundle bundle = cli::parse_refs({"face.png:w0:max", "tail.mp4:0.23mp:w0"});
+      require(bundle.sheets.size() == 1 && bundle.sheets[0].short_edge == cli::k_ref_max_short_edge &&
+                  bundle.sheets[0].window_mask == 1ull && bundle.guides.size() == 1,
+              "parse_refs keeps :max on the image sheet only");
+
+      engine::Picture pic;
+      pic.width = 4096, pic.height = 2304;
+      const std::vector<h3_picture> views = cli::make_sheet_views({pic}, bundle.sheets);
+      require(views.size() == 1 &&
+                  std::abs(views[0].megapixels - 4096.0 * 2048.0 / 2304.0 * 2048.0 / (1024.0 * 1024.0)) < 1e-9,
+              "make_sheet_views folds a :max short edge into the picture megapixels");
+      const std::vector<h3_picture> matched = cli::make_sheet_views({pic}, {cli::SheetRef{}});
+      require(matched.size() == 1 && matched[0].megapixels == 0.0,
+              "make_sheet_views leaves a plain image ref at the generation area");
+      for (const char* bad_ref : {"face.png:max:max", "face.png:match:match", "face.png:max:match",
+                                  "face.png:match:0.92mp", "clip.mp4:max", "clip.mp4:match", "voice.wav:max",
+                                  "voice.wav:match"}) {
         bool threw = false;
         try {
           (void)cli::parse_ref_spec(bad_ref);
@@ -889,7 +913,7 @@ int main() {
     require(fs::exists(h3_bin), "missing tela binary at " + h3_bin.string());
 
     const CliResult help = run_h3(h3_bin, {});
-    require(help.code == 1 && help.output.find("--ref <path>[:<size>]") != std::string::npos &&
+    require(help.code == 1 && help.output.find("--ref <path>[:<size>|:match|:max]") != std::string::npos &&
                 help.output.find("--prompt <text|@file>") != std::string::npos &&
                 help.output.find("--size <0.92mp|WxH>") != std::string::npos &&
                 help.output.find("--frames") != std::string::npos && help.output.find("--seed") != std::string::npos &&
@@ -1043,7 +1067,7 @@ int main() {
                   "--window-rope", "bogus", "-o", (scratch / "out.mp4").string()},
                  {"window-rope"});
       {
-        require(h3_abi_version() == 6u, "h3_abi_version == 6");
+        require(h3_abi_version() == 5u, "h3_abi_version == 5");
         require(h3_inputs_bytes() == sizeof(h3_inputs), "h3_inputs_bytes");
         require(h3_outputs_bytes() == sizeof(h3_outputs), "h3_outputs_bytes");
         require(h3_picture_bytes() == sizeof(h3_picture), "h3_picture_bytes");
@@ -1141,7 +1165,7 @@ int main() {
 
       {
         const CliResult ver = run_h3(h3_bin, {"--version"});
-        require(ver.code == 0 && ver.output.find("sfumato tela " H3_VERSION " (abi v6)") != std::string::npos,
+        require(ver.code == 0 && ver.output.find("sfumato tela " H3_VERSION " (abi v5)") != std::string::npos,
                 "--version output: " + ver.output);
         const CliResult hlp = run_h3(h3_bin, {"--help"});
         require(hlp.code == 0 && hlp.output.find("tela doctor") != std::string::npos &&

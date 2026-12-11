@@ -345,21 +345,22 @@ ParsedRef parse_ref_spec(const std::string& spec) {
   std::string path_str = spec;
   std::optional<SizeSpec> size;
   std::uint64_t window_mask = 0;
-  int short_edge = 0;
+  std::optional<int> short_edge;
   const std::size_t sep = spec.find_last_of("/\\");
   while (true) {
     const std::size_t colon = path_str.rfind(':');
     if (colon == std::string::npos || (sep != std::string::npos && colon <= sep)) break;
     const std::string_view suffix = std::string_view(path_str).substr(colon + 1);
     if (const std::optional<SizeSpec> parsed_sz = parse_size(suffix)) {
-      if (size || short_edge > 0) throw BadRequest("--ref specifies duplicate size suffix in '" + spec + "'", "refs");
+      if (size || short_edge) throw BadRequest("--ref specifies duplicate size suffix in '" + spec + "'", "refs");
       size = *parsed_sz;
       path_str.erase(colon);
       continue;
     }
-    if (ascii_lower(suffix) == "max") {
-      if (size || short_edge > 0) throw BadRequest("--ref specifies duplicate size suffix in '" + spec + "'", "refs");
-      short_edge = k_ref_max_short_edge;
+    const std::string suffix_low = ascii_lower(suffix);
+    if (suffix_low == "match" || suffix_low == "max") {
+      if (size || short_edge) throw BadRequest("--ref specifies duplicate size suffix in '" + spec + "'", "refs");
+      short_edge = suffix_low == "max" ? k_ref_max_short_edge : 0;
       path_str.erase(colon);
       continue;
     }
@@ -391,11 +392,11 @@ ParsedRef parse_ref_spec(const std::string& spec) {
       mp = size->mp;
     }
   }
-  if (short_edge > 0 && *kind != RefKind::image)
-    throw BadRequest("--ref '" + spec + "': the :max size suffix applies to image refs only", "refs");
+  if (short_edge && *kind != RefKind::image)
+    throw BadRequest("--ref '" + spec + "': the :match and :max size suffixes apply to image refs only", "refs");
   if (window_mask != 0 && *kind == RefKind::audio)
     throw BadRequest("--ref '" + spec + "': audio refs do not take a window scope", "refs");
-  return ParsedRef{*kind, p, mp, window_mask, short_edge};
+  return ParsedRef{*kind, p, mp, window_mask, short_edge.value_or(0)};
 }
 
 void RefBundle::add(const std::string& spec) {
@@ -468,9 +469,13 @@ void write_output_media(const h3_outputs& outputs, const fs::path& path, const e
 std::vector<h3_picture> make_sheet_views(const std::vector<engine::Picture>& sheets, const std::vector<SheetRef>& refs) {
   std::vector<h3_picture> views;
   views.reserve(sheets.size());
-  for (std::size_t i = 0; i < sheets.size(); ++i)
-    views.push_back({sheets[i].rgb.data(), sheets[i].width, sheets[i].height, i < refs.size() ? refs[i].mp : 0.0,
-                     i < refs.size() ? refs[i].window_mask : 0ull, i < refs.size() ? refs[i].short_edge : 0});
+  for (std::size_t i = 0; i < sheets.size(); ++i) {
+    const double mp = i < refs.size() && refs[i].short_edge > 0
+                          ? engine::ref_short_edge_megapixels(sheets[i].width, sheets[i].height, refs[i].short_edge)
+                          : (i < refs.size() ? refs[i].mp : 0.0);
+    views.push_back({sheets[i].rgb.data(), sheets[i].width, sheets[i].height, mp,
+                     i < refs.size() ? refs[i].window_mask : 0ull});
+  }
   return views;
 }
 

@@ -712,7 +712,7 @@ void test_chinese_shots_inline_and_ref_help() {
   {
     const auto [code, out] = run_tela(bin, {"render", "--help"});
     require(code == 0, "tela render --help failed: " + out);
-    require(out.find("--ref <path>[:<size>][:w<range>]") != std::string::npos &&
+    require(out.find("--ref <path>[:<size>|:match|:max][:w<range>]") != std::string::npos &&
                 out.find(":w<n>") != std::string::npos && out.find(":w<a>-<b>") != std::string::npos &&
                 out.find(":w<a>,<b>") != std::string::npos,
             "tela render --help missing --ref :w<range> docs: " + out);
