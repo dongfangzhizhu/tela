@@ -447,6 +447,8 @@ bool set(Settings& settings, std::string_view key, std::string_view value, int m
     const float v = number<float>(key, value, value);
     if (!(v > 0.f && v < std::numeric_limits<float>::infinity())) fail(key, value, "must be positive and finite");
     settings.tau = v;
+  } else if (k == "spark-reblock-reuse") {
+    settings.reblock_reuse = parse_on_off(key, value);
   } else if (k == "step-cache") {
     if (value == "off") {
       settings.step_cache = StepCache::off;

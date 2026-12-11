@@ -6,6 +6,7 @@
 #include "gpu/profile.h"
 #include "lora/lora.h"
 #include "models/h3/codecopsd.h"
+#include "models/h3/dial.h"
 #include "models/h3/refmod.h"
 #include "models/h3/stages.h"
 #include "models/qwen3vl/qwen3vl.h"
@@ -57,6 +58,10 @@ struct Options : engine::Options {
   std::filesystem::path image_vae = "auto";
   std::filesystem::path audio_vae = "minimax_h3_audio_vae_fp32.safetensors";
   std::vector<refmod::Spec> refmods;
+  std::vector<dial::Spec> dials;
+  std::vector<float> dial_shift;
+  std::vector<float> dial_condition_bias;
+  std::string dial_bias_key;
   bool is_vae_encode_int8 = true;
   vae::DecodePrecision vae_decode_precision = vae::DecodePrecision::int8;
   text_encoder::WeightPrecision text_precision = text_encoder::WeightPrecision::int8;

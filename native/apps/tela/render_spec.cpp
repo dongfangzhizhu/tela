@@ -346,18 +346,25 @@ ParsedRef parse_ref_spec(const std::string& spec) {
   std::optional<SizeSpec> size;
   std::uint64_t window_mask = 0;
   std::optional<int> short_edge;
+  bool text_only = false;
   const std::size_t sep = spec.find_last_of("/\\");
   while (true) {
     const std::size_t colon = path_str.rfind(':');
     if (colon == std::string::npos || (sep != std::string::npos && colon <= sep)) break;
     const std::string_view suffix = std::string_view(path_str).substr(colon + 1);
+    const std::string suffix_low = ascii_lower(suffix);
+    if (suffix_low == "text-only" || suffix_low == "vlm") {
+      if (text_only) throw BadRequest("--ref specifies duplicate :text-only suffix in '" + spec + "'", "refs");
+      text_only = true;
+      path_str.erase(colon);
+      continue;
+    }
     if (const std::optional<SizeSpec> parsed_sz = parse_size(suffix)) {
       if (size || short_edge) throw BadRequest("--ref specifies duplicate size suffix in '" + spec + "'", "refs");
       size = *parsed_sz;
       path_str.erase(colon);
       continue;
     }
-    const std::string suffix_low = ascii_lower(suffix);
     if (suffix_low == "match" || suffix_low == "max") {
       if (size || short_edge) throw BadRequest("--ref specifies duplicate size suffix in '" + spec + "'", "refs");
       short_edge = suffix_low == "max" ? k_ref_max_short_edge : 0;
@@ -396,13 +403,15 @@ ParsedRef parse_ref_spec(const std::string& spec) {
     throw BadRequest("--ref '" + spec + "': the :match and :max size suffixes apply to image refs only", "refs");
   if (window_mask != 0 && *kind == RefKind::audio)
     throw BadRequest("--ref '" + spec + "': audio refs do not take a window scope", "refs");
-  return ParsedRef{*kind, p, mp, window_mask, short_edge.value_or(0)};
+  if (text_only && *kind == RefKind::audio)
+    throw BadRequest("--ref '" + spec + "': :text-only needs a Qwen3-VL encoder, which standalone audio refs do not have", "refs");
+  return ParsedRef{*kind, p, mp, window_mask, short_edge.value_or(0), text_only};
 }
 
 void RefBundle::add(const std::string& spec) {
   const ParsedRef r = parse_ref_spec(spec);
-  if (r.kind == RefKind::video) guides.push_back({r.path, r.mp, r.window_mask});
-  else if (r.kind == RefKind::image) sheets.push_back({r.path, r.mp, r.window_mask, r.short_edge});
+  if (r.kind == RefKind::video) guides.push_back({r.path, r.mp, r.window_mask, r.text_only});
+  else if (r.kind == RefKind::image) sheets.push_back({r.path, r.mp, r.window_mask, r.short_edge, r.text_only});
   else audios.push_back(r.path);
 }
 
@@ -474,7 +483,8 @@ std::vector<tela_picture> make_sheet_views(const std::vector<engine::Picture>& s
                           ? engine::ref_short_edge_megapixels(sheets[i].width, sheets[i].height, refs[i].short_edge)
                           : (i < refs.size() ? refs[i].mp : 0.0);
     views.push_back({sheets[i].rgb.data(), sheets[i].width, sheets[i].height, mp,
-                     i < refs.size() ? refs[i].window_mask : 0ull});
+                     i < refs.size() ? refs[i].window_mask : 0ull,
+                     i < refs.size() && refs[i].text_only ? TELA_REF_TEXT_ONLY : 0u});
   }
   return views;
 }
@@ -486,7 +496,8 @@ std::vector<tela_video> make_guide_views(const std::vector<engine::Clip>& clips,
     views.push_back({clips[i].frames.data(), clips[i].count, clips[i].width, clips[i].height, float(clips[i].fps),
                      i < refs.size() ? refs[i].mp : 0.0, clips[i].audio.empty() ? nullptr : clips[i].audio.data(),
                      clips[i].audio_samples, clips[i].audio_rate, clips[i].audio.empty() ? 0 : 2,
-                     i < refs.size() ? refs[i].window_mask : 0ull});
+                     i < refs.size() ? refs[i].window_mask : 0ull,
+                     i < refs.size() && refs[i].text_only ? TELA_REF_TEXT_ONLY : 0u});
   return views;
 }
 
@@ -754,6 +765,7 @@ void parse_spec_json(const nlohmann::json& j, RenderSpec& spec, SpecPolicy polic
   for (const auto& [raw_key, val] : j.items()) {
     if (val.is_null()) continue;
     const std::string norm = normalize_key(raw_key);
+    const std::string key = norm == "dials" ? "dial" : norm;
     if (norm == "prompt") {
       if (!val.is_string()) throw BadRequest("'" + raw_key + "' must be a string", raw_key);
       has_prompt = true;
@@ -779,11 +791,11 @@ void parse_spec_json(const nlohmann::json& j, RenderSpec& spec, SpecPolicy polic
       }
       continue;
     }
-    const engine::OptionDef* def = find_known_option(norm, family);
+    const engine::OptionDef* def = find_known_option(key, family);
     if (def && def->repeatable && val.is_array()) {
       for (const auto& item : val) {
         if (!item.is_string()) throw BadRequest("'" + raw_key + "' entries must be strings", raw_key);
-        apply_spec_field(spec, raw_key, item.get<std::string>(), policy, family, resolver);
+        apply_spec_field(spec, key, item.get<std::string>(), policy, family, resolver);
       }
       continue;
     }
@@ -792,7 +804,7 @@ void parse_spec_json(const nlohmann::json& j, RenderSpec& spec, SpecPolicy polic
         (def && (def->kind == engine::OptionKind::media_input || def->kind == engine::OptionKind::model_asset ||
                  def->kind == engine::OptionKind::host_path));
     if (must_be_string && !val.is_string()) throw BadRequest("'" + raw_key + "' must be a string", raw_key);
-    apply_spec_field(spec, raw_key, must_be_string ? val.get<std::string>() : json_scalar_to_string(raw_key, val),
+    apply_spec_field(spec, key, must_be_string ? val.get<std::string>() : json_scalar_to_string(raw_key, val),
                      policy, family, resolver);
   }
   if (require_prompt && !has_prompt && !has_prompt_source(spec.options, family))

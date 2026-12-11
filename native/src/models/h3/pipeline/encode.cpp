@@ -575,7 +575,14 @@ void resolve_inputs(const model::Options& opts, const model::Model& model, Rende
 
 void run_conditioning_and_pack(const model::Options& opts, model::Model& model, engine::Codecs& codecs,
                                engine::Cache& cache, cudaStream_t stream, RenderState& s, engine::RenderResult& out) {
-  const bool need_video_enc = !s.geometry.sheets.empty() || s.geometry.has_guides() || s.geometry.has_keyframes() ||
+  const bool any_vae_ref = [&] {
+    for (const auto& sh : s.geometry.sheets)
+      if (!sh.is_text_only) return true;
+    for (const auto& gg : s.geometry.guides)
+      if (!gg.is_text_only) return true;
+    return false;
+  }();
+  const bool need_video_enc = any_vae_ref || s.geometry.has_keyframes() ||
                               (s.canvas.active && s.canvas.encoded.latent.empty()) || !opts.controlnet.path.empty();
   const bool skip_decode = !opts.is_decode || opts.stop_after_step > 0;
   const bool use_dwd = !opts.dwd_adapter.empty();

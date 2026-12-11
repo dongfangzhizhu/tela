@@ -738,6 +738,12 @@ Stack open(std::span<const File> files, std::span<const Linear> linears, KeyPoli
     }
 
     if (st.matched_adapters == 0 && !claimed_by_policy) {
+      for (const std::string& name : map.names()) {
+        if (name.find("dials_shift") != std::string::npos ||
+            name.find("condition_proj.diff_b") != std::string::npos || name == "diff_b")
+          throw std::runtime_error(file.path.string() + ": '" + name +
+                                   "' is a MiniMax-H3 dial tensor; pass this file to --dial instead of --lora");
+      }
       throw std::runtime_error(file.path.string() + ": 0 adapter tensors matched the model (skipped " +
                                std::to_string(st.skipped_tensors) + " tensors" +
                                (st.skipped_samples.empty() ? "" : (", e.g. " + join_samples(st.skipped_samples))) +

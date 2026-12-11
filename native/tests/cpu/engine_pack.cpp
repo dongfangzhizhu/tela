@@ -1381,5 +1381,58 @@ int main() {
                          std::abs(step_distance - std::sqrt(2.0)) < 0.01,
                      "the noise is not a unit normal like the capture's");
     }
+
+    {
+      engine::PackSettings ts;
+      ts.megapixels = 0.5;
+      ts.audio_mode = engine::AudioMode::none;
+      ts.knots = {1.f, 0.8f, 0.f};
+      const std::uint8_t dummy[128 * 128 * 3] = {};
+      tela_picture sheet{dummy, 128, 128, 0.0, 0, 0};
+      tela_picture text_sheet{dummy, 128, 128, 0.0, 0, TELA_REF_TEXT_ONLY};
+      const tela_picture sheets[3] = {sheet, text_sheet, sheet};
+      tela_inputs in{};
+      in.sheets = sheets, in.sheet_count = 3;
+      in.width = 256, in.height = 256, in.frames = 1, in.seed = 42;
+      const engine::Geometry g = engine::geometry(in, ts);
+      check::require(g.sheets.size() == 3 && !g.sheets[0].is_text_only && g.sheets[1].is_text_only &&
+                         !g.sheets[2].is_text_only,
+                     "geometry keeps per-sheet text-only flags in ref order");
+      engine::Encoded e;
+      e.prompt.tags.assign(8, 1);
+      e.prompt.states.resize(std::size_t(8) * model::text_dim, __nv_bfloat16(0.125f));
+      const int sh = g.sheets[0].height / 16, sw = g.sheets[0].width / 16;
+      const std::vector<float> latent(std::size_t(24) * sh * sw, 0.25f);
+      e.sheets = {{latent, sh, sw}, {}, {latent, sh, sw}};
+      const model::Request r = engine::pack(e, in, ts);
+      std::vector<const layout::Segment*> refs;
+      for (const auto& seg : r.layout.segments)
+        if (seg.kind == Kind::ref_img) refs.push_back(&seg);
+      check::require(refs.size() == 2, "mixed refs emit exactly two ref_img segments, not three");
+      check::require(refs[0]->begin == 8 && refs[0]->end == 8 + sh * sw / 4 &&
+                         refs[1]->begin == refs[0]->end && refs[1]->end == refs[1]->begin + sh * sw / 4,
+                     "text-only sheet consumes no DiT rows or cursor between the two VAE sheets");
+      check::require(r.cond_video.size() == std::size_t(2) * (sh / 2) * (sw / 2) * 96,
+                     "cond_video holds exactly the two VAE-encoded sheets");
+
+      engine::PackSettings all_ts = ts;
+      all_ts.is_ref_vae = false;
+      const engine::Geometry g_all = engine::geometry(in, all_ts);
+      check::require(g_all.sheets.size() == 3 && g_all.sheets[0].is_text_only && g_all.sheets[2].is_text_only,
+                     "ref-vae=off marks every sheet text-only");
+      engine::Encoded e_all;
+      e_all.prompt = e.prompt;
+      e_all.sheets = {{}, {}, {}};
+      const model::Request r_all = engine::pack(e_all, in, all_ts);
+      const bool any_ref = std::any_of(r_all.layout.segments.begin(), r_all.layout.segments.end(),
+                                       [](const auto& seg) { return seg.kind == Kind::ref_img; });
+      check::require(!any_ref && r_all.cond_video.empty(), "ref-vae=off emits no reference rows at all");
+      tela_inputs pinned_in = in;
+      pinned_in.frames = 73;
+      engine::PackSettings pins = ts;
+      pins.pins = {0, 1, 2};
+      check::require(check::error_of([&] { (void)engine::pack(e, pinned_in, pins); }).find("text-only") != std::string::npos,
+                     "--pins rejects a text-only sheet");
+    }
   });
 }

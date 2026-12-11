@@ -52,8 +52,8 @@ struct RenderSpec {
 struct SizeSpec { bool is_wh = false; double mp = 0.0; std::string mp_text; int w = 0, h = 0; };
 // Ref short-edge cap.
 inline constexpr int k_ref_max_short_edge = 2048;
-struct MediaRef { std::filesystem::path path; double mp = 0.0; std::uint64_t window_mask = 0; };
-struct SheetRef { std::filesystem::path path; double mp = 0.0; std::uint64_t window_mask = 0; int short_edge = 0; };
+struct MediaRef { std::filesystem::path path; double mp = 0.0; std::uint64_t window_mask = 0; bool text_only = false; };
+struct SheetRef { std::filesystem::path path; double mp = 0.0; std::uint64_t window_mask = 0; int short_edge = 0; bool text_only = false; };
 using GuideRef = MediaRef;
 enum class RefKind : std::uint8_t { image, video, audio };
 struct ParsedRef {
@@ -62,6 +62,7 @@ struct ParsedRef {
   double mp = 0.0;
   std::uint64_t window_mask = 0;
   int short_edge = 0;
+  bool text_only = false;
 };
 
 struct RefBundle {

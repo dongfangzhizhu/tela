@@ -188,8 +188,12 @@ void resolve_render_audio(tela_inputs& eff, PackSettings& pack, bool has_explici
 Geometry geometry(const tela_inputs& in, const PackSettings& settings, const KeyframeInputs* keyframes) {
   const auto refuse = [](const std::string& what) { throw std::runtime_error("inputs: " + what); };
   const std::vector<tela_video> guides = input_guides(in, settings.audio_mode);
+  const bool all_text_only = !settings.is_ref_vae;
   for (std::size_t i = 0; i < guides.size(); ++i) {
     const std::string label = guides.size() == 1 ? "the guide" : "guide " + std::to_string(i + 1);
+    const bool text_only = all_text_only || (guides[i].flags & TELA_REF_TEXT_ONLY) != 0;
+    if (settings.is_remake && text_only)
+      refuse(label + " is :text-only, but remake runs the VLM without vision embeddings and needs VAE latents");
     if (guides[i].frames < 5 || std::min(guides[i].width, guides[i].height) <= 0)
       refuse(label + " needs at least 5 frames of a positive size");
     if (std::abs(guides[i].fps - k_fps) > 1e-3)
@@ -205,6 +209,12 @@ Geometry geometry(const tela_inputs& in, const PackSettings& settings, const Key
     refuse("last_frame has no pixels");
   const std::vector<tela_picture> pics = input_sheets(in);
   for (std::size_t i = 0; i < pics.size(); ++i) {
+    if (all_text_only || (pics[i].flags & TELA_REF_TEXT_ONLY) != 0) {
+      if (!settings.pins.empty())
+        refuse("sheet " + std::to_string(i + 1) + " is :text-only but --pins makes every image ref a VAE keyframe");
+      if (settings.is_remake)
+        refuse("remake runs the VLM without vision embeddings and needs VAE latents from every reference image");
+    }
     if (std::min(pics[i].width, pics[i].height) <= 0)
       refuse(pics.size() == 1 ? "the sheet has no pixels" : "sheet " + std::to_string(i + 1) + " has no pixels");
     if (!std::isfinite(pics[i].megapixels) || pics[i].megapixels < 0)
@@ -315,6 +325,7 @@ Geometry geometry(const tela_inputs& in, const PackSettings& settings, const Key
       if (v.audio && g.audio_t > 0)
         gg.audio = compute_audio(v.audio_samples, v.audio_rate, v.audio_channels, g.frames, settings.is_remake);
       gg.window_mask = v.window_mask;
+      gg.is_text_only = all_text_only || (v.flags & TELA_REF_TEXT_ONLY) != 0;
       g.guides.push_back(gg);
     }
   }
@@ -325,19 +336,20 @@ Geometry geometry(const tela_inputs& in, const PackSettings& settings, const Key
   const int remake_short_edge = std::min(g.width, g.height);
   g.sheets.reserve(pics.size());
   for (const tela_picture& pic : pics) {
+    const bool text_only = all_text_only || (pic.flags & TELA_REF_TEXT_ONLY) != 0;
     if (settings.is_remake && pic.megapixels <= 0 && !settings.sheet_megapixels) {
       const auto [sw, sh] = size_short_edge(pic.width, pic.height, remake_short_edge, remake_short_edge);
-      g.sheets.push_back({sw, sh, 0, 0, pic.window_mask});
+      g.sheets.push_back({sw, sh, 0, 0, pic.window_mask, text_only});
     } else if (settings.is_image_model && pic.megapixels <= 0 && !settings.sheet_megapixels) {
       const auto [vw, vh] = size_short_edge(pic.width, pic.height, 1024, 2048);
       const auto [qw, qh] = size_short_edge(pic.width, pic.height, 1024, 1024);
-      g.sheets.push_back({vw, vh, qw, qh, pic.window_mask});
+      g.sheets.push_back({vw, vh, qw, qh, pic.window_mask, text_only});
     } else {
       const double sheet_pixels = pic.megapixels > 0 ? pic.megapixels * 1024 * 1024 : default_pixels;
       const double scale = std::min(1.0, std::sqrt(sheet_pixels / (double(pic.width) * pic.height)));
       const int sw = std::max(k_canvas_multiple, round_to(pic.width * scale, k_canvas_multiple));
       const int sh = std::max(k_canvas_multiple, round_to(pic.height * scale, k_canvas_multiple));
-      g.sheets.push_back({sw, sh, sw, sh, pic.window_mask});
+      g.sheets.push_back({sw, sh, sw, sh, pic.window_mask, text_only});
     }
   }
   g.sheet_width = g.sheets.empty() ? 0 : g.sheets[0].width;

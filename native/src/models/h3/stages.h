@@ -150,6 +150,7 @@ struct PackSettings {
   AudioWindow audio_window{};
   bool is_image_model = false;
   bool is_remake = false;
+  bool is_ref_vae = true;
   int visual_refmod_count = 0;
   std::vector<int> pins;
   float keyframe_until = 0.f;
@@ -157,6 +158,7 @@ struct PackSettings {
   int resume_step = 0;
   DiffDiffusion diff_diffusion = DiffDiffusion::auto_;
   bool is_facefix = false;
+  std::vector<float> dial_shift;
 
   bool has_audio_window() const noexcept { return audio_window.active(); }
   bool is_partial_audio_lock() const noexcept { return engine::is_partial_audio_lock(audio_mode, audio_window); }
@@ -174,12 +176,14 @@ struct GuideGeometry {
   int feed_width = 0, feed_height = 0;
   AudioGeometry audio;
   std::uint64_t window_mask = 0;
+  bool is_text_only = false;
 };
 
 struct SheetGeometry {
   int width = 0, height = 0;
   int vision_width = 0, vision_height = 0;
   std::uint64_t window_mask = 0;
+  bool is_text_only = false;
 };
 
 struct Geometry {
@@ -215,6 +219,13 @@ struct Geometry {
   bool has_any_audio() const noexcept {
     for (const GuideGeometry& gg : guides)
       if (gg.audio.cut > 0) return true;
+    for (const AudioGeometry& sa : standalone_audios)
+      if (sa.cut > 0) return true;
+    return false;
+  }
+  bool has_any_vae_audio() const noexcept {
+    for (const GuideGeometry& gg : guides)
+      if (!gg.is_text_only && gg.audio.cut > 0) return true;
     for (const AudioGeometry& sa : standalone_audios)
       if (sa.cut > 0) return true;
     return false;

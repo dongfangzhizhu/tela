@@ -25,7 +25,10 @@ extern "C" {
 #endif
 
 #define TELA_VERSION "0.5.19"
-#define TELA_ABI_VERSION 5u
+#define TELA_ABI_VERSION 6u
+
+// Per-reference flags shared by tela_picture and tela_video.
+#define TELA_REF_TEXT_ONLY 1u
 
 typedef struct tela_engine tela_engine;
 
@@ -35,6 +38,7 @@ typedef struct tela_picture {
   int width, height;
   double megapixels;
   uint64_t window_mask;
+  uint32_t flags;
 } tela_picture;
 
 typedef struct tela_video {
@@ -45,6 +49,7 @@ typedef struct tela_video {
   const float* audio;
   int audio_samples, audio_rate, audio_channels;
   uint64_t window_mask;
+  uint32_t flags;
 } tela_video;
 
 typedef struct tela_audio_ref {

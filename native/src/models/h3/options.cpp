@@ -11,6 +11,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace tela::model {
@@ -38,6 +39,7 @@ struct ParseState {
   bool has_loras = false;
   bool has_knots = false;
   bool has_refmods = false;
+  bool has_dials = false;
   bool in_auto_preset = false;
 };
 
@@ -209,6 +211,14 @@ void apply_refmod(Options& options, std::string_view value, ParseState& state) {
   options.refmods.push_back(spec);
 }
 
+void apply_dial(Options& options, std::string_view key, std::string_view value, ParseState& state) {
+  const dial::Spec spec = dial::parse_spec(value, key);
+  if (!state.has_dials) options.dials.clear();
+  state.has_dials = true;
+  if (spec.clear) options.dials.clear();
+  else options.dials.push_back(spec);
+}
+
 void apply_audio(Options& options, std::string_view key, std::string_view value) {
   static constexpr std::pair<std::string_view, engine::AudioMode> k_audio[] = {
       {"forced", engine::AudioMode::forced},
@@ -251,6 +261,8 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
     set_path(options.audio_vae, key, value);
   } else if (key == "refmod") {
     apply_refmod(options, value, state);
+  } else if (key == "dial") {
+    apply_dial(options, key, value, state);
   } else if (key == "dwd-adapter") {
     set_opt_path(options.dwd_adapter, key, value);
   } else if (key == "latent-upscaler") {
@@ -293,6 +305,8 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
     options.pack.sheet_megapixels = positive<double>(key, value, value);
   } else if (key == "ref-tokens") {
     apply_ref_tokens(options, key, value);
+  } else if (key == "ref-vae") {
+    options.pack.is_ref_vae = toggle(key, value);
   } else if (key == "ref-mask") {
     set_opt_path(options.codec_opsd.ref_mask, key, value);
   } else if (key == "first-frame") {
@@ -431,6 +445,7 @@ std::span<const engine::OptionDef> option_defs() noexcept {
       {"image-vae", K::model_asset, H::deny, R::none, "vae"},
       {"audio-vae", K::model_asset, H::deny, R::none, "vae"},
       {"refmod", K::model_asset, H::bare_model_id, R::none, "refmods", true},
+      {"dial", K::model_asset, H::bare_model_id, R::none, "dials", true, false, true},
       {"dwd-adapter", K::model_asset, H::deny, R::none, "diffusion_models"},
       {"latent-upscaler", K::model_asset, H::bare_model_id, R::none, "latent_upscale_models", false, false, true},
       {"stop-after-step", K::integer, H::deny, R::latent_only},
@@ -446,6 +461,7 @@ std::span<const engine::OptionDef> option_defs() noexcept {
       {"guide-megapixels", K::number, H::allow},
       {"sheet-megapixels", K::number, H::allow},
       {"ref-tokens", K::text, H::allow},
+      {"ref-vae", K::flag, H::allow},
       {"ref-mask", K::media_input, H::upload_only},
       {"first-frame", K::media_input, H::upload_only, R::first_frame},
       {"last-frame", K::media_input, H::upload_only, R::last_frame},
@@ -463,6 +479,7 @@ std::span<const engine::OptionDef> option_defs() noexcept {
       {"spark-min-rows", K::integer, H::allow},
       {"spark-topk", K::number, H::allow},
       {"spark-tau", K::number, H::allow},
+      {"spark-reblock-reuse", K::flag, H::allow},
       {"step-cache", K::text, H::allow},
       {"step-cache-thresh", K::number, H::allow},
       {"step-cache-alpha", K::number, H::allow},
@@ -676,6 +693,7 @@ Options parse(const engine::Options& common, bool dedupe_loras) {
       state.has_loras = false;
       state.has_knots = false;
       state.has_refmods = false;
+      state.has_dials = false;
     } else if (ev.kind == engine::OptionEvent::Kind::preset_begin) {
       saved_has_knots = state.has_knots;
       opts.preset = parse::path_from_utf8(ev.text);

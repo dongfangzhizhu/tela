@@ -410,6 +410,7 @@ void handle_image(serve_detail::ServerCore& s, const httplib::Request& req, http
       else if (norm == "image" || norm == "image[]" || norm == "images") spec.refs.push_back(resolver.resolve_media("image", field.content, ".png"));
       else if (norm == "mask") mask_path = resolver.resolve_media("mask", field.content, ".png");
       else if (norm == "options" || norm == "options[]") apply_multipart_options(spec, field.content, family, resolver);
+      else if (norm == "dials") apply_spec_field(spec, "dial", field.content, SpecPolicy::http_upload, family, &resolver);
       else apply_spec_field(spec, k, field.content, SpecPolicy::http_upload, family, &resolver);
     }
     (void)validate_http_upscaler_and_prompt(s, spec, mspec, family, has_prompt, false, false);

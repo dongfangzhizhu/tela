@@ -646,6 +646,9 @@ int main() {
       require(!parse({"ref-vlm-drop=off"}).codec_opsd.is_vlm_drop &&
                   parse({"ref-vlm-drop=off", "ref-vlm-drop=on"}).codec_opsd.is_vlm_drop,
               "ref-vlm-drop toggles is_vlm_drop");
+      require(parse({}).pack.is_ref_vae && !parse({"ref-vae=off"}).pack.is_ref_vae &&
+                  parse({"ref-vae=off", "ref-vae=on"}).pack.is_ref_vae,
+              "ref-vae toggles is_ref_vae with on as the default");
       const model::Options pf = parse({"ref-tokens=full"}, p2);
       require(pf.codec_opsd.mode == engine::RefTokensMode::full && !pf.codec_opsd.is_enabled, "ref-tokens=full disables pruning");
     }
@@ -794,8 +797,24 @@ int main() {
                   bundle.sheets[0].window_mask == 1ull && bundle.guides.size() == 1,
               "parse_refs keeps :max on the image sheet only");
 
+      const cli::ParsedRef text_ref = cli::parse_ref_spec("mood.png:1mp:text-only");
+      const cli::ParsedRef text_first = cli::parse_ref_spec("mood.png:text-only:1mp");
+      const cli::ParsedRef vlm_ref = cli::parse_ref_spec("mood.png:vlm");
+      require(text_ref.text_only && text_ref.mp == 1.0 && text_first.text_only && text_first.mp == 1.0 &&
+                  vlm_ref.text_only && vlm_ref.path == "mood.png",
+              ":text-only and :vlm parse in either suffix order alongside a size");
+      const cli::ParsedRef text_clip = cli::parse_ref_spec("clip.mp4:0.23mp:text-only:w1");
+      require(text_clip.text_only && text_clip.window_mask == 2ull && text_clip.mp == 0.23,
+              ":text-only composes with a video size and window scope");
+      const cli::RefBundle text_bundle = cli::parse_refs({"a.png", "b.png:text-only", "c.mp4:text-only"});
+      require(text_bundle.sheets.size() == 2 && !text_bundle.sheets[0].text_only && text_bundle.sheets[1].text_only &&
+                  text_bundle.guides.size() == 1 && text_bundle.guides[0].text_only,
+              "parse_refs preserves per-ref text-only state in mix order");
       engine::Picture pic;
       pic.width = 4096, pic.height = 2304;
+      const std::vector<tela_picture> text_views = cli::make_sheet_views({pic, pic}, text_bundle.sheets);
+      require(text_views.size() == 2 && text_views[0].flags == 0u && text_views[1].flags == TELA_REF_TEXT_ONLY,
+              "make_sheet_views sets TELA_REF_TEXT_ONLY only on text-only refs");
       const std::vector<tela_picture> views = cli::make_sheet_views({pic}, bundle.sheets);
       require(views.size() == 1 &&
                   std::abs(views[0].megapixels - 4096.0 * 2048.0 / 2304.0 * 2048.0 / (1024.0 * 1024.0)) < 1e-9,
@@ -805,7 +824,8 @@ int main() {
               "make_sheet_views leaves a plain image ref at the generation area");
       for (const char* bad_ref : {"face.png:max:max", "face.png:match:match", "face.png:max:match",
                                   "face.png:match:0.92mp", "clip.mp4:max", "clip.mp4:match", "voice.wav:max",
-                                  "voice.wav:match"}) {
+                                  "voice.wav:match", "voice.wav:text-only", "face.png:text-only:text-only",
+                                  "face.png:text-only:vlm"}) {
         bool threw = false;
         try {
           (void)cli::parse_ref_spec(bad_ref);
@@ -1067,7 +1087,7 @@ int main() {
                   "--window-rope", "bogus", "-o", (scratch / "out.mp4").string()},
                  {"window-rope"});
       {
-        require(tela_abi_version() == 5u, "tela_abi_version == 5");
+        require(tela_abi_version() == 6u, "tela_abi_version == 6");
         require(tela_inputs_bytes() == sizeof(tela_inputs), "tela_inputs_bytes");
         require(tela_outputs_bytes() == sizeof(tela_outputs), "tela_outputs_bytes");
         require(tela_picture_bytes() == sizeof(tela_picture), "tela_picture_bytes");
@@ -1165,7 +1185,7 @@ int main() {
 
       {
         const CliResult ver = run_h3(h3_bin, {"--version"});
-        require(ver.code == 0 && ver.output.find("sfumato tela " TELA_VERSION " (abi v5)") != std::string::npos,
+        require(ver.code == 0 && ver.output.find("sfumato tela " TELA_VERSION " (abi v6)") != std::string::npos,
                 "--version output: " + ver.output);
         const CliResult hlp = run_h3(h3_bin, {"--help"});
         require(hlp.code == 0 && hlp.output.find("tela doctor") != std::string::npos &&

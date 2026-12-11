@@ -77,7 +77,8 @@ std::array<Cache::Digest, Cache::piece_count> Cache::compute_piece_digests(
   sh.update_len_str(identity_).update_val(pics.size());
   for (std::size_t i = 0; i < pics.size(); ++i) {
     sh.update_val(g.sheets[i].width).update_val(g.sheets[i].height).update_val(g.sheets[i].vision_width)
-      .update_val(g.sheets[i].vision_height).update_val(pics[i].width).update_val(pics[i].height);
+      .update_val(g.sheets[i].vision_height).update_val(pics[i].width).update_val(pics[i].height)
+      .update_val(g.sheets[i].is_text_only);
     hash_bulk(sh, pics[i].rgb, picture_bytes(pics[i].width, pics[i].height));
   }
   wanted[sheet] = sh.digest();
@@ -88,7 +89,8 @@ std::array<Cache::Digest, Cache::piece_count> Cache::compute_piece_digests(
     const GuideGeometry& gg = g.guides[i];
     const tela_video& v = guides_in[i];
     gd.update_val(gg.frames).update_val(gg.feed_width).update_val(gg.feed_height)
-      .update_val(gg.width).update_val(gg.height).update_val(v.width).update_val(v.height);
+      .update_val(gg.width).update_val(gg.height).update_val(v.width).update_val(v.height)
+      .update_val(gg.is_text_only);
     const std::size_t rgb_bytes =
         (gg.frames > 0 && v.rgb) ? std::size_t(gg.frames) * picture_bytes(v.width, v.height) : 0;
     if (rgb_bytes > 0) hash_bulk(gd, v.rgb, rgb_bytes);

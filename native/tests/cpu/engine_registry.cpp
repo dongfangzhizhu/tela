@@ -141,7 +141,7 @@ int main() {
               "corrupt safetensors header returns nullopt cleanly in probe_model");
     }
 
-    require(tela_abi_version() == 5u, "ABI version is 5");
+    require(tela_abi_version() == 6u, "ABI version is 6");
     require(tela_outputs_bytes() == sizeof(tela_outputs), "tela_outputs_bytes matches sizeof(tela_outputs)");
     require(tela_audio_ref_bytes() == sizeof(tela_audio_ref), "tela_audio_ref_bytes matches sizeof(tela_audio_ref)");
     require(tela_output_spec_bytes() == sizeof(tela_output_spec), "tela_output_spec_bytes matches sizeof(tela_output_spec)");
