@@ -1,4 +1,5 @@
 #include "check.h"
+#include "controlnet_synth.h"
 #include "core/os.h"
 #include "core/safetensors.h"
 #include "engine/options.h"
@@ -19,7 +20,7 @@
 #include <vector>
 
 namespace fs = std::filesystem;
-using namespace h3;
+using namespace tela;
 using check::require;
 
 namespace {
@@ -82,6 +83,15 @@ void test_validate_matrix(const engine::Family& fam, const TempDir& tmp) {
                                                                "dwd_pixel_refiner.blocks.0.norm1.weight"});
   const std::string miss_png = (tmp.dir / "missing.png").string();
   const std::string miss_st = (tmp.dir / "missing.safetensors").string();
+  const std::string cn = "controlnet=" +
+                         test_controlnet::write_net(
+                             tmp.dir, "union.safetensors",
+                             test_controlnet::FakeNet{.blocks = 1,
+                                                      .metadata = {{"minimax_h3_fun_controlnet", "adaln_basis"},
+                                                                   {"control_blocks_places", "[0]"}}})
+                             .string();
+  const std::string cn_media = "control=" + touch(tmp.dir / "depth.mp4");
+  const std::string bad_cn = "controlnet=" + write_st(tmp.dir / "not_cn.safetensors", {"blocks.0.attn.out_proj.weight"});
 
   struct Case {
     const char* name;
@@ -104,6 +114,18 @@ void test_validate_matrix(const engine::Family& fam, const TempDir& tmp) {
       {"facefix + pins", {canvas, mask, "facefix=on", "pins=0"}, "--facefix"},
       {"dwd missing tensors", {bad_dwd}, "dwd"},
       {"dwd 0 blocks", {noblk_dwd}, "dwd"},
+      {"missing controlnet", {"controlnet=" + miss_st, cn_media}, "ControlNet"},
+      {"controlnet not a ControlNet", {bad_cn, cn_media}, "missing control_proj_in.weight"},
+      {"controlnet without control", {cn}, "--control"},
+      {"control without controlnet", {cn_media}, "--controlnet"},
+      {"missing control", {cn, "control=" + miss_png}, "control"},
+      {"controlnet start after end", {cn + ":1.0:0.8:0.2", cn_media}, "start <= end"},
+      {"controlnet + step-cache", {cn, cn_media, "step-cache=tea"}, "--step-cache"},
+      {"controlnet + window-frames", {cn, cn_media, "window-frames=49"}, "--window-frames"},
+      {"controlnet + ref-cache", {cn, cn_media, "ref-cache=on"}, "--ref-cache"},
+      {"controlnet + reuse", {cn, cn_media, "reuse-blocks=10"}, "--reuse"},
+      {"controlnet + canvas", {cn, cn_media, canvas}, "--canvas"},
+      {"valid controlnet", {cn + ":1.5:0:0.75", cn_media}, ""},
       {"valid full inpaint+dwd", {canvas, mask, "denoise=0.6", ref_mask, refmod, good_dwd}, ""},
       {"valid facefix", {canvas, mask, "facefix=on", "denoise=0.5"}, ""},
   };
@@ -153,7 +175,7 @@ void test_windowed_attention_and_vram_invariants() {
 void test_geometry_and_cli_guards(const TempDir& tmp) {
   const std::uint8_t dummy[16]{};
 
-  h3_inputs gv{};
+  tela_inputs gv{};
   gv.guide = dummy, gv.guide_frames = 22, gv.guide_width = 128, gv.guide_height = 128, gv.guide_fps = 24.f, gv.frames = 1;
   expect("guide + frames=1", check::error_of([&] { (void)engine::geometry(gv, {}); }), "--frames >= 5");
 
@@ -169,7 +191,7 @@ void test_geometry_and_cli_guards(const TempDir& tmp) {
 
   engine::PackSettings ff_s;
   ff_s.is_facefix = true;
-  h3_inputs ff_in{};
+  tela_inputs ff_in{};
   ff_in.frames = 22, ff_in.width = 512, ff_in.height = 512;
   const engine::KeyframeInputs kf_f{.first = {dummy, 512, 512, 0.0}};
   const engine::KeyframeInputs kf_l{.last = {dummy, 512, 512, 0.0}};
@@ -183,7 +205,7 @@ void test_geometry_and_cli_guards(const TempDir& tmp) {
   (void)model::apply_head_defaults(non_pdd_img, model::StepHead{}, false);
   require(non_pdd_img.pack.is_image_model && non_pdd_img.pack.audio_mode == engine::AudioMode::none,
           "non-PDD !has_audio checkpoint marked image-only");
-  h3_inputs img_in{};
+  tela_inputs img_in{};
   img_in.frames = 22;
   expect("image-only frames>1", check::error_of([&] { (void)engine::geometry(img_in, non_pdd_img.pack); }), "--frames 1");
   img_in.frames = 0;
@@ -314,7 +336,7 @@ void test_canvas_audio_matrix() {
       {"silent video canvas explicit forced", AM::forced, true, false, false, 73, nullptr, 0, AM::forced, false},
   };
   for (const Case& tc : cases) {
-    h3_inputs eff{};
+    tela_inputs eff{};
     if (tc.has_audio) eff.audio = explicit_pcm.data(), eff.audio_samples = 48000, eff.audio_rate = 48000, eff.audio_channels = 2;
     if (tc.has_guide) eff.guide = dummy_rgb, eff.guide_frames = 22, eff.guide_width = 64, eff.guide_height = 64, eff.guide_fps = 24.f;
     engine::PackSettings pack;
@@ -328,9 +350,9 @@ void test_canvas_audio_matrix() {
     require((!buf.empty() && eff.audio == buf.data() && eff.audio_channels == 2) == tc.want_attached,
             std::string(tc.name) + ": canvas audio attachment mismatch");
   }
-  const h3_audio_ref ma3[3] = {
+  const tela_audio_ref ma3[3] = {
       {explicit_pcm.data(), 48000, 48000, 2}, {explicit_pcm.data(), 48000, 48000, 2}, {explicit_pcm.data(), 48000, 48000, 2}};
-  h3_inputs ma_eff{};
+  tela_inputs ma_eff{};
   ma_eff.audio_refs = ma3, ma_eff.audio_ref_count = 3;
   engine::PackSettings ma_pack;
   ma_pack.audio_mode = AM::forced;

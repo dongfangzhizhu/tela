@@ -1,6 +1,6 @@
 #pragma once
 
-#include "h3/engine.h"
+#include "tela/engine.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -9,7 +9,7 @@
 #include <string>
 #include <vector>
 
-namespace h3::engine {
+namespace tela::engine {
 
 inline constexpr int k_default_video_crf = 16;
 
@@ -47,6 +47,17 @@ struct Pcm {
   int rate = 0;
 };
 
+struct ControlFrames {
+  std::vector<std::uint8_t> rgb;
+  int src_width = 0;
+  int src_height = 0;
+  int src_frames = 0;
+  int width = 0;
+  int height = 0;
+  int frames = 0;
+  int held_last = 0;
+};
+
 void check_file(const std::filesystem::path& file, const char* what);
 void validate_video_encode(const VideoEncodeOptions& opt);
 int default_video_crf();
@@ -54,10 +65,14 @@ int default_video_crf();
 Clip read_clip(const std::filesystem::path& video, int max_frames = 0, double target_fps = 24.0);
 Picture read_picture(const std::filesystem::path& image);
 Pcm read_pcm(const std::filesystem::path& file);
+ControlFrames fit_control_frames(const std::uint8_t* src_rgb, int src_frames, int src_w, int src_h,
+                                 int target_frames, int target_w, int target_h);
+ControlFrames load_control_frames(const std::filesystem::path& path, int target_frames, int target_w, int target_h,
+                                  double target_fps = 24.0);
 
-void write_clip(const h3_outputs& outputs, const std::filesystem::path& mp4,
+void write_clip(const tela_outputs& outputs, const std::filesystem::path& mp4,
                 const VideoEncodeOptions& encode = {}, double fps = 24.0);
-void write_image(const h3_outputs& outputs, const std::filesystem::path& image);
+void write_image(const tela_outputs& outputs, const std::filesystem::path& image);
 void concat_clips(std::span<const std::filesystem::path> inputs, const std::filesystem::path& mp4,
                   const VideoEncodeOptions& encode = {});
 bool convert_openai_rgba_mask(const std::filesystem::path& src, const std::filesystem::path& dst);
