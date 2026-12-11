@@ -4,6 +4,7 @@
 #include "engine/pipeline.h"
 #include "gpu/profile.h"
 #include "lora/lora.h"
+#include "models/common/dial.h"
 #include "plan/plan.h"
 
 #include <cmath>
@@ -66,6 +67,7 @@ struct Options {
   std::filesystem::path hessians;
   std::filesystem::path capture_hessians;
   std::vector<lora::File> loras;
+  std::vector<dial::Spec> dials;
   int device = 0;
   std::size_t vram_budget_bytes = 0;
   std::size_t ram_budget_bytes = 0;
@@ -112,8 +114,13 @@ void apply_env_defaults(Options& opts);
 std::filesystem::path resolve_preset_path(std::string_view value);
 std::vector<std::pair<int, std::string>> read_preset_lines(std::string_view value);
 std::string preset_label(const Options& opts);
-bool apply_option(Options& opts, std::string_view normalized_key, std::string_view value, bool& has_loras);
-void apply_pairs(Options& opts, std::span<const std::string_view> pairs, bool& has_loras);
+struct RepeatState {
+  bool has_loras = false;
+  bool has_dials = false;
+};
+
+bool apply_option(Options& opts, std::string_view normalized_key, std::string_view value, RepeatState& seen);
+void apply_pairs(Options& opts, std::span<const std::string_view> pairs, RepeatState& seen);
 void dedupe_loras(std::vector<lora::File>& loras, std::size_t& auto_preset_lora_count, bool emit_warnings = true);
 void resolve_loras(Options& opts, std::span<const parse::ModelRoot> roots, bool emit_warnings = true,
                    bool emit_log = true);
@@ -124,6 +131,7 @@ Options parse_with_auto_preset(std::span<const std::string_view> pairs, Options 
 UpscalerSpec parse_upscaler_spec(std::string_view key, std::string_view value);
 ControlSpec parse_control_spec(std::string_view key, std::string_view value);
 void validate_control(const Options& opts, const ModelSpec& spec, bool require_media = true);
+void validate_dials(const Options& opts, const ModelSpec& spec);
 using parse::ValidationError;
 
 std::span<const OptionDef> option_defs() noexcept;

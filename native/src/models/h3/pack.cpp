@@ -561,6 +561,7 @@ void init_request_noise(model::Request& r, const Encoded& e, const Geometry& g, 
   const std::size_t audio_floats = std::size_t(audio_in) * audio_streams * r.audio_t;
   r.shift_video = settings.shift_video, r.shift_audio = settings.shift_audio;
   r.audio_scale = settings.shift_video / settings.shift_audio;
+  r.dial_shift = settings.dial_shift;
   if (settings.has_audio_window()) {
     if (eff_audio != AudioMode::forced)
       fail("pack: --audio window requires forced audio (--audio <path>:START-END or --audio forced:START-END)");

@@ -26,6 +26,7 @@ constexpr std::int64_t k_fallback_model_created = 1700000000;
 std::string normalize_key(std::string_view key) {
   std::string out = ascii_lower(key);
   std::replace(out.begin(), out.end(), '_', '-');
+  if (out == "dials") out = "dial";
   return out;
 }
 
@@ -835,7 +836,10 @@ void preflight_validate_options(std::span<const std::string> opts, const engine:
       }
     }
     const engine::ModelSpec* eff_spec = spec ? spec : (probed_spec ? &*probed_spec : nullptr);
-    if (eff_spec) engine::validate_control(parsed, *eff_spec, true);
+    if (eff_spec) {
+      engine::validate_control(parsed, *eff_spec, true);
+      engine::validate_dials(parsed, *eff_spec);
+    }
     if (target && target->validate) { target->validate(parsed); return; }
     std::exception_ptr first_err;
     bool ran_any = false;
@@ -1024,7 +1028,8 @@ nlohmann::json scan_diffusion_models(std::span<const parse::ModelRoot> roots, st
                      {{"image", e.spec.supports_image},
                       {"video", e.spec.supports_video},
                       {"audio", e.spec.supports_audio},
-                      {"controlnet", e.spec.supports_controlnet}}},
+                      {"controlnet", e.spec.supports_controlnet},
+                      {"dials", e.spec.supports_dials}}},
                     {"default_fps", e.spec.default_fps}});
   }
   return {{"object", "list"}, {"data", std::move(data)}};

@@ -165,6 +165,7 @@ Request build_window_request(const Request& base, const ContextWindow& win, bool
   r.video_w = base.video_w;
   r.audio_t = win.audio_len;
   r.audio_scale = base.audio_scale;
+  r.dial_shift = base.dial_shift;
   const int hw = r.video_h * r.video_w;
   const std::size_t vf = std::size_t(latent_channels) * r.video_t * hw;
   const std::size_t af = std::size_t(audio_in) * audio_streams * r.audio_t;

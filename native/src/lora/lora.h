@@ -53,6 +53,7 @@ struct KeyPolicy {
   std::optional<Alias> (*alias)(const void* ctx, std::string_view raw_key) = nullptr;
   bool (*is_overlay)(const void* ctx, std::string_view tensor_name) = nullptr;
   bool (*is_external_adapter)(const void* ctx, std::string_view tensor_name) = nullptr;
+  std::string_view (*unmatched_hint)(const void* ctx, std::string_view tensor_name) = nullptr;
 };
 
 struct Factors {

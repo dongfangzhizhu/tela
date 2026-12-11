@@ -193,7 +193,8 @@ model::W4A4LoadOptions make_w4a4_opts(const model::Options& o, const fs::path& o
                                       model::CalibrateProgress on_cal = {}) {
   return {.act_scales = o.act_scales, .hessians_dir = o.hessians, .adapter_overlay = overlay,
           .explicit_models_dir = o.has_explicit_models ? o.models : fs::path{}, .spill_dir = o.spill_dir,
-          .vram_budget = o.vram_budget_bytes, .nvfp4_hadamard = o.is_nvfp4_hadamard, .on_calibrate = std::move(on_cal)};
+          .vram_budget = o.vram_budget_bytes, .nvfp4_hadamard = o.is_nvfp4_hadamard, .on_calibrate = std::move(on_cal),
+          .dial_condition_bias = o.dial_condition_bias};
 }
 
 void build_default_knots(model::Options& options, const char* head_source = nullptr) {
@@ -280,6 +281,10 @@ model::Options resolve_options(model::Options options, bool query_gpu = true, bo
     }
   }
   for (refmod::Spec& rm : options.refmods) rm.path = refmod::resolve_path(rm.path.string(), roots, emit_log);
+  dial::Result dials = dial::build(options.dials, roots, model::k_h3_dial_schema, emit_log);
+  options.pack.dial_shift = std::move(dials.shift);
+  options.dial_condition_bias = std::move(dials.condition_bias);
+  options.dial_bias_key = std::move(dials.bias_key);
   if (!options.controlnet.path.empty())
     options.controlnet.path =
         parse::resolve_model(options.controlnet.path, "model_patches", roots, "controlnet", true, emit_log);
@@ -487,7 +492,8 @@ class H3Pipeline final : public engine::Pipeline {
             .default_fps = has_audio ? 24.f : 0.f,
             .supports_video = has_audio,
             .supports_audio = has_audio,
-            .supports_controlnet = has_audio};
+            .supports_controlnet = has_audio,
+            .supports_dials = true};
   }
 
   engine::RenderMeta meta() const override {
@@ -1130,7 +1136,8 @@ const engine::Family& family() {
                                  .default_fps = has_audio ? 24.f : 0.f,
                                  .supports_video = has_audio,
                                  .supports_audio = has_audio,
-                                 .supports_controlnet = has_audio};
+                                 .supports_controlnet = has_audio,
+                                 .supports_dials = true};
       },
       .options = &model::option_defs,
       .validate = &validate_options,
@@ -1182,7 +1189,7 @@ bool needs_weight_reload(bool is_ready, const Options& cur, const Options& next,
          next.vram_budget_bytes != cur.vram_budget_bytes || next.ram_budget_bytes != cur.ram_budget_bytes ||
          next.spill_dir != cur.spill_dir || next.act_scales != cur.act_scales ||
          next.hessians != cur.hessians || next.is_nvfp4_hadamard != cur.is_nvfp4_hadamard ||
-         next_precision.weights != cur_precision.weights ||
+         next.dial_bias_key != cur.dial_bias_key || next_precision.weights != cur_precision.weights ||
          !same_loras(loras_with(next_eff, lora::Apply::fold), loras_with(cur_eff, lora::Apply::fold));
 }
 

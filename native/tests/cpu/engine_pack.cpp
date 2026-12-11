@@ -1381,5 +1381,25 @@ int main() {
                          std::abs(step_distance - std::sqrt(2.0)) < 0.01,
                      "the noise is not a unit normal like the capture's");
     }
+
+    {
+      engine::PackSettings ts;
+      ts.megapixels = 0.5, ts.audio_mode = engine::AudioMode::none, ts.knots = {1.f, 0.8f, 0.f}, ts.dial_shift = {0.5f, -1.25f, 2.f};
+      const std::uint8_t dummy[128 * 128 * 3] = {};
+      const tela_picture sheet{dummy, 128, 128, 0.0, 0};
+      tela_inputs in{};
+      in.sheets = &sheet, in.sheet_count = 1, in.width = 256, in.height = 256, in.frames = 1, in.seed = 42;
+      const engine::Geometry g = engine::geometry(in, ts);
+      engine::Encoded e;
+      e.prompt.tags.assign(8, 1), e.prompt.states.resize(std::size_t(8) * model::text_dim, __nv_bfloat16(0.125f));
+      const int sh = g.sheets[0].height / 16, sw = g.sheets[0].width / 16;
+      e.sheets = {{std::vector<float>(std::size_t(24) * sh * sw, 0.25f), sh, sw}};
+      const model::Request r = engine::pack(e, in, ts);
+      const model::ContextWindow win{.layout = r.layout, .video_len = r.video_t, .audio_len = r.audio_t};
+      check::require(r.dial_shift == ts.dial_shift && model::make_window_request(r, win).dial_shift == ts.dial_shift,
+                     "pack and make_window_request propagate dial_shift");
+      ts.dial_shift.clear();
+      check::require(engine::pack(e, in, ts).dial_shift.empty(), "empty dial_shift stays empty");
+    }
   });
 }
