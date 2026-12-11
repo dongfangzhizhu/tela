@@ -257,10 +257,13 @@ bool should_skip_step(const Settings& settings, int step, int steps, float last_
   return false;
 }
 
+bool wants_reblock_cache(const Settings& settings) noexcept {
+  return settings.variant == Variant::spark && settings.reblock_reuse;
+}
+
 Resources open(const Settings& settings) {
   Resources resources;
-  if (settings.variant == Variant::spark && settings.reblock_reuse)
-    resources.reblock_cache = std::make_unique<ReblockCache>();
+  if (wants_reblock_cache(settings)) resources.reblock_cache = std::make_unique<ReblockCache>();
   if (settings.reuse_blocks != 0 || settings.ref_cache != RefCache::off) {
     resources.cache = std::make_unique<ReuseCache>();
     if (settings.reuse_adaptive) resources.adaptive_boundaries = std::make_unique<AdaptiveBoundary>();

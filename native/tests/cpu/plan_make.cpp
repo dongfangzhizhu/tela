@@ -183,14 +183,17 @@ void test_spark_reblock_reuse_toggle() {
                  "spark-reblock-reuse=on restores the toggle");
   check::require(plan::spark::reuse_permutation(settings, at, 0, true),
                  "on resumes reusing a cached permutation");
+  check::require(plan::wants_reblock_cache(settings), "on allocates the reblock cache");
+  settings.reblock_reuse = false;
+  check::require(!plan::wants_reblock_cache(settings),
+                 "off skips the Spark reblock cache so no host permutation buffers are pinned");
   {
-    plan::Resources off = plan::open(settings);
-    settings.reblock_reuse = false;
+    // The off path never constructs the cache, so this stays free of CUDA calls.
     plan::Resources disabled = plan::open(settings);
-    check::require(off.reblock_cache && !disabled.reblock_cache,
-                   "off skips the Spark reblock cache so no host permutation buffers are pinned");
-    settings.reblock_reuse = true;
+    check::require(!disabled.reblock_cache, "open() honours the toggle and allocates no reblock cache when off");
+    plan::close(disabled);
   }
+  settings.reblock_reuse = true;
   expect_rejected("spark-reblock-reuse", "sometimes");
 }
 

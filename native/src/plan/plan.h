@@ -165,6 +165,7 @@ attn::Plan make(const Settings& settings, const Position& at, const attn::Rows& 
                 ReblockCache* reblock_cache, void* state, void* scratch, cudaStream_t stream);
 }
 
+bool wants_reblock_cache(const Settings& settings) noexcept;
 bool is_dense_step(const Settings& settings, const Position& at);
 std::size_t dense_state_bytes(const plan::Layout& layout, int heads);
 
