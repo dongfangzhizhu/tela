@@ -8,6 +8,7 @@
 
 #include <cuda_runtime.h>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -27,7 +28,7 @@ struct Options;
 
 enum class OptionKind : std::uint8_t { flag, integer, number, text, model_asset, media_input, host_path };
 enum class HttpPolicy : std::uint8_t { deny, allow, bare_model_id, upload_only };
-enum class OptionRole : std::uint8_t { none, first_frame, last_frame, edit_canvas, edit_mask, prompt_source };
+enum class OptionRole : std::uint8_t { none, first_frame, last_frame, edit_canvas, edit_mask, prompt_source, latent_only };
 
 struct OptionDef {
   std::string_view key;
@@ -92,6 +93,9 @@ struct RenderResult {
   int latent_t = 0;
   int latent_h = 0;
   int latent_w = 0;
+  std::vector<float> audio_latent;
+  std::array<int, 4> audio_latent_shape{};
+  int audio_latent_ndim = 0;
   int is_cache_hit = 0;
   double encode_ms = 0.0;
   double pack_ms = 0.0;
@@ -137,15 +141,29 @@ const Family* probe_family(const Safetensors& ckpt);
 const Family* probe_family_path(const std::filesystem::path& path);
 std::optional<ProbedModel> probe_model(const std::filesystem::path& path);
 std::filesystem::path resolve_upscaler_path(const std::filesystem::path& spec,
-                                            std::span<const parse::ModelRoot> roots);
+                                            std::span<const parse::ModelRoot> roots, bool emit_log = true);
 bool codec_gazer_available();
 
 inline double elapsed_ms(std::chrono::steady_clock::time_point t0) noexcept {
   return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
+struct ProgressMeta {
+  const char* gpu_name = nullptr;
+  const char* quant = nullptr;
+  int cc = 0;
+  int resident_blocks = 0;
+  int total_blocks = 0;
+  std::size_t vram_budget = 0;
+  double stage_ms = 0.0;
+  double encode_ms = -1.0;
+  double dit_ms = -1.0;
+  double decode_ms = -1.0;
+};
+
 inline void emit_progress(h3_progress_fn fn, void* ctx, h3_stage stage, int step = 0, int steps = 0, int block = 0,
-                          int blocks = 0, int width = 0, int height = 0, int frames = 0) noexcept {
+                          int blocks = 0, int width = 0, int height = 0, int frames = 0,
+                          const ProgressMeta& meta = {}) noexcept {
   if (!fn) return;
   h3_progress_event ev{};
   ev.stage = stage;
@@ -156,6 +174,16 @@ inline void emit_progress(h3_progress_fn fn, void* ctx, h3_stage stage, int step
   ev.width = width;
   ev.height = height;
   ev.frames = frames;
+  ev.gpu_name = meta.gpu_name;
+  ev.quant = meta.quant;
+  ev.cc = meta.cc;
+  ev.resident_blocks = meta.resident_blocks;
+  ev.total_blocks = meta.total_blocks;
+  ev.vram_budget = meta.vram_budget;
+  ev.stage_ms = meta.stage_ms;
+  ev.encode_ms = meta.encode_ms;
+  ev.dit_ms = meta.dit_ms;
+  ev.decode_ms = meta.decode_ms;
   fn(ctx, &ev);
 }
 

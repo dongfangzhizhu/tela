@@ -9,6 +9,7 @@
 #include <cmath>
 #include <format>
 #include <fstream>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -143,6 +144,21 @@ void apply_pair(Options& opts, std::string_view pair, bool& has_loras) {
   if (!handled) opts.extra.push_back(std::move(raw));
 }
 
+std::vector<std::filesystem::path> preset_search_dirs(const std::filesystem::path& exe_dir) {
+  namespace fs = std::filesystem;
+  std::vector<fs::path> dirs;
+  if (!exe_dir.empty()) {
+    for (const char* rel : {"../presets", "presets", "../../presets", "../../native/presets"})
+      dirs.push_back(exe_dir / rel);
+  }
+  dirs.emplace_back("native/presets");
+  dirs.emplace_back("presets");
+#ifdef H3_ASSETS_DIR
+  dirs.push_back(parse::path_from_utf8(H3_ASSETS_DIR) / "../presets");
+#endif
+  return dirs;
+}
+
 }
 
 std::filesystem::path resolve_preset_path(std::string_view value) {
@@ -205,6 +221,10 @@ bool apply_option(Options& opts, std::string_view norm, std::string_view value, 
   }
   if (norm == "one-shot" || norm == "oneshot") {
     opts.is_oneshot = toggle(norm, value);
+    return true;
+  }
+  if (norm == "decode") {
+    opts.is_decode = toggle(norm, value);
     return true;
   }
   if (norm == "vram-budget") {
@@ -293,6 +313,7 @@ std::span<const OptionDef> option_defs() noexcept {
       {"preload-codecs", OptionKind::flag, HttpPolicy::deny},
       {"one-shot", OptionKind::flag, HttpPolicy::deny},
       {"oneshot", OptionKind::flag, HttpPolicy::deny},
+      {"decode", OptionKind::flag, HttpPolicy::deny},
       {"vram-budget", OptionKind::text, HttpPolicy::deny},
       {"ram-budget", OptionKind::text, HttpPolicy::deny},
       {"spill-dir", OptionKind::host_path, HttpPolicy::deny},
@@ -345,17 +366,8 @@ std::filesystem::path find_preset(std::string_view name, const std::filesystem::
   if (fs::is_regular_file(literal, ec)) return fs::weakly_canonical(literal, ec);
   if (name.find('/') != std::string_view::npos || name.find('\\') != std::string_view::npos) return {};
   const fs::path file = parse::path_from_utf8(name.ends_with(".txt") ? std::string(name) : std::string(name) + ".txt");
-  std::vector<fs::path> candidates;
-  if (!exe_dir.empty()) {
-    for (const char* rel : {"../presets", "presets", "../../presets", "../../native/presets"})
-      candidates.push_back(exe_dir / rel / file);
-  }
-  candidates.push_back(fs::path("native/presets") / file);
-  candidates.push_back(fs::path("presets") / file);
-#ifdef H3_ASSETS_DIR
-  candidates.push_back(parse::path_from_utf8(H3_ASSETS_DIR) / "../presets" / file);
-#endif
-  for (const fs::path& p : candidates) {
+  for (const fs::path& dir : preset_search_dirs(exe_dir)) {
+    const fs::path p = dir / file;
     if (fs::is_regular_file(p, ec)) return fs::weakly_canonical(p, ec);
   }
   return {};
@@ -363,6 +375,22 @@ std::filesystem::path find_preset(std::string_view name, const std::filesystem::
 
 std::filesystem::path find_default_preset(const std::filesystem::path& exe_dir) {
   return find_preset("default.txt", exe_dir);
+}
+
+std::vector<std::string> list_presets(const std::filesystem::path& exe_dir) {
+  namespace fs = std::filesystem;
+  std::set<std::string> seen;
+  for (const fs::path& dir : preset_search_dirs(exe_dir)) {
+    std::error_code ec;
+    if (!fs::is_directory(dir, ec) || ec) continue;
+    for (const auto& entry : fs::directory_iterator(dir, ec)) {
+      std::error_code f_ec;
+      if (!fs::is_regular_file(entry.path(), f_ec) || f_ec) continue;
+      if (ascii_lower(entry.path().extension().string()) != ".txt") continue;
+      seen.insert(parse::utf8_from_path(entry.path().filename()));
+    }
+  }
+  return {seen.begin(), seen.end()};
 }
 
 std::string preset_label(const Options& opts) {
@@ -425,8 +453,9 @@ void dedupe_loras(std::vector<lora::File>& loras, std::size_t& auto_preset_lora_
   auto_preset_lora_count = kept_preset;
 }
 
-void resolve_loras(Options& opts, std::span<const parse::ModelRoot> roots, bool emit_warnings) {
-  for (lora::File& file : opts.loras) file.path = parse::resolve_model(file.path, "loras", roots, "lora");
+void resolve_loras(Options& opts, std::span<const parse::ModelRoot> roots, bool emit_warnings, bool emit_log) {
+  for (lora::File& file : opts.loras)
+    file.path = parse::resolve_model(file.path, "loras", roots, "lora", true, emit_log);
   dedupe_loras(opts.loras, opts.auto_preset_lora_count, emit_warnings);
 }
 
@@ -485,19 +514,7 @@ Options parse_with_auto_preset(std::span<const std::string_view> pairs, Options 
 UpscalerSpec parse_upscaler_spec(std::string_view key, std::string_view value) {
   if (value.empty()) fail(key, value, "wanted <name|path|off>[:x<scale>][:vae=<path>][:<k>=<v>...]");
 
-  std::vector<std::string_view> tokens;
-  std::size_t start = 0;
-  for (std::size_t i = 0; i < value.size(); ++i) {
-    if (value[i] != ':') continue;
-    const bool drive_at_start = (i == 1 && std::isalpha(static_cast<unsigned char>(value[0])) != 0);
-    const bool drive_after_eq =
-        (i >= 2 && value[i - 2] == '=' && std::isalpha(static_cast<unsigned char>(value[i - 1])) != 0);
-    if (drive_at_start || drive_after_eq) continue;
-    tokens.push_back(value.substr(start, i - start));
-    start = i + 1;
-  }
-  tokens.push_back(value.substr(start));
-
+  const std::vector<std::string_view> tokens = parse::split_colon_modifiers(value);
   if (tokens.empty() || tokens[0].empty()) fail(key, value, "missing upscaler checkpoint before ':'");
 
   UpscalerSpec spec;

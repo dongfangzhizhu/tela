@@ -2,6 +2,7 @@
 
 #include "h3/engine.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <filesystem>
 #include <span>
@@ -33,6 +34,12 @@ struct Picture {
   int width = 0;
   int height = 0;
 };
+
+// Short-edge cap as an equivalent pixel area, so the C ABI keeps one size field.
+inline double ref_short_edge_megapixels(int width, int height, int short_edge) {
+  const double scale = std::min(1.0, double(short_edge) / double(std::min(width, height)));
+  return double(width) * scale * double(height) * scale / (1024.0 * 1024.0);
+}
 
 struct Pcm {
   std::vector<float> samples;

@@ -51,6 +51,7 @@ struct Options {
   bool is_cache = true;
   bool is_preload_codecs = false;
   bool is_oneshot = false;
+  bool is_decode = true;
   int steps = 0;
   float cfg_scale = 0.0f;
   std::string prompt_neg;
@@ -88,7 +89,8 @@ std::string preset_label(const Options& opts);
 bool apply_option(Options& opts, std::string_view normalized_key, std::string_view value, bool& has_loras);
 void apply_pairs(Options& opts, std::span<const std::string_view> pairs, bool& has_loras);
 void dedupe_loras(std::vector<lora::File>& loras, std::size_t& auto_preset_lora_count, bool emit_warnings = true);
-void resolve_loras(Options& opts, std::span<const parse::ModelRoot> roots, bool emit_warnings = true);
+void resolve_loras(Options& opts, std::span<const parse::ModelRoot> roots, bool emit_warnings = true,
+                   bool emit_log = true);
 Options parse(std::span<const std::string_view> pairs, Options base = {});
 Options parse_with_auto_preset(std::span<const std::string_view> pairs, Options base = {},
                                bool allow_auto_preset = true,
@@ -102,16 +104,19 @@ const OptionDef* find_option_by_role(OptionRole role, const Family* family = nul
 bool is_engine_option_key(std::string_view normalized_key) noexcept;
 std::filesystem::path find_preset(std::string_view name, const std::filesystem::path& exe_dir = {});
 std::filesystem::path find_default_preset(const std::filesystem::path& exe_dir = {});
+std::vector<std::string> list_presets(const std::filesystem::path& exe_dir = {});
 gpu::Profile pick_profile(const gpu::Facts& facts, const Options& opts);
 RenderMeta render_meta(const h3_engine* engine);
 ResidencyStatus residency_status(const h3_engine* engine) noexcept;
 std::filesystem::path resolved_checkpoint(const h3_engine* engine);
+std::string resolved_preset_label(const h3_engine* engine);
 enum class RefModKind : std::uint8_t { image, video, audio };
 
 struct RefModSource {
   RefModKind kind = RefModKind::image;
   std::filesystem::path path;
   double megapixels = 0.0;
+  int short_edge = 0;
 };
 
 struct RefModBuild {

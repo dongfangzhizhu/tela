@@ -85,6 +85,22 @@ inline std::vector<std::string_view> split(std::string_view text, char separator
   }
 }
 
+inline std::vector<std::string_view> split_colon_modifiers(std::string_view value) {
+  std::vector<std::string_view> tokens;
+  std::size_t start = 0;
+  for (std::size_t i = 0; i < value.size(); ++i) {
+    if (value[i] != ':') continue;
+    const bool drive_at_start = (i == 1 && std::isalpha(static_cast<unsigned char>(value[0])) != 0);
+    const bool drive_after_eq =
+        (i >= 2 && value[i - 2] == '=' && std::isalpha(static_cast<unsigned char>(value[i - 1])) != 0);
+    if (drive_at_start || drive_after_eq) continue;
+    tokens.push_back(value.substr(start, i - start));
+    start = i + 1;
+  }
+  tokens.push_back(value.substr(start));
+  return tokens;
+}
+
 inline bool toggle(std::string_view key, std::string_view value, bool allow_true_false = true) {
   if (value.empty() || value == "on" || value == "1" || (allow_true_false && value == "true")) return true;
   if (value == "off" || value == "0" || (allow_true_false && value == "false")) return false;
@@ -373,10 +389,10 @@ inline std::vector<ModelRoot> model_search_roots(const std::filesystem::path& ex
 
 inline std::filesystem::path resolve_model(const std::filesystem::path& spec, std::string_view folder,
                                            std::span<const ModelRoot> roots, std::string_view role,
-                                           bool required = true) {
+                                           bool required = true, bool emit_log = true) {
   namespace fs = std::filesystem;
   if (spec.empty() || !is_bare_filename(spec)) {
-    if (!spec.empty()) log("model", std::string(role) + "=" + utf8_from_path(spec) + " [path]");
+    if (!spec.empty() && emit_log) log("model", std::string(role) + "=" + utf8_from_path(spec) + " [path]");
     return spec;
   }
   std::error_code ec;
@@ -395,8 +411,10 @@ inline std::filesystem::path resolve_model(const std::filesystem::path& spec, st
     }
   }
   if (!hit.empty()) {
-    log("model", std::string(role) + "=" + utf8_from_path(hit) + " [" + hit_src + "]" +
-                     (shadows.empty() ? "" : " (shadows " + shadows + ")"));
+    if (emit_log) {
+      log("model", std::string(role) + "=" + utf8_from_path(hit) + " [" + hit_src + "]" +
+                       (shadows.empty() ? "" : " (shadows " + shadows + ")"));
+    }
     return hit;
   }
   if (!required) return roots.empty() ? spec : roots.front().dir / sub / spec;
