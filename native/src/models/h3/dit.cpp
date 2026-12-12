@@ -165,8 +165,8 @@ linear::Weight sized_weight(const linear::Weight& w, int rows, int cols) noexcep
   return out;
 }
 
-nn::AdaNorm refiner_norm(const __nv_bfloat16* weight, const Buffers& b) noexcept {
-  return {.weight = weight, .eps = eps, .shift = b.zeros, .scale = b.zeros, .stride = 0,
+nn::AdaNorm refiner_norm(const __nv_bfloat16* weight, const Buffers& b, const float* shift = nullptr) noexcept {
+  return {.weight = weight, .eps = eps, .shift = shift ? shift : b.zeros, .scale = b.zeros, .stride = 0,
           .ranges = b.text_range, .count = 1};
 }
 
@@ -261,8 +261,8 @@ void run_qkv_chunked_attn(Model& model, const Block& block, const plan::Position
     if (rb_cache) rb_cache->wait_d2h(stream);
     warmup = plan::warmup_steps(attention, at.steps);
     spark_idx = at.step - warmup;
-    want_reuse = rb_cache && at.steps >= warmup + 2 && spark_idx > 0 &&
-                 rb_cache->can_reuse(at.block, at.step, st.sparse_rows, heads);
+    want_reuse = rb_cache && plan::spark::reuse_permutation(
+                                 attention, at, warmup, rb_cache->can_reuse(at.block, at.step, st.sparse_rows, heads));
     if (want_reuse) {
       rb_cache->load_async(at.block, at.step, key_perm, stream);
       if (rows.reuse == attn::Reuse::load)
@@ -367,7 +367,7 @@ void run_qkv_chunked_attn(Model& model, const Block& block, const plan::Position
   if (reuse_load)
     model.plan.cache->release_load(at.block, stream, at.block + 1 < plan::reuse_blocks_for_step(attention, at));
   if (!is_dense && rb_cache) {
-    if (!want_reuse && at.steps >= warmup + 2 && spark_idx >= 0 && at.step + 1 < at.steps)
+    if (!want_reuse && attention.reblock_reuse && at.steps >= warmup + 2 && spark_idx >= 0 && at.step + 1 < at.steps)
       rb_cache->store_async(at.block, at.step, key_perm, stream);
     rb_cache->wait_d2h(stream);
   }
@@ -1098,7 +1098,8 @@ void run_block(Model& model, const plan::Position& at, const Modulation& mod, co
   run_block(model, model.weights.blocks[at.block], at, mod, attention, h, stream, h3_layout);
 }
 
-void run_refiner(Model& model, const __nv_bfloat16* states, int rows, __nv_bfloat16* text, cudaStream_t stream) {
+void run_refiner(Model& model, const __nv_bfloat16* states, int rows, __nv_bfloat16* text, cudaStream_t stream,
+                 bool apply_dial) {
   using bf16 = __nv_bfloat16;
   const Weights& w = model.weights;
   const Buffers& b = model.buffers;
@@ -1203,7 +1204,7 @@ void run_refiner(Model& model, const __nv_bfloat16* states, int rows, __nv_bfloa
     }
     nn::add_gated(mc, g_one, y_t);
   }
-  refiner_norm(w.refiner_norm, b).forward(ac, x, {text, rows, hidden});
+  refiner_norm(w.refiner_norm, b, (apply_dial && b.dial_shift) ? b.dial_shift : b.zeros).forward(ac, x, {text, rows, hidden});
 }
 
 void evaluate(Model& model, const Request& request, int step, const plan::Settings& attention, const float* x_in,

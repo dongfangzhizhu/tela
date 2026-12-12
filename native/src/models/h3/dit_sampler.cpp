@@ -97,6 +97,16 @@ void init_render_tables(Model& model, const Request& request, const plan::Settin
   if (b.video_head_t) upload(b.video_head_t, video_head_t, stream);
   CUDA_CHECK(cudaMemsetAsync(b.zeros, 0, hidden * sizeof(float), stream));
   upload(b.ones, std::vector<float>(hidden, 1.f), stream);
+  if (b.dial_shift) {
+    if (request.dial_shift.empty()) {
+      CUDA_CHECK(cudaMemsetAsync(b.dial_shift, 0, hidden * sizeof(float), stream));
+    } else {
+      if (request.dial_shift.size() != std::size_t(hidden))
+        throw std::runtime_error("dial_shift has " + std::to_string(request.dial_shift.size()) +
+                                 " values, expected " + std::to_string(hidden));
+      upload(b.dial_shift, request.dial_shift, stream);
+    }
+  }
   plan::begin(attention, layout.plan, k_plan_dims, model.plan, b.plan_state, stream);
   plan::record_ref_cache_perf(attention, layout.plan, eval_count, model.plan);
 }
@@ -769,6 +779,7 @@ void layout_dit_slots(const Model& model, const DitShape& s, const Request* requ
   slots.add(b.text_range, 1, setup, head);
   slots.add(b.zeros, hidden, setup, head);
   slots.add(b.ones, hidden, setup, head);
+  slots.add(b.dial_shift, hidden, setup, head);
   if (b.qkv_chunk > 0) {
     const int stat_blocks = block_count + (has_control ? max_control_blocks : 0);
     slots.add(b.qkv_stats, std::size_t(stat_blocks * 2) * attn::chunked::stats_floats_per_slot(heads), setup, head);
@@ -1239,7 +1250,7 @@ Result render(Model& model, const Request& request, const plan::Settings& attent
       if (text_u != text) detail::init_text_tables(model, text_u, stream);
       CUDA_CHECK(cudaMemcpyAsync(b.text_states, request.text_uncond.data(),
                                  request.text_uncond.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream));
-      run_refiner(model, b.text_states, text_u, cfg.text, stream);
+      run_refiner(model, b.text_states, text_u, cfg.text, stream, false);
     }
   });
 

@@ -204,6 +204,7 @@ tela_apply_warnings(tela_vram)
 
 add_library(tela_common STATIC
   src/models/common/blob_store.cpp
+  src/models/common/dial.cpp
   src/models/common/graph.cpp
   src/models/common/horizon_basis.cu
   src/models/common/plato_key.cpp
@@ -419,6 +420,7 @@ add_library(tela_w4a4 SHARED
   src/kernels/linear/int4_gemm.cu
   src/kernels/linear/w4a8_gemm.cu
   src/kernels/linear/blas.cpp
+  src/kernels/linear/blas_sm75.cu
   src/kernels/linear/w4a4_c.cu
 )
 target_compile_definitions(tela_w4a4 PRIVATE TELA_W4A4_BUILDING_SHARED)
@@ -593,6 +595,8 @@ if(TELA_TESTS)
   tela_add_test(cpu model_blob_store tests/cpu/model_blob_store.cpp tela_common tela_h3_pipeline)
   tela_add_test(cpu model_linears tests/cpu/model_linears.cpp tela_h3_dit)
   tela_add_test(cpu model_controlnet tests/cpu/model_controlnet.cpp tela_h3_dit tela_engine)
+  tela_add_test(cpu model_dial tests/cpu/model_dial.cpp tela_h3_dit tela_engine)
+  target_sources(test_model_dial PRIVATE apps/tela/render_spec.cpp)
   tela_add_test(cpu model_modulation tests/cpu/model_modulation.cpp tela_h3_dit tela_engine)
   tela_add_test(cpu model_nvfp4_cache tests/cpu/model_nvfp4_cache.cpp tela_h3_dit tela_engine)
   tela_add_test(cpu model_pdd tests/cpu/model_pdd.cpp tela_h3_dit tela_engine tela_qwen3vl)
