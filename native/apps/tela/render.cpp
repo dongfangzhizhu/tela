@@ -271,7 +271,8 @@ RenderCli parse_args(const std::vector<std::string>& args) {
     } else if (norm == "dry-run" || norm == "explain") {
       cli.dry_run = eq ? parse::toggle(key, *eq) : true;
     } else if (norm == "cfg" || norm == "size" || norm == "seed" || norm == "width" || norm == "height" ||
-               norm == "frames" || norm == "seconds" || norm == "crf" || norm == "pix-fmt" || norm == "model") {
+               norm == "frames" || norm == "seconds" || norm == "crf" || norm == "pix-fmt" || norm == "model" ||
+               norm == "v2a") {
       try {
         if (norm == "frames") { if (!cli_has_seconds) cli.spec.seconds.reset(); cli_has_frames = true; }
         else if (norm == "seconds") { if (!cli_has_frames) cli.spec.frames = 0; cli_has_seconds = true; }
@@ -784,20 +785,21 @@ void run_clips(const RenderCli& cli) {
         reserved->commit();
         if (cli.metadata == MetadataMode::sidecar) write_metadata_sidecar(dst, resolved);
       } else {
-        if (!out.frames && out.latent)
+        if (!out.frames && !(out.audio && out.audio_samples > 0) && out.latent)
           throw std::runtime_error(
               "render produced latents without decoded frames; pass -o <path.safetensors> or remove --decode=off");
+        const fs::path remux_src = v2a_source_video(cli.spec.options);
         if (i + 1 < run_count) {
           auto owned = std::make_shared<OwnedOutput>(copy_output(out));
           const engine::VideoEncodeOptions encode = cli.spec.video_encode;
           const MetadataMode meta_mode = cli.metadata;
-          pending_write = std::async(std::launch::async, [owned, reserved, encode, fps, embed_json, meta_mode, resolved] {
-            write_output_media(owned->view(), reserved->path(), encode, fps, embed_json);
+          pending_write = std::async(std::launch::async, [owned, reserved, encode, fps, embed_json, remux_src, meta_mode, resolved] {
+            write_output_media(owned->view(), reserved->path(), encode, fps, embed_json, remux_src);
             reserved->commit();
             if (meta_mode == MetadataMode::sidecar) write_metadata_sidecar(reserved->path(), resolved);
           });
         } else {
-          write_output_media(out, dst, cli.spec.video_encode, fps, embed_json);
+          write_output_media(out, dst, cli.spec.video_encode, fps, embed_json, remux_src);
           reserved->commit();
           if (cli.metadata == MetadataMode::sidecar) write_metadata_sidecar(dst, resolved);
         }

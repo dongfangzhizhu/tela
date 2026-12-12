@@ -491,10 +491,34 @@ bool serves_preloaded_codecs(const std::vector<std::string>& engine_options) {
   return true;
 }
 
+std::filesystem::path v2a_source_video(const std::vector<std::string>& options) {
+  bool locked = false;
+  std::string canvas;
+  for (const std::string& opt : options) {
+    const auto [key, value, has_eq] = parse::split_pair(opt, true);
+    if (key == "lock-video") {
+      const std::string low = ascii_lower(value);
+      locked = !has_eq || low.empty() || low == "on" || low == "1" || low == "true";
+    } else if (key == "canvas" && has_eq) {
+      const std::string low = ascii_lower(value);
+      if (low == "off" || low == "none" || low.empty()) canvas.clear();
+      else canvas = std::string(value);
+    }
+  }
+  return (locked && !canvas.empty()) ? parse::path_from_utf8(canvas) : fs::path{};
+}
+
 void write_output_media(const tela_outputs& outputs, const fs::path& path, const engine::VideoEncodeOptions& encode,
-                        double fps, std::string_view metadata_json) {
-  if (is_image_output_ext(path)) engine::write_image(outputs, path, metadata_json);
-  else engine::write_clip(outputs, path, encode, fps, metadata_json);
+                        double fps, std::string_view metadata_json, const fs::path& remux_video) {
+  if (!outputs.frames && outputs.audio && outputs.audio_samples > 0) {
+    if (is_image_output_ext(path))
+      throw std::runtime_error("v2a: cannot write audio-only output to image path " + parse::utf8_from_path(path));
+    engine::remux_video_with_audio(remux_video, outputs.audio, outputs.audio_samples, outputs.audio_rate, path);
+  } else if (is_image_output_ext(path)) {
+    engine::write_image(outputs, path, metadata_json);
+  } else {
+    engine::write_clip(outputs, path, encode, fps, metadata_json);
+  }
 }
 
 MetadataMode parse_metadata_mode(std::string_view raw) {
@@ -780,6 +804,22 @@ void apply_spec_field(RenderSpec& spec, std::string_view raw_key, std::string_vi
     spec.refs.push_back(trusted_upload_path ? std::string(value) : res.resolve_media(param, value));
     return;
   }
+  if (key == "v2a") {
+    if (value.empty()) throw BadRequest("'v2a' must not be empty", param);
+    if (has_option_key(spec.options, "canvas"))
+      throw BadRequest("--v2a cannot be combined with explicit --canvas", param);
+    const std::string resolved =
+        (policy == SpecPolicy::http_upload && !trusted_upload_path && !(res.allow_local_paths && !value.starts_with("data:")))
+            ? res.resolve_media(param, value)
+            : std::string(value);
+    spec.has_v2a = true;
+    spec.options.push_back("canvas=" + resolved);
+    spec.options.push_back("lock-video=on");
+    if (!has_option_key(spec.options, "audio")) spec.options.push_back("audio=generate");
+    return;
+  }
+  if (key == "canvas" && spec.has_v2a)
+    throw BadRequest("--v2a cannot be combined with explicit --canvas", param);
 
   const engine::OptionDef* def = find_known_option(key, family);
   if (!def) throw BadRequest("unknown option '" + key + "'", param, 400, "unknown_parameter");

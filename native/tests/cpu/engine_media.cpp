@@ -456,5 +456,104 @@ int main() {
       check::require(!check::error_of([&] { engine::write_clip(odd_out, dir / "odd.mp4"); }).empty(),
                      "an odd frame size was written as h264");
     }
+
+    const fs::path data_root = check::data_root();
+    const fs::path crush_mp4 = data_root.empty() ? fs::path{} : (data_root / "S1-01/input/crush-guide-3s.mp4");
+    if (!crush_mp4.empty() && fs::exists(crush_mp4)) {
+      const engine::Clip clip = engine::read_clip(crush_mp4);
+      std::printf("clip: %d frames of %dx%d, %d sound samples at %d Hz (%.4f s)\n",
+                  clip.count, clip.width, clip.height, clip.audio_samples, clip.audio_rate,
+                  double(clip.audio_samples) / clip.audio_rate);
+      check::require(clip.count == 74 && clip.width == 720 && clip.height == 1280,
+                     "the crush clip is 74 frames of 720x1280");
+      check::require(clip.audio_rate == 48000 && std::abs(double(clip.audio_samples) / clip.audio_rate - 3.0933) < 0.01,
+                     "the crush clip's sound is 3.0933 s at 48 kHz");
+      check::require(clip.frames.size() == std::size_t(74) * 720 * 1280 * 3 &&
+                         clip.audio.size() == std::size_t(clip.audio_samples) * 2,
+                     "the buffers do not match the counts");
+
+      for (const char* name : {"crush", "aqm"}) {
+        const fs::path ref_rgb = data_root / (std::string("r3sound/") + name + "-cv2.rgb");
+        if (!fs::exists(ref_rgb)) continue;
+        const engine::Clip ours =
+            name == std::string("crush") ? clip : engine::read_clip(data_root / (std::string("S1-01/input/") + name + "-guide-3s.mp4"));
+        std::ifstream in(ref_rgb, std::ios::binary);
+        const std::vector<char> theirs((std::istreambuf_iterator<char>(in)), {});
+        const bool is_same = theirs.size() == ours.frames.size() && std::memcmp(theirs.data(), ours.frames.data(), theirs.size()) == 0;
+        std::printf("%s: %d frames, %zu bytes%s OpenCV's\n", name, ours.count, theirs.size(), is_same ? " equal" : " differ from");
+        check::require(is_same, std::string(name) + ": the decoded frames differ from OpenCV's (sizes " +
+                                    std::to_string(ours.frames.size()) + " and " + std::to_string(theirs.size()) + ")");
+      }
+
+      const std::size_t frame_bytes = std::size_t(clip.width) * clip.height * 3;
+      tela_outputs out{};
+      out.frames = clip.frames.data(), out.frame_count = 73, out.width = clip.width, out.height = clip.height;
+      out.audio = clip.audio.data(), out.audio_samples = clip.audio_samples, out.audio_rate = clip.audio_rate;
+      const fs::path mp4 = dir / "roundtrip.mp4";
+      engine::write_clip(out, mp4);
+      check::require(!fs::exists(fs::path(mp4).concat(".f32")), "the sound's temporary file was left behind");
+      const engine::Clip back = engine::read_clip(mp4);
+      double worst = 1e9, total = 0;
+      for (int i = 0; i < 73; ++i) {
+        const double p = psnr(clip.frames.data() + i * frame_bytes, back.frames.data() + i * frame_bytes, frame_bytes);
+        worst = std::min(worst, p), total += p;
+      }
+      const double sound_ratio = rms(back.audio.data(), back.audio.size()) / rms(clip.audio.data(), clip.audio.size());
+      std::printf("mp4: %d frames, PSNR mean %.1f dB worst %.1f dB; sound %d samples, rms ratio %.3f\n",
+                  back.count, total / 73, worst, back.audio_samples, sound_ratio);
+      check::require(back.count == 73 && back.width == clip.width && back.height == clip.height,
+                     "the mp4 reads back as another clip");
+      check::require(worst > 30.0, "an mp4 frame is " + std::to_string(worst) + " dB from the original");
+      check::require(std::abs(back.audio_samples - clip.audio_samples) < 4800 && back.audio_rate == clip.audio_rate &&
+                         std::abs(sound_ratio - 1) < 0.1,
+                     "the sound changed in the mp4");
+      out.audio_samples = 0;
+      engine::write_clip(out, dir / "silent.mp4");
+      check::require(engine::read_clip(dir / "silent.mp4").audio.empty(), "a clip written without sound has a track");
+    }
+
+    {
+      constexpr int w = 64, h = 64, frames = 12, rate = 32000;
+      const int samples = int(std::llround(double(frames) / 24.0 * rate));
+      std::vector<std::uint8_t> rgb(std::size_t(frames) * w * h * 3);
+      for (int f = 0; f < frames; ++f)
+        for (int y = 0; y < h; ++y)
+          for (int x = 0; x < w; ++x) {
+            const std::size_t off = (std::size_t(f) * w * h + std::size_t(y) * w + x) * 3;
+            rgb[off] = static_cast<std::uint8_t>((x * 3 + f * 17) & 0xFF);
+            rgb[off + 1] = static_cast<std::uint8_t>((y * 3 + f * 9) & 0xFF);
+            rgb[off + 2] = static_cast<std::uint8_t>(((x + y) * 2) & 0xFF);
+          }
+      tela_outputs src_out{};
+      src_out.frames = rgb.data(), src_out.frame_count = frames, src_out.width = w, src_out.height = h;
+      const fs::path src_mp4 = dir / "v2a_src.mp4";
+      engine::write_clip(src_out, src_mp4);
+
+      std::vector<float> sine(std::size_t(samples) * 2);
+      for (int i = 0; i < samples; ++i) {
+        const float v = 0.25f * std::sin(2.f * 3.14159265f * 440.f * float(i) / float(rate));
+        sine[2 * std::size_t(i)] = v;
+        sine[2 * std::size_t(i) + 1] = -v;
+      }
+
+      const fs::path remuxed_mp4 = dir / "v2a_remux.mp4";
+      engine::remux_video_with_audio(src_mp4, sine.data(), samples, rate, remuxed_mp4);
+      check::require(!fs::exists(fs::path(remuxed_mp4).concat(".f32")), "remux left behind temp .f32");
+      const engine::Clip orig = engine::read_clip(src_mp4);
+      const engine::Clip back = engine::read_clip(remuxed_mp4);
+      check::require(back.count == orig.count && back.width == orig.width && back.height == orig.height,
+                     "remuxed mp4 preserves exact video dimensions and frame count");
+      check::require(back.frames == orig.frames, "lossless -c:v copy remux preserves identical decoded video frames");
+      check::require(back.audio_samples > 0 && rms(back.audio.data(), back.audio.size()) > 0.05,
+                     "remuxed mp4 carries non-silent generated audio track");
+
+      const fs::path audio_wav = dir / "v2a_only.wav";
+      engine::remux_video_with_audio({}, sine.data(), samples, rate, audio_wav);
+      check::require(fs::exists(audio_wav) && fs::file_size(audio_wav) > 1024,
+                     "audio-only remux writes standalone wav without source video");
+      const engine::Pcm wav_back = engine::read_pcm(audio_wav);
+      check::require(wav_back.count > 0 && rms(wav_back.samples.data(), wav_back.samples.size()) > 0.05,
+                     "standalone wav reads back with matching non-silent audio");
+    }
   });
 }

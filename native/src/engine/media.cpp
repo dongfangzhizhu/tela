@@ -715,6 +715,66 @@ void write_clip(const tela_outputs& out, const fs::path& mp4, const VideoEncodeO
   if (is_sound) fs::remove(sound);
 }
 
+void remux_video_with_audio(const fs::path& src_video, const float* pcm, int samples, int rate,
+                            const fs::path& out_path) {
+  if (!pcm || samples <= 0 || rate <= 0) fail("remux_video_with_audio: missing stereo audio PCM");
+  if (!out_path.parent_path().empty()) fs::create_directories(out_path.parent_path());
+
+  const std::string ext = parse::ascii_lower(parse::utf8_from_path(out_path.extension()));
+  const bool audio_only =
+      (ext == ".wav" || ext == ".flac" || ext == ".mp3" || ext == ".aac" || ext == ".m4a" || ext == ".ogg");
+  if (!audio_only) check_file(src_video, "v2a source video");
+
+  const std::string tag = ".tmp." + std::to_string(os::process_id());
+  fs::path sound = out_path;
+  sound.concat(tag + ".f32");
+  fs::path tmp_out = out_path.parent_path() / (out_path.stem().native() + parse::path_from_utf8(tag).native() +
+                                               out_path.extension().native());
+
+  struct TempCleanup {
+    fs::path p;
+    bool active = true;
+    ~TempCleanup() {
+      if (!active) return;
+      std::error_code ec;
+      fs::remove(p, ec);
+    }
+  };
+  TempCleanup clean_sound{sound, true};
+  TempCleanup clean_out{tmp_out, true};
+
+  const std::size_t audio_bytes = std::size_t(samples) * 2 * sizeof(float);
+  std::FILE* file = os::open_file_write(sound);
+  const bool ok = file != nullptr && std::fwrite(pcm, 1, audio_bytes, file) == audio_bytes;
+  const bool closed = file == nullptr || std::fclose(file) == 0;
+  if (!ok || !closed) fail("cannot write " + parse::utf8_from_path(sound));
+
+  const std::string ffmpeg = require_media_tool("ffmpeg", "remuxing " + parse::utf8_from_path(out_path));
+  Args args;
+  if (audio_only) {
+    args = {ffmpeg, "-nostdin", "-v", "error", "-y", "-f", "f32le", "-ar", std::to_string(rate), "-ac", "2", "-i",
+            parse::utf8_from_path(sound), parse::utf8_from_path(tmp_out)};
+  } else {
+    const bool is_webm = (ext == ".webm");
+    args = {ffmpeg, "-nostdin", "-v", "error", "-y", "-i", parse::utf8_from_path(src_video), "-f", "f32le", "-ar",
+            std::to_string(rate), "-ac", "2", "-i", parse::utf8_from_path(sound), "-map", "0:v:0", "-map", "1:a:0",
+            "-c:v", "copy", "-c:a", is_webm ? "libopus" : "aac", "-b:a", "192k", "-shortest"};
+    if (ext == ".mp4" || ext == ".mov" || ext == ".m4v") args.insert(args.end(), {"-movflags", "+faststart"});
+    args.push_back(parse::utf8_from_path(tmp_out));
+  }
+
+  os::Process proc(args, false, true, true);
+  const std::vector<std::uint8_t> raw = proc.read_all();
+  const int rc = proc.finish();
+  if (rc != 0) {
+    const std::string err = std::string(parse::trim(std::string_view(reinterpret_cast<const char*>(raw.data()),
+                                                                     raw.size())));
+    fail("ffmpeg remux failed (status " + std::to_string(rc) + ")" + (err.empty() ? "" : (": " + err)));
+  }
+  os::atomic_replace(tmp_out, out_path);
+  clean_out.active = false;
+}
+
 void write_image(const tela_outputs& out, const fs::path& image, std::string_view metadata_json) {
   if (!out.frames || out.frame_count < 1 || out.width <= 0 || out.height <= 0)
     fail("no image frame to write");
