@@ -10,6 +10,7 @@
 #include "models/h3/layout.h"
 #include "lora/lora.h"
 #include "models/h3/ref_lora.h"
+#include "models/common/guidance.h"
 #include "models/common/sampler.h"
 #include "models/h3/config.h"
 #include "models/h3/step_head.h"
@@ -60,6 +61,7 @@ struct Request {
   std::vector<__nv_bfloat16> text_uncond;
   layout::Layout layout_uncond;
   float cfg_scale = 0.f;
+  GuidanceConfig guidance;
   std::filesystem::path dwd_adapter;
   float keyframe_until = 0.f;
   layout::Layout layout_no_kf;

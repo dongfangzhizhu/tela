@@ -1215,6 +1215,36 @@ int main() {
         require(engine::parse(os_on).is_oneshot, "one-shot=on sets is_oneshot");
         require(!engine::parse(os_off).is_oneshot, "oneshot=off clears is_oneshot");
 
+        const std::vector<std::string_view> g_zs = {
+            "guidance=zero-star:zero-init", "tcfg=on", "cfg-norm=0.8:pre", "slg-blocks=7,8,9",
+            "slg-scale=2.5", "slg-range=0.05..0.25", "slg-rescale=0.6"};
+        const model::Options g_parsed = model::parse(g_zs);
+        require(g_parsed.pack.guidance.mode == model::CfgMode::zero_star && g_parsed.pack.guidance.zero_star_init_zero &&
+                    g_parsed.pack.guidance.tcfg && std::abs(g_parsed.pack.guidance.cfg_norm_strength - 0.8f) < 1e-6f &&
+                    g_parsed.pack.guidance.cfg_norm_pre,
+                "guidance zero-star, tcfg, and cfg-norm:pre parse cleanly");
+        require(g_parsed.pack.guidance.slg_block_mask == ((1ULL << 7) | (1ULL << 8) | (1ULL << 9)) &&
+                    std::abs(g_parsed.pack.guidance.slg_scale - 2.5f) < 1e-6f &&
+                    std::abs(g_parsed.pack.guidance.slg_start - 0.05f) < 1e-6f &&
+                    std::abs(g_parsed.pack.guidance.slg_end - 0.25f) < 1e-6f &&
+                    std::abs(g_parsed.pack.guidance.slg_rescale - 0.6f) < 1e-6f,
+                "SLG options parse cleanly");
+
+        const std::vector<std::string_view> g_apg = {"guidance=apg:0.5:3.0:-0.25"};
+        const model::Options apg_parsed = model::parse(g_apg);
+        require(apg_parsed.pack.guidance.mode == model::CfgMode::apg &&
+                    std::abs(apg_parsed.pack.guidance.apg_eta - 0.5f) < 1e-6f &&
+                    std::abs(apg_parsed.pack.guidance.apg_norm_threshold - 3.0f) < 1e-6f &&
+                    std::abs(apg_parsed.pack.guidance.apg_momentum + 0.25f) < 1e-6f,
+                "guidance=apg:eta:thresh:momentum parses cleanly");
+
+        for (const char* bad_g : {"guidance=unknown", "guidance=apg:1:-1:0", "cfg-norm=-0.5", "slg-blocks=50",
+                                  "slg-range=0.5..0.1", "slg-rescale=1.2"}) {
+          const std::vector<std::string_view> one = {bad_g};
+          require(!check::error_of([&] { (void)model::parse(one); }).empty(),
+                  std::string("invalid guidance option must throw: ") + bad_g);
+        }
+
         cli::DoctorReport dr{};
         dr.cuda_ok = true;
         dr.gpu_name = "RTX 4090";

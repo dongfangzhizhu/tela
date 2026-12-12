@@ -538,6 +538,9 @@ void resolve_inputs(const model::Options& opts, const model::Model& model, Rende
       if (s.eff_pack.pins[i] >= 0) s.keyframes.pinned.push_back(sheets[i]);
   }
   s.geometry = engine::geometry(s.eff, s.eff_pack, s.keyframes.empty() ? nullptr : &s.keyframes);
+  if (s.eff_pack.guidance.needs_cfg() && s.eff.cfg_scale <= 1.0f)
+    throw engine::ValidationError(
+        "guidance: zero-star, apg, tcfg, and cfg-norm require --cfg > 1.0", "guidance");
   if (s.geometry.frames == 1) {
     s.eff_pack.audio_mode = engine::AudioMode::none;
     strip_audio(s);

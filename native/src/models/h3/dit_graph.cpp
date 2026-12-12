@@ -177,8 +177,9 @@ void DitGraphCache::evict_branch(int cfg_branch) noexcept {
 }
 
 GraphGate check_graph_gate(const Model& model, const Request& request, int step, int steps, float sigma,
-                           const plan::Settings& attention, cudaStream_t stream) {
+                           const plan::Settings& attention, cudaStream_t stream, std::uint64_t skip_block_mask) {
   if (attention.cuda_graph == plan::CudaGraph::off) return {false, "disabled"};
+  if (skip_block_mask != 0) return {false, "slg"};
   if (gpu::is_paced()) return {false, "gpu_limit"};
   if (model.hessian_capture != nullptr) return {false, "hessian_capture"};
   if (stream == nullptr) return {false, "default_stream"};
@@ -214,8 +215,9 @@ GraphGate check_graph_gate(const Model& model, const Request& request, int step,
 }
 
 void dispatch_dit_blocks(Model& model, const Request& request, int step, int steps, float sigma,
-                         const plan::Settings& attention, cudaStream_t stream, EagerBlocksFn run_eager, void* ctx) {
-  const GraphGate gate = check_graph_gate(model, request, step, steps, sigma, attention, stream);
+                         const plan::Settings& attention, cudaStream_t stream, EagerBlocksFn run_eager, void* ctx,
+                         std::uint64_t skip_block_mask) {
+  const GraphGate gate = check_graph_gate(model, request, step, steps, sigma, attention, stream, skip_block_mask);
   if (!gate.eligible) {
     perf::state().cuda_graph.record_off(gate.reason);
     run_eager(ctx, true);
