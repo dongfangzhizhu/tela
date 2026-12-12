@@ -1238,6 +1238,24 @@ int main() {
                     std::abs(apg_parsed.pack.guidance.apg_momentum + 0.25f) < 1e-6f,
                 "guidance=apg:eta:thresh:momentum parses cleanly");
 
+        // Every new flag must be registered in option_defs(), otherwise find_known_option() rejects it on both the
+        // CLI and the HTTP surface before parsing ever sees it.
+        const auto g_defs = model::option_defs();
+        auto g_has_def = [&](std::string_view key) {
+          return std::any_of(g_defs.begin(), g_defs.end(), [&](const engine::OptionDef& d) { return d.key == key; });
+        };
+        for (const char* key : {"guidance", "tcfg", "cfg-norm", "slg-blocks", "slg-scale", "slg-range", "slg-rescale"})
+          require(g_has_def(key), std::string("H3 option_defs must register ") + key);
+
+        // --slg-blocks implies the default strength of 3, but it must never resurrect an explicit --slg-scale 0.
+        const std::vector<std::string_view> slg_zero_first = {"slg-scale=0", "slg-blocks=7,8,9"};
+        const std::vector<std::string_view> slg_zero_last = {"slg-blocks=7,8,9", "slg-scale=0"};
+        require(model::parse(slg_zero_first).pack.guidance.slg_scale == 0.f &&
+                    model::parse(slg_zero_last).pack.guidance.slg_scale == 0.f,
+                "an explicit --slg-scale 0 must survive --slg-blocks in either order");
+        require(model::parse(std::vector<std::string_view>{"slg-blocks=7"}).pack.guidance.slg_scale == 3.f,
+                "--slg-blocks alone still implies the default slg_scale of 3");
+
         for (const char* bad_g : {"guidance=unknown", "guidance=apg:1:-1:0", "cfg-norm=-0.5", "slg-blocks=50",
                                   "slg-range=0.5..0.1", "slg-rescale=1.2"}) {
           const std::vector<std::string_view> one = {bad_g};

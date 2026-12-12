@@ -230,7 +230,7 @@ void run_qkv_chunked_attn(Model& model, const Block& block, const plan::Position
   Buffers& b = model.buffers;
   const cudaStream_t stream = ac.stream;
   const int n = rows.active_rows, total_rows = at.layout->rows;
-  const int stat_slot = at.block * 2 + b.qkv_cfg_branch;
+  const int stat_slot = at.block * k_qkv_branches + b.qkv_cfg_branch;
   float* lagged_k_mean = b.qkv_stats + std::size_t(stat_slot) * attn::chunked::stats_floats_per_slot(heads);
   float* lagged_v_peak = lagged_k_mean + std::size_t(heads) * attn::head_dim;
   const bool has_lagged = b.qkv_stats_valid[stat_slot];
@@ -453,6 +453,9 @@ void run_dit_blocks_eager(Model& model, const Request& request, int eval_idx, in
   const Buffers& b = model.buffers;
   const layout::Layout& layout = request.active_layout(sigma);
   const bool control = controlnet::is_on(request, sigma);
+  // SLG+controlnet: reject
+  if (skip_block_mask != 0 && control)
+    throw std::logic_error("evaluate: SLG layer skipping cannot be combined with ControlNet");
   // Avoid aliasing race: controlnet::begin writes b.video_rows, which aliases b.stream_ring.
   if (control) controlnet::begin(model, request, layout, stream);
   std::optional<Ring> ring;
@@ -469,7 +472,9 @@ void run_dit_blocks_eager(Model& model, const Request& request, int eval_idx, in
   gpu::PaceWindow pace_window;
   for (int block = 0; block < block_count; ++block) {
     const bool skip_blk = block < 64 && ((skip_block_mask >> block) & 1ULL) != 0;
+    const plan::Position at{.step = eval_idx, .steps = eval_count, .block = block, .blocks = block_count, .layout = &layout.plan};
     if (skip_blk) {
+      // Drain ring lease on skip
       if (block >= model.resident_blocks) {
         if (linear_2slot) {
           const int p_base = (block - model.resident_blocks) * 4;
@@ -478,10 +483,7 @@ void run_dit_blocks_eager(Model& model, const Request& request, int eval_idx, in
           (void)ring->lease(block - model.resident_blocks);
         }
       }
-      continue;
-    }
-    const plan::Position at{.step = eval_idx, .steps = eval_count, .block = block, .blocks = block_count, .layout = &layout.plan};
-    if (block < model.resident_blocks) {
+    } else if (block < model.resident_blocks) {
       run_block(model, w.blocks[block], at, mod, attention, b.h, stream, &layout);
     } else if (linear_2slot) {
       const int p_base = (block - model.resident_blocks) * 4;
@@ -500,6 +502,7 @@ void run_dit_blocks_eager(Model& model, const Request& request, int eval_idx, in
       run_block(model, local, at, mod, attention, b.h, stream, &layout);
     }
     if (control) controlnet::inject(model, request, block, at, mod, layout, stream);
+    // Progress: fire on skips.
     gpu::pace(stream);
     if (allow_block_progress && model.progress && model.progress->on_block &&
         (((block + 1) % 5 == 0) || block + 1 == block_count)) {
@@ -824,6 +827,17 @@ float diff_threshold_for_step(const Request& request, int step, bool for_output)
   const float sigma_next = request.sigmas[std::size_t(step + 1)];
   if (for_output && (step + 1 >= steps || sigma_next <= 0.f)) return -1.f;
   return std::clamp(sigma_next / request.sigmas.front(), 0.f, 1.f);
+}
+
+std::size_t guidance_vram_bytes(const GuidanceConfig& guidance, std::size_t floats) {
+  if (guidance.is_default()) return 0;
+  // Guidance scratch layout: saved cond, APG momentum, SLG out.
+  const std::size_t slot = round_up(floats * sizeof(float), std::size_t(256));
+  std::size_t bytes = round_up(guidance::k_scratch_bytes, std::size_t(256));
+  if (guidance.cfg_norm_strength > 0.f || guidance.has_slg()) bytes += slot;
+  if (guidance.mode == CfgMode::apg && guidance.apg_momentum != 0.f) bytes += slot;
+  if (guidance.has_slg()) bytes += slot;
+  return bytes;
 }
 
 Modulation assign_modulation(const Request& request, float sigma, float diff_threshold) {

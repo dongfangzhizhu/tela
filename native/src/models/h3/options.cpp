@@ -38,6 +38,7 @@ struct ParseState {
   engine::RepeatState seen;
   bool has_knots = false;
   bool has_refmods = false;
+  bool has_slg_scale = false;
   bool in_auto_preset = false;
 };
 
@@ -405,12 +406,14 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
         mask |= (std::uint64_t(1) << b);
       }
       options.pack.guidance.slg_block_mask = mask;
-      if (options.pack.guidance.slg_scale == 0.f) options.pack.guidance.slg_scale = 3.f;
+      // slg-blocks: default 3
+      if (!state.has_slg_scale) options.pack.guidance.slg_scale = 3.f;
     }
   } else if (key == "slg-scale") {
     const float s = number<float>(key, value, value);
     if (!(s >= 0.f && std::isfinite(s))) fail(key, value, "must be finite and >= 0");
     options.pack.guidance.slg_scale = s;
+    state.has_slg_scale = true;
   } else if (key == "slg-range") {
     const std::string low = ascii_lower(trim(value));
     const std::size_t sep = low.find("..");

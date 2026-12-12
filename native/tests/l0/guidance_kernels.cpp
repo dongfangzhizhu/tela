@@ -53,13 +53,20 @@ std::vector<double> oracle_tcfg(const std::vector<float>& x, const std::vector<f
     b = 1.0;
   }
   const double vnorm2 = a * a * uu + 2.0 * a * b * uc + b * b * cc;
-  const double proj = (a * uu + b * uc) / vnorm2;
+  // Mirror the kernel's degenerate fallback (v_norm2 <= 1e-24 -> coeffs {1, 0}) instead of dividing by zero, which
+  // is what a zero or fully collinear (u, c) pair produces.
+  double ka = 1.0, kb = 0.0;
+  if (vnorm2 > 1e-24) {
+    const double proj = (a * uu + b * uc) / vnorm2;
+    ka = proj * a;
+    kb = proj * b;
+  }
   std::vector<double> out(n);
   for (std::size_t i = 0; i < n; ++i) {
     const double xi = double(x[off + i]);
     const double u = xi - double(uncond[off + i]);
     const double c = xi - double(cond[off + i]);
-    out[i] = xi - proj * (a * u + b * c);
+    out[i] = xi - (ka * u + kb * c);
   }
   return out;
 }
@@ -127,13 +134,13 @@ int main() {
     {
       upload(d_c, h_c);
       upload(d_u, h_u);
-      guidance::cfg_zero_star(d_x, d_c, d_u, 3.5f, true, 0, 0, v_n, d_scr, stream);
+      guidance::cfg_zero_star(d_x, d_c, d_u, 3.5f, true, true, 0, v_n, d_scr, stream);
       const std::vector<float> z0 = download(d_c, v_n);
       check::require(std::all_of(z0.begin(), z0.end(), [](float v) { return v == 0.f; }),
-                     "cfg_zero_star init_zero zeros step 0");
+                     "cfg_zero_star init_zero zeros the first evaluation");
 
       upload(d_c, h_c);
-      guidance::cfg_zero_star(d_x, d_c, d_u, 3.5f, true, 1, 0, v_n, d_scr, stream);
+      guidance::cfg_zero_star(d_x, d_c, d_u, 3.5f, true, false, 0, v_n, d_scr, stream);
       const std::vector<float> got = download(d_c, v_n);
       double dot = 0.0, den = 0.0;
       for (std::size_t i = 0; i < v_n; ++i) {
@@ -238,9 +245,56 @@ int main() {
       guidance::Workspace ws{d_scr, d_mom, false};
       upload(d_c, h_c);
       upload(d_u, h_u);
-      guidance::apply_cfg_pipeline(cfg, d_x, d_c, d_u, d_saved, 3.0f, 1, streams, ws, stream);
+      guidance::apply_cfg_pipeline(cfg, d_x, d_c, d_u, d_saved, 3.0f, false, streams, ws, stream);
       const std::vector<float> got = download(d_c, tot);
       for (float v : got) check::require(std::isfinite(v), "composed guidance pipeline produces finite values");
+    }
+
+    // Degenerate geometry: zero and fully collinear (u, c) pairs, partial warps (n = 1, 7, 31, 33, 1025), a
+    // zero-norm token in cfg_norm, and apg with norm_threshold == 0 must all stay finite and match the oracle.
+    {
+      for (const std::size_t n : {std::size_t(1), std::size_t(7), std::size_t(31), std::size_t(33), std::size_t(1025)}) {
+        std::vector<float> x(n), c(n), u(n);
+        for (std::size_t i = 0; i < n; ++i) {
+          x[i] = 0.5f + 0.01f * float(i % 5);
+          c[i] = x[i] - 0.25f;  // u and c collinear: identical directions
+          u[i] = x[i] - 0.5f;
+        }
+        const std::vector<float> zero(n, 0.f);
+        const std::size_t bytes = n * sizeof(float);
+        CUDA_CHECK(cudaMemcpyAsync(d_x, x.data(), bytes, cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_c, c.data(), bytes, cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_u, u.data(), bytes, cudaMemcpyHostToDevice, stream));
+        guidance::tcfg_pre(d_x, d_c, d_u, 0, n, d_scr, stream);
+        const std::vector<float> got = download(d_u, n);
+        const std::vector<double> ref = oracle_tcfg(x, c, u, 0, n);
+        check::require(max_abs_diff(got, ref) < 1e-5, "tcfg collinear pair matches oracle at n=" + std::to_string(n));
+
+        CUDA_CHECK(cudaMemcpyAsync(d_c, zero.data(), bytes, cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_u, zero.data(), bytes, cudaMemcpyHostToDevice, stream));
+        guidance::cfg_zero_star(d_x, d_c, d_u, 3.0f, false, false, 0, n, d_scr, stream);
+        for (float v : download(d_c, n))
+          check::require(std::isfinite(v), "cfg_zero_star stays finite on an all-zero pair at n=" + std::to_string(n));
+
+        CUDA_CHECK(cudaMemcpyAsync(d_c, c.data(), bytes, cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_u, u.data(), bytes, cudaMemcpyHostToDevice, stream));
+        guidance::apg_combine(d_c, d_u, 3.0f, 0.5f, 0.f, 0.f, nullptr, false, 0, n, d_scr, stream);
+        for (float v : download(d_c, n))
+          check::require(std::isfinite(v), "apg with norm_threshold 0 stays finite at n=" + std::to_string(n));
+
+        CUDA_CHECK(cudaMemcpyAsync(d_c, c.data(), bytes, cudaMemcpyHostToDevice, stream));
+        guidance::slg_combine(d_c, d_u, d_saved, 3.f, 0.5f, 0, n, d_scr, stream);
+        for (float v : download(d_saved, n))
+          check::require(std::isfinite(v), "slg_combine stays finite at n=" + std::to_string(n));
+      }
+
+      // cfg_norm on a constant (zero-variance) tensor must not divide by a zero norm.
+      constexpr std::size_t n = std::size_t(v_ch) * v_sp;
+      const std::vector<float> flat(n, 0.75f);
+      CUDA_CHECK(cudaMemcpyAsync(d_c, flat.data(), n * sizeof(float), cudaMemcpyHostToDevice, stream));
+      guidance::cfg_norm(d_c, d_saved, 1.f, false, 0, v_ch, v_sp, stream);
+      for (float v : download(d_saved, n))
+        check::require(std::isfinite(v), "cfg_norm stays finite on a zero-norm token");
     }
   });
 }

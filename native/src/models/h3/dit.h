@@ -152,6 +152,9 @@ struct Weights {
   std::size_t branch_non_block_bytes = 0;
 };
 
+// qkv_stats layout: 0 cond, 1 uncond, 2 SLG.
+inline constexpr int k_qkv_branches = 3;
+
 struct Latents {
   float* noise = nullptr;
   float* clean = nullptr;
@@ -203,7 +206,7 @@ struct Buffers {
   int qkv_cfg_branch = 0;
   float* qkv_stats = nullptr;
   float* qkv_v_peak_next = nullptr;
-  std::array<bool, (block_count + max_control_blocks) * 2> qkv_stats_valid{};
+  std::array<bool, (block_count + max_control_blocks) * k_qkv_branches> qkv_stats_valid{};
   float* step_curve = nullptr;
   norm::Range* step_ranges = nullptr;
   int step_ranges_cap = 0;
@@ -310,9 +313,12 @@ struct FitEstimate {
   std::size_t peak_bytes = 0;
 };
 
+std::size_t guidance_vram_bytes(const GuidanceConfig& guidance, std::size_t floats);
+
 FitEstimate estimate_fit(const Model& model, int rows, int text, int ref_rows, int max_sparse_rows,
                          std::size_t floats, int steps, const plan::Settings& attention,
-                         bool has_cfg = false, bool has_dwd = false, bool has_control = false);
+                         bool has_cfg = false, bool has_dwd = false, bool has_control = false,
+                         std::size_t guidance_bytes = 0);
 
 void prepare(Model& model, const Request& request, const plan::Settings& attention, std::size_t stage_bytes,
              cudaStream_t stream = nullptr);

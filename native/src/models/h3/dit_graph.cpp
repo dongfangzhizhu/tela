@@ -166,7 +166,7 @@ struct StagingGuard {
 
 bool all_qkv_stats_valid(const Buffers& b) {
   for (int blk = 0; blk < block_count; ++blk)
-    if (!b.qkv_stats_valid[blk * 2 + b.qkv_cfg_branch]) return false;
+    if (!b.qkv_stats_valid[blk * k_qkv_branches + b.qkv_cfg_branch]) return false;
   return true;
 }
 
