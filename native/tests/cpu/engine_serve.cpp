@@ -1106,6 +1106,57 @@ void test_extend_media_modifiers() {
           "HTTP resolve_media materializes the video upload and reattaches --extend modifiers");
 }
 
+void test_structured_refs_inpaint_and_refmods() {
+  const check::ScratchDir td("serve_parity_137");
+  const fs::path rm_dir = td.dir / "refmods";
+  fs::create_directories(rm_dir);
+  write_bytes(rm_dir / "hero.safetensors", "stub-refmod-bytes");
+
+  cli::RenderSpec captured{};
+  cli::RenderBackend backend;
+  backend.models_dir = td.dir;
+  backend.default_model = "h3-test";
+  backend.vram_mb = [] { return std::pair<std::uint64_t, std::uint64_t>{20000, 24000}; };
+  backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn&) -> cli::RenderResult {
+    captured = spec;
+    write_bytes(spec.out, "stub-png-bytes");
+    return cli::RenderResult{spec.out, 1.0, 0.5, 0.1, 0.0, 0.0, 0.2, 0.1, 0.1, false, 1, 16, 16, 0, 0};
+  };
+
+  cli::HttpServer server(std::move(backend), "127.0.0.1", 0, 16);
+  server.start();
+  server.set_ready(true);
+  httplib::Client cli_http("127.0.0.1", server.port());
+
+  const auto rm_res = cli_http.Get("/v1/refmods");
+  require(rm_res && rm_res->status == 200, "GET /v1/refmods returns 200");
+  const auto rm_json = nlohmann::json::parse(rm_res->body);
+  require(rm_json["object"] == "list" && rm_json["data"].size() == 1 && rm_json["data"][0]["id"] == "hero",
+          "GET /v1/refmods lists refmods/*.safetensors");
+
+  const std::string png_b64 = "data:image/png;base64," + cli::base64::encode("stub-png-bytes");
+  const nlohmann::json body = {
+      {"prompt", "edit test"},
+      {"size", "512x512"},
+      {"canvas", png_b64},
+      {"refs", nlohmann::json::array({{{"data", png_b64}, {"size", "1mp"}, {"prompt_only", true}, {"window", "0..1"}}})},
+      {"inpaint_mask", png_b64},
+      {"mask_invert", true},
+      {"mask_grow", 6},
+      {"mask_feather", 4},
+  };
+  const auto edit_res = cli_http.Post("/v1/images/edits", body.dump(), "application/json");
+  require(edit_res && edit_res->status == 200,
+          "POST /v1/images/edits with structured refs & inpaint_mask succeeds: " + (edit_res ? edit_res->body : "null"));
+  require(!captured.refs.empty() && captured.refs[0].find(":1mp:w0-1:prompt") != std::string::npos,
+          "structured ref object attaches :size:w<range>:prompt suffixes");
+  const auto mask_it = std::find_if(captured.options.begin(), captured.options.end(), [](const std::string& o) {
+    return o.starts_with("mask=") && o.find(":invert:grow=6:feather=4") != std::string::npos;
+  });
+  require(mask_it != captured.options.end(), "inpaint_mask + mask_invert/grow/feather formats mask option cleanly");
+  server.stop();
+}
+
 }
 
 int main() {
@@ -1121,5 +1172,6 @@ int main() {
     test_prod_lifecycle_and_tsan_concurrency();
     test_video_job_failure_logging();
     test_controlnet_http_preflight();
+    test_structured_refs_inpaint_and_refmods();
   });
 }
