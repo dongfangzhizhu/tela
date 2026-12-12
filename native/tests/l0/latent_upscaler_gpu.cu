@@ -8,6 +8,7 @@
 #include "kernels/conv/conv3d_bf16.h"
 #include "kernels/norm/norm.h"
 #include "models/common/sampler.h"
+#include "plan/cache.h"
 #include "models/h3/config.h"
 #include "models/h3/kernels/latent_upscaler_kernels.h"
 #include "models/h3/latent_upscaler.h"
@@ -563,15 +564,87 @@ void test_locked_latent_audio_mask_roundtrip(cudaStream_t stream) {
   }
 }
 
+void test_mask_input_audio_aug_and_dense_reblock(cudaStream_t stream) {
+  constexpr std::size_t k_v = 128, k_a = 128, k_tot = k_v + k_a;
+  std::vector<float> x(k_tot), noise(k_tot), clean(k_tot), mask(k_tot);
+  for (std::size_t i = 0; i < k_tot; ++i) {
+    x[i] = 0.25f * float(int(i % 13) - 6);
+    noise[i] = -0.5f + 0.1f * float(i % 11);
+    clean[i] = 0.3f * float(int(i % 7) - 3);
+    mask[i] = (i % 2 == 0) ? 0.f : 1.f;
+  }
+  Arena arena;
+  arena.resize(16 * 1024);
+  Bump bm = Bump::over(arena.at(0), arena.capacity());
+  auto* d_x = bm.alloc<float>(k_tot, 256);
+  auto* d_n = bm.alloc<float>(k_tot, 256);
+  auto* d_c = bm.alloc<float>(k_tot, 256);
+  auto* d_m = bm.alloc<float>(k_tot, 256);
+  auto* d_out = bm.alloc<float>(k_tot, 256);
+  CUDA_CHECK(cudaMemcpyAsync(d_x, x.data(), k_tot * 4, cudaMemcpyHostToDevice, stream));
+  CUDA_CHECK(cudaMemcpyAsync(d_n, noise.data(), k_tot * 4, cudaMemcpyHostToDevice, stream));
+  CUDA_CHECK(cudaMemcpyAsync(d_c, clean.data(), k_tot * 4, cudaMemcpyHostToDevice, stream));
+  CUDA_CHECK(cudaMemcpyAsync(d_m, mask.data(), k_tot * 4, cudaMemcpyHostToDevice, stream));
+
+  constexpr float k_v_aug = 0.95f, k_a_aug = 0.85f, k_af = 0.7f;
+  model::steps::mask_input(d_x, d_n, d_c, d_m, d_out, k_v, k_tot, k_v_aug, k_af, stream, -1.f, k_a_aug);
+  std::vector<float> got(k_tot);
+  CUDA_CHECK(cudaMemcpyAsync(got.data(), d_out, k_tot * 4, cudaMemcpyDeviceToHost, stream));
+  gpu::sync_download(stream);
+
+  for (std::size_t i = 0; i < k_tot; ++i) {
+    float want = x[i];
+    if (mask[i] == 0.f) {
+      if (i < k_v) want = k_v_aug * clean[i] + (1.f - k_v_aug) * noise[i];
+      else want = k_a_aug * (clean[i] * k_af) + (1.f - k_a_aug) * noise[i];
+    }
+    require(std::abs(got[i] - want) < 1e-6f, "mask_input audio_aug mismatch");
+  }
+
+  plan::ReblockCache full_rb, masked_rb;
+  constexpr int k_blocks = 6, k_sparse = 16384, k_heads = 4;
+  full_rb.prepare(k_blocks, k_sparse, k_heads, true, 0ULL);
+  masked_rb.prepare(k_blocks, k_sparse, k_heads, true, (1ULL << 0) | (1ULL << 1));
+  require(masked_rb.active_slots() == 4, "masked ReblockCache keeps only unmasked blocks");
+  require(masked_rb.host_bytes() < full_rb.host_bytes(), "masked ReblockCache reduces host pinned RAM");
+
+  Arena perm_arena;
+  perm_arena.resize(1024 * 1024);
+  Bump pbm = Bump::over(perm_arena.at(0), perm_arena.capacity());
+  const std::size_t count = std::size_t(k_heads) * k_sparse;
+  auto* d_src = pbm.alloc<std::int32_t>(count, 256);
+  auto* d_dst = pbm.alloc<std::int32_t>(count, 256);
+  std::vector<std::int32_t> h_src(count), h_dst(count);
+  for (int b = 2; b < k_blocks; ++b) {
+    for (std::size_t i = 0; i < count; ++i) h_src[i] = int(b * 10000 + int(i));
+    CUDA_CHECK(cudaMemcpyAsync(d_src, h_src.data(), count * 4, cudaMemcpyHostToDevice, stream));
+    masked_rb.store_async(b, 0, d_src, stream);
+    masked_rb.wait_d2h(stream);
+  }
+  require(!masked_rb.can_reuse(0, 1, k_sparse, k_heads) && !masked_rb.can_reuse(1, 1, k_sparse, k_heads),
+          "dense blocks 0..1 never report reusable");
+  require(masked_rb.has_any_reusable(1, k_sparse, k_heads), "unmasked blocks report reusable");
+  for (int b = 2; b < k_blocks; ++b) {
+    require(masked_rb.can_reuse(b, 1, k_sparse, k_heads), "unmasked block reusable at step 1");
+    masked_rb.load_async(b, 1, d_dst, stream);
+    CUDA_CHECK(cudaMemcpyAsync(h_dst.data(), d_dst, count * 4, cudaMemcpyDeviceToHost, stream));
+    gpu::sync_download(stream);
+    for (std::size_t i = 0; i < count; ++i)
+      require(h_dst[i] == int(b * 10000 + int(i)), "masked ReblockCache roundtrip mismatch");
+  }
+}
+
 }
 
 int main() {
-  gpu::Stream stream = gpu::Stream::create(true);
-  test_conv3d_symmetric_tail_pad(stream);
-  test_gn_wide_dynamic_range_chan_fp64(stream);
-  test_five_leaves_and_non_monotonic_resize(stream);
-  test_e2e_mini_upscaler_and_streaming_exactness(stream);
-  test_ring_cancel_raii_unwind(stream);
-  test_locked_latent_audio_mask_roundtrip(stream);
-  return 0;
+  return check::run("h3_latent_upscaler", [] {
+    gpu::Stream stream = gpu::Stream::create(true);
+    test_conv3d_symmetric_tail_pad(stream);
+    test_gn_wide_dynamic_range_chan_fp64(stream);
+    test_five_leaves_and_non_monotonic_resize(stream);
+    test_e2e_mini_upscaler_and_streaming_exactness(stream);
+    test_ring_cancel_raii_unwind(stream);
+    test_locked_latent_audio_mask_roundtrip(stream);
+    test_mask_input_audio_aug_and_dense_reblock(stream);
+  });
 }
