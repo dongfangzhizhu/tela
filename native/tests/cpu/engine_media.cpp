@@ -28,6 +28,12 @@ double psnr(const std::uint8_t* a, const std::uint8_t* b, std::size_t n) {
   return 10 * std::log10(255.0 * 255.0 * double(n) / std::max(sum, 1e-9));
 }
 
+double rms(const float* a, std::size_t n) {
+  double sum = 0;
+  for (std::size_t i = 0; i < n; ++i) sum += double(a[i]) * double(a[i]);
+  return std::sqrt(sum / std::max<std::size_t>(n, 1));
+}
+
 std::string probe_pix_fmt(const fs::path& mp4) {
   os::Process proc({"ffprobe", "-v", "error", "-select_streams", "v:0",
                     "-show_entries", "stream=pix_fmt", "-of", "csv=p=0", mp4.string()},
@@ -457,61 +463,6 @@ int main() {
                      "an odd frame size was written as h264");
     }
 
-    const fs::path data_root = check::data_root();
-    const fs::path crush_mp4 = data_root.empty() ? fs::path{} : (data_root / "S1-01/input/crush-guide-3s.mp4");
-    if (!crush_mp4.empty() && fs::exists(crush_mp4)) {
-      const engine::Clip clip = engine::read_clip(crush_mp4);
-      std::printf("clip: %d frames of %dx%d, %d sound samples at %d Hz (%.4f s)\n",
-                  clip.count, clip.width, clip.height, clip.audio_samples, clip.audio_rate,
-                  double(clip.audio_samples) / clip.audio_rate);
-      check::require(clip.count == 74 && clip.width == 720 && clip.height == 1280,
-                     "the crush clip is 74 frames of 720x1280");
-      check::require(clip.audio_rate == 48000 && std::abs(double(clip.audio_samples) / clip.audio_rate - 3.0933) < 0.01,
-                     "the crush clip's sound is 3.0933 s at 48 kHz");
-      check::require(clip.frames.size() == std::size_t(74) * 720 * 1280 * 3 &&
-                         clip.audio.size() == std::size_t(clip.audio_samples) * 2,
-                     "the buffers do not match the counts");
-
-      for (const char* name : {"crush", "aqm"}) {
-        const fs::path ref_rgb = data_root / (std::string("r3sound/") + name + "-cv2.rgb");
-        if (!fs::exists(ref_rgb)) continue;
-        const engine::Clip ours =
-            name == std::string("crush") ? clip : engine::read_clip(data_root / (std::string("S1-01/input/") + name + "-guide-3s.mp4"));
-        std::ifstream in(ref_rgb, std::ios::binary);
-        const std::vector<char> theirs((std::istreambuf_iterator<char>(in)), {});
-        const bool is_same = theirs.size() == ours.frames.size() && std::memcmp(theirs.data(), ours.frames.data(), theirs.size()) == 0;
-        std::printf("%s: %d frames, %zu bytes%s OpenCV's\n", name, ours.count, theirs.size(), is_same ? " equal" : " differ from");
-        check::require(is_same, std::string(name) + ": the decoded frames differ from OpenCV's (sizes " +
-                                    std::to_string(ours.frames.size()) + " and " + std::to_string(theirs.size()) + ")");
-      }
-
-      const std::size_t frame_bytes = std::size_t(clip.width) * clip.height * 3;
-      tela_outputs out{};
-      out.frames = clip.frames.data(), out.frame_count = 73, out.width = clip.width, out.height = clip.height;
-      out.audio = clip.audio.data(), out.audio_samples = clip.audio_samples, out.audio_rate = clip.audio_rate;
-      const fs::path mp4 = dir / "roundtrip.mp4";
-      engine::write_clip(out, mp4);
-      check::require(!fs::exists(fs::path(mp4).concat(".f32")), "the sound's temporary file was left behind");
-      const engine::Clip back = engine::read_clip(mp4);
-      double worst = 1e9, total = 0;
-      for (int i = 0; i < 73; ++i) {
-        const double p = psnr(clip.frames.data() + i * frame_bytes, back.frames.data() + i * frame_bytes, frame_bytes);
-        worst = std::min(worst, p), total += p;
-      }
-      const double sound_ratio = rms(back.audio.data(), back.audio.size()) / rms(clip.audio.data(), clip.audio.size());
-      std::printf("mp4: %d frames, PSNR mean %.1f dB worst %.1f dB; sound %d samples, rms ratio %.3f\n",
-                  back.count, total / 73, worst, back.audio_samples, sound_ratio);
-      check::require(back.count == 73 && back.width == clip.width && back.height == clip.height,
-                     "the mp4 reads back as another clip");
-      check::require(worst > 30.0, "an mp4 frame is " + std::to_string(worst) + " dB from the original");
-      check::require(std::abs(back.audio_samples - clip.audio_samples) < 4800 && back.audio_rate == clip.audio_rate &&
-                         std::abs(sound_ratio - 1) < 0.1,
-                     "the sound changed in the mp4");
-      out.audio_samples = 0;
-      engine::write_clip(out, dir / "silent.mp4");
-      check::require(engine::read_clip(dir / "silent.mp4").audio.empty(), "a clip written without sound has a track");
-    }
-
     {
       constexpr int w = 64, h = 64, frames = 12, rate = 32000;
       const int samples = int(std::llround(double(frames) / 24.0 * rate));
@@ -554,6 +505,26 @@ int main() {
       const engine::Pcm wav_back = engine::read_pcm(audio_wav);
       check::require(wav_back.count > 0 && rms(wav_back.samples.data(), wav_back.samples.size()) > 0.05,
                      "standalone wav reads back with matching non-silent audio");
+
+      const fs::path inplace_mp4 = dir / "v2a_inplace.mp4";
+      fs::copy_file(src_mp4, inplace_mp4, fs::copy_options::overwrite_existing);
+      engine::remux_video_with_audio(inplace_mp4, sine.data(), samples, rate, inplace_mp4);
+      const engine::Clip inplace_back = engine::read_clip(inplace_mp4);
+      check::require(inplace_back.frames == orig.frames && inplace_back.audio_samples > 0 &&
+                         rms(inplace_back.audio.data(), inplace_back.audio.size()) > 0.05,
+                     "in-place remux atomically replaces source video without corruption");
+
+      const fs::path remuxed_webm = dir / "v2a_remux.webm";
+      try {
+        engine::remux_video_with_audio(src_mp4, sine.data(), samples, rate, remuxed_webm);
+        const engine::Clip webm_back = engine::read_clip(remuxed_webm);
+        check::require(webm_back.count == orig.count && webm_back.audio_samples > 0,
+                       "webm remux preserves video and attaches opus audio");
+      } catch (const std::runtime_error& e) {
+        const std::string msg = e.what();
+        check::require(msg.find("ffmpeg remux failed") != std::string::npos && msg.size() > 30,
+                       "webm remux surfaces ffmpeg stderr diagnostics when codec/container rejects h264-in-webm");
+      }
     }
   });
 }

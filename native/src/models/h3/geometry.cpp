@@ -176,6 +176,9 @@ void resolve_render_audio(tela_inputs& eff, PackSettings& pack, bool has_explici
       pack.audio_mode = AudioMode::locked_latent;
     return;
   }
+  if (pack.is_lock_video && !has_explicit_audio_mode && !pack.has_audio_window()) {
+    pack.audio_mode = AudioMode::generate;
+  }
   const bool usable_canvas_audio =
       canvas_frames > 1 && raw_guides.empty() && !has_external_audio && pack.audio_mode == AudioMode::forced &&
       canvas.audio_samples > 0 && canvas.audio_rate > 0 &&

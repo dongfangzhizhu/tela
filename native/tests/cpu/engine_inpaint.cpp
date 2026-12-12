@@ -585,6 +585,22 @@ void test_pack_and_modulation_invariants() {
                      "make_window_request sizes text, cond_video, and layout rows to max across all windows");
     }
   }
+  {
+    const std::vector<std::string_view> default_v2a = {"canvas=clip.mp4", "lock-video=on"};
+    model::Options o = model::parse(default_v2a);
+    check::require(o.pack.is_lock_video && !o.has_explicit_audio_mode,
+                   "default --canvas <v> --lock-video leaves has_explicit_audio_mode false");
+    engine::inpaint::CanvasMedia cm;
+    cm.audio_samples = 32000;
+    cm.audio_rate = 32000;
+    cm.audio.assign(std::size_t(cm.audio_samples) * 2, 0.1f);
+    std::vector<float> buf;
+    tela_inputs eff{};
+    eff.frames = 22;
+    engine::resolve_render_audio(eff, o.pack, o.has_explicit_audio_mode, buf, cm, 22);
+    check::require(o.pack.audio_mode == engine::AudioMode::generate,
+                   "resolve_render_audio defaults --lock-video to AudioMode::generate even when canvas has audio");
+  }
 }
 
 }

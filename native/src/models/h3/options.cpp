@@ -723,7 +723,8 @@ Options parse(std::span<const std::string_view> pairs, Options options) {
 
 const char* apply_head_defaults(Options& options, const StepHead& head, bool has_audio) {
   options.pack.is_image_model = !has_audio;
-  if (!has_audio && !options.has_explicit_audio_mode) options.pack.audio_mode = engine::AudioMode::none;
+  if (!has_audio && !options.has_explicit_audio_mode && !options.pack.is_lock_video)
+    options.pack.audio_mode = engine::AudioMode::none;
   if (head.kind == HeadKind::plain) return nullptr;
   if (!options.has_explicit_sampler) {
     options.pack.sampler = Sampler::euler;

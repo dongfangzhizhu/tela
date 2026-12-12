@@ -98,6 +98,15 @@ void check_canvas_options(const model::Options& opts) {
       throw engine::ValidationError("v2a: --lock-video requires --canvas <video> (or --v2a <video>)", "lock-video");
     if (engine::inpaint::is_image_path(opts.canvas))
       throw engine::ValidationError("v2a: --lock-video requires a video --canvas, not a still image", "lock-video");
+    if (is_latent_canvas_path(opts.canvas))
+      throw engine::ValidationError("v2a: --lock-video requires a video --canvas, not a latent .safetensors",
+                                    "lock-video");
+    if (!opts.dwd_adapter.empty())
+      throw engine::ValidationError("v2a: --lock-video cannot be combined with --dwd-adapter", "lock-video");
+    if (opts.latent_upscaler.active())
+      throw engine::ValidationError("v2a: --lock-video cannot be combined with --latent-upscaler", "lock-video");
+    if (opts.upscaler.has_value())
+      throw engine::ValidationError("v2a: --lock-video cannot be combined with --upscaler", "lock-video");
     if (!opts.mask.empty())
       throw engine::ValidationError("v2a: --lock-video cannot be combined with --mask", "lock-video");
     if (opts.pack.is_facefix)
@@ -106,7 +115,8 @@ void check_canvas_options(const model::Options& opts) {
       throw engine::ValidationError("v2a: --lock-video cannot be combined with --denoise < 1.0", "lock-video");
     if (opts.pack.audio_mode == engine::AudioMode::none)
       throw engine::ValidationError("v2a: --lock-video cannot be combined with --audio none", "lock-video");
-    if (opts.pack.audio_mode == engine::AudioMode::forced && !opts.pack.has_audio_window())
+    if (opts.has_explicit_audio_mode && opts.pack.audio_mode == engine::AudioMode::forced &&
+        !opts.pack.has_audio_window())
       throw engine::ValidationError(
           "v2a: --lock-video cannot be combined with full --audio forced; use --audio generate or --audio <path>:START-END",
           "lock-video");
@@ -137,12 +147,9 @@ void check_canvas_options(const model::Options& opts) {
 
 void prepare_canvas(const model::Options& opts, const engine::PackSettings& pack, tela_inputs& eff, CanvasState& canvas,
                     engine::inpaint::CanvasMedia& cm) {
-  if (opts.canvas.empty()) {
-    check_canvas_options(opts);
-    return;
-  }
+  check_canvas_options(opts);
+  if (opts.canvas.empty()) return;
   if (is_latent_canvas_path(opts.canvas)) {
-    check_canvas_options(opts);
     CanvasState next = read_latent_canvas(opts, eff);
     log("inpaint", std::format("mode=canvas_latent shape={}x{}x{}x{} size={}x{} frames={} denoise={:.2f}",
                                model::latent_channels, next.encoded.t, next.encoded.h, next.encoded.w,

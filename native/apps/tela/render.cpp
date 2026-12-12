@@ -676,6 +676,9 @@ void run_clips(const RenderCli& cli) {
   const bool is_upscaler = pre_target.standalone_upscaler || (pre_probed && pre_probed->spec.is_upscaler);
   const bool image_only_model = pre_probed && !pre_probed->spec.supports_video;
   const bool upscaler_image_in = is_upscaler && cli.refs.guides.empty() && !is_batch && !cli.refs.sheets.empty();
+  if (is_image_out && !v2a_source_video(cli.spec.options).empty())
+    throw std::runtime_error("v2a: --lock-video / --v2a cannot write to image output " +
+                             parse::utf8_from_path(cli.output));
   if (is_image_out && (!cli.refs.guides.empty() || is_batch))
     throw std::runtime_error("video --ref/--guide requires --frames >= 5 (image output " + cli.output.string() +
                              " is not allowed; use an .mp4 output)");
@@ -833,6 +836,8 @@ void run_shots(const RenderCli& cli) {
     throw std::runtime_error("--shots cannot be combined with --" + lkey);
   if (is_decode_disabled(cli.spec.options))
     throw std::runtime_error("--shots cannot be combined with --decode=off");
+  if (!v2a_source_video(cli.spec.options).empty())
+    throw std::runtime_error("--shots cannot be combined with --lock-video / --v2a");
   engine::require_media_tool("ffmpeg", "--shots");
   check_refs_exist(cli.refs);
   validate_local_media_inputs(cli.spec);

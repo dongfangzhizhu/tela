@@ -496,7 +496,8 @@ struct StepCacheRunner {
   void snapshot(const Buffers& b, cudaStream_t stream) {
     if (!active) return;
     if (have_prev) {
-      plan::rel_l1_accum_gpu(b.denoised, prev_dev, video_floats, sums_dev, stream);
+      if (!(video_locked && cache_audio))
+        plan::rel_l1_accum_gpu(b.denoised, prev_dev, video_floats, sums_dev, stream);
       if (cache_audio)
         plan::rel_l1_accum_gpu(b.denoised + video_floats, prev_dev + video_floats, audio_floats, sums_dev + 2, stream);
       CUDA_CHECK(cudaMemcpyAsync(h_sums, sums_dev, (cache_audio ? 4 : 2) * sizeof(double), cudaMemcpyDeviceToHost, stream));
@@ -1047,6 +1048,7 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
   if (has_dwd && has_cfg)
     throw std::runtime_error("dwd_adapter: --dwd-adapter does not support CFG (--cfg > 1.0); use --cfg 1.0 or omit --dwd-adapter");
   Buffers& b = model.buffers;
+  b.video_locked = detail::is_video_locked(request);
   const int steps = int(request.sigmas.size()) - 1;
   const bool early_stop = request.stop_after_step > 0;
   if (early_stop && request.stop_after_step >= steps)

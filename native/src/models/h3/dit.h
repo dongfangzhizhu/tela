@@ -211,6 +211,7 @@ struct Buffers {
   std::int32_t* video_head_t = nullptr;
   int video_head_stride = 0;
   bool use_step_staging = false;
+  bool video_locked = false;
   float* control_latent = nullptr;
   __nv_bfloat16* control_c = nullptr;
 };

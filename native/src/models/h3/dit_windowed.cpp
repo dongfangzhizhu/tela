@@ -1208,6 +1208,7 @@ Result render_windowed(Model& model, const Request& base, std::span<const Contex
     throw std::runtime_error("sampler: render_windowed does not support --dwd-adapter; disable --dwd-adapter or pass --window-frames 0");
   if (base.stop_after_step > 0)
     throw std::runtime_error("sampler: render_windowed does not support --stop-after-step; pass --window-frames 0");
+  model.buffers.video_locked = detail::is_video_locked(base);
   const int steps = int(base.sigmas.size()) - 1;
   if (steps < 1) throw std::runtime_error("sampler: render_windowed needs at least 2 sigmas");
 

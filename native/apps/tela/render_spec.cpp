@@ -805,6 +805,8 @@ void apply_spec_field(RenderSpec& spec, std::string_view raw_key, std::string_vi
     return;
   }
   if (key == "v2a") {
+    if (!find_known_option("lock-video", family) || !find_known_option("canvas", family))
+      throw BadRequest("unknown option 'v2a'", param, 400, "unknown_parameter");
     if (value.empty()) throw BadRequest("'v2a' must not be empty", param);
     if (has_option_key(spec.options, "canvas"))
       throw BadRequest("--v2a cannot be combined with explicit --canvas", param);
