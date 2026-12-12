@@ -1232,6 +1232,9 @@ int main() {
         };
         require(has_def("visual-cond-noise-aug") && has_def("audio-cond-noise-aug") && has_def("spark-dense-layers"),
                 "H3 option_defs expose visual/audio-cond-noise-aug and spark-dense-layers");
+        require(has_def("visual-aug") && has_def("audio-aug"),
+                "H3 option_defs must also register the visual-aug/audio-aug aliases, otherwise find_known_option "
+                "rejects the documented --visual-aug/--audio-aug flags on both the CLI and the HTTP surface");
         for (const char* bad_opt : {"visual-cond-noise-aug=-0.1", "visual-cond-noise-aug=1.1",
                                     "audio-cond-noise-aug=-0.01", "audio-cond-noise-aug=1.5"}) {
           const std::vector<std::string_view> one = {bad_opt};

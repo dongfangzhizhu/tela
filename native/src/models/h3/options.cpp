@@ -465,6 +465,8 @@ std::span<const engine::OptionDef> option_defs() noexcept {
       {"keyframe-until", K::number, H::allow},
       {"visual-cond-noise-aug", K::number, H::allow},
       {"audio-cond-noise-aug", K::number, H::allow},
+      {"visual-aug", K::number, H::allow},
+      {"audio-aug", K::number, H::allow},
       {"canvas", K::media_input, H::upload_only, R::edit_canvas},
       {"mask", K::media_input, H::upload_only, R::edit_mask},
       {"denoise", K::number, H::allow},
