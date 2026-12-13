@@ -319,6 +319,8 @@ std::span<const Pos3> StreamingPlan::entry_position_ids(CacheKey key) const {
         return full;
       }
       break;
+    case CacheKeyKind::noisy:
+      break;
   }
   throw std::runtime_error("realita: unknown cache entry");
 }

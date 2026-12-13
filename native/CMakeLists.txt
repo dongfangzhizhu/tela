@@ -404,6 +404,7 @@ add_library(tela_realita STATIC
   src/models/realita/scheduler.cpp
   src/models/realita/kv_cache.cpp
   src/models/realita/streaming_vae.cpp
+  src/models/realita/dit_streaming.cpp
   src/models/realita/options.cpp
   src/models/realita/pipeline.cpp
   src/models/realita/kernels/rope_kv.cu
@@ -761,4 +762,5 @@ if(TELA_TESTS)
   tela_add_test(l1 vae_blend_per_batch tests/l1/vae_blend_per_batch.cu tela_h3_video_vae)
   tela_add_test(l1 wan_vae_parity tests/l1/wan_vae_parity.cpp tela_wan_vae)
   tela_add_test(l1 h3_latent_upscaler_parity tests/l1/latent_upscaler_parity.cpp tela_h3_latent_upscaler)
+  tela_add_test(l1 realita_dit_smoke tests/l1/realita_dit_smoke.cpp tela_realita)
 endif()

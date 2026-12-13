@@ -105,6 +105,16 @@ apply_rope_2x2_kernel(const __nv_bfloat16* __restrict__ x_in, const __nv_bfloat1
   x_out[base + 1] = __float2bfloat16(fmaf(x0, m2, x1 * m3));
 }
 
+__global__ void __launch_bounds__(k_block)
+bf16_to_f32_add_bias_kernel(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ bias, int rows,
+                            int cols, float* __restrict__ out) {
+  const std::size_t idx = std::size_t(blockIdx.x) * k_block + threadIdx.x;
+  const std::size_t total = std::size_t(rows) * cols;
+  if (idx >= total) return;
+  const float v = __bfloat162float(x[idx]);
+  out[idx] = bias ? (v + __bfloat162float(bias[idx % cols])) : v;
+}
+
 }
 
 void qkv_qknorm_split(const __nv_bfloat16* qkv, const __nv_bfloat16* q_norm, const __nv_bfloat16* k_norm, float eps,
@@ -126,6 +136,16 @@ void apply_rope_2x2(const __nv_bfloat16* x_in, const __nv_bfloat16* rope, int ro
   }
   const std::size_t total_pairs = std::size_t(rows) * heads * (k_head_dim / 2);
   apply_rope_2x2_kernel<<<blocks_for(total_pairs, k_block), k_block, 0, stream>>>(x_in, rope, rows, heads, x_out);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void bf16_to_f32_add_bias(const __nv_bfloat16* x, const __nv_bfloat16* bias, int rows, int cols, float* out,
+                          cudaStream_t stream) {
+  if (!x || !out || rows <= 0 || cols <= 0) {
+    throw std::runtime_error("realita: invalid arguments to bf16_to_f32_add_bias");
+  }
+  const std::size_t total = std::size_t(rows) * cols;
+  bf16_to_f32_add_bias_kernel<<<blocks_for(total, k_block), k_block, 0, stream>>>(x, bias, rows, cols, out);
   CUDA_CHECK(cudaGetLastError());
 }
 

@@ -16,6 +16,7 @@ enum class CacheKeyKind : std::uint8_t {
   prompt,
   chunk,
   audio_chunk,
+  noisy,
 };
 
 struct CacheKey {
@@ -41,6 +42,7 @@ inline constexpr CacheKey k_reference_key{CacheKeyKind::reference, -1};
 inline constexpr CacheKey prompt_key(int index) noexcept { return {CacheKeyKind::prompt, index}; }
 inline constexpr CacheKey chunk_key(int index) noexcept { return {CacheKeyKind::chunk, index}; }
 inline constexpr CacheKey audio_chunk_key(int index) noexcept { return {CacheKeyKind::audio_chunk, index}; }
+inline constexpr CacheKey noisy_key(int index) noexcept { return {CacheKeyKind::noisy, index}; }
 
 struct Pos3 {
   double t = 0.0;
