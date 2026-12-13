@@ -261,6 +261,38 @@ void test_option_schema_completeness() {
   require(has(eff_other, "vram-budget=12gb") && has(eff_other, "steps=20") && !has(eff_other, "spark=on") &&
               !has(eff_other, "cond-noise-aug=0.95") && !has(eff_other, "quant=vae-video-dec=int8"),
           "family isolation strips H3 startup options on different family");
+  const auto eff_same = cli::build_effective_options(p3, p3.startup_checkpoint, "h3", {});
+  require(has(eff_same, "vram-budget=12gb") && has(eff_same, "spark=on") && has(eff_same, "cond-noise-aug=0.95") &&
+              has(eff_same, "quant=vae-video-dec=int8") && has(eff_same, "lora=ref_opsd.safetensors:0.5:ref"),
+          "same-family h3 keeps all startup options including vae quant and ref lora");
+
+  cli::ServeOptionPolicy p4;
+  const std::vector<std::string> clear_lora_opts = {
+      "checkpoint=/models/a_h3.safetensors",
+      "lora=ref_opsd.safetensors:0.5:ref",
+      "lora=none",
+  };
+  cli::partition_startup_options(clear_lora_opts, p4);
+  p4.startup_checkpoint = "/models/a_h3.safetensors";
+  p4.startup_family = "h3";
+  const auto eff_clear = cli::build_effective_options(p4, p4.startup_checkpoint, "h3", {});
+  std::vector<std::string_view> eff_clear_views(eff_clear.begin(), eff_clear.end());
+  const model::Options parsed_clear = model::parse(engine::parse(eff_clear_views));
+  require(parsed_clear.loras.empty(), "lora=none clears the prior :ref lora from startup family options");
+
+  cli::ServeOptionPolicy p5;
+  const std::vector<std::string> spark_order_opts = {
+      "checkpoint=/models/a_h3.safetensors",
+      "spark=on:topk=0.15",
+      "spark-topk=0.08",
+  };
+  cli::partition_startup_options(spark_order_opts, p5);
+  p5.startup_checkpoint = "/models/a_h3.safetensors";
+  p5.startup_family = "h3";
+  const auto eff_order = cli::build_effective_options(p5, p5.startup_checkpoint, "h3", {});
+  std::vector<std::string_view> eff_order_views(eff_order.begin(), eff_order.end());
+  const model::Options parsed_order = model::parse(engine::parse(eff_order_views));
+  require(parsed_order.attention.topk == 0.08f, "spark-topk after spark colon spec wins at 0.08");
 }
 
 void test_canvas_upload_suffix() {
