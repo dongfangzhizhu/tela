@@ -1112,6 +1112,11 @@ void test_structured_refs_inpaint_and_refmods() {
   fs::create_directories(rm_dir);
   write_bytes(rm_dir / "hero.safetensors", "stub-refmod-bytes");
   write_bytes(rm_dir / "alpha.safetensors", "stub-refmod-alpha");
+  const fs::path outside_refmod = td.dir / "outside.safetensors";
+  write_bytes(outside_refmod, "outside-file-must-not-leak");
+  std::error_code symlink_ec;
+  fs::create_symlink(outside_refmod, rm_dir / "leak.safetensors", symlink_ec);
+  const bool symlink_created = !symlink_ec;
 
   cli::RenderSpec captured{};
   cli::RenderBackend backend;
@@ -1139,13 +1144,18 @@ void test_structured_refs_inpaint_and_refmods() {
   const auto rm_json = nlohmann::json::parse(rm_res->body);
   require(rm_json["object"] == "list" && rm_json["data"].size() == 2 &&
               rm_json["data"][0]["id"] == "alpha" && rm_json["data"][1]["id"] == "hero",
-          "GET /v1/refmods lists refmods/*.safetensors sorted deterministically");
+          "GET /v1/refmods lists refmods/*.safetensors sorted deterministically and ignores symlinks");
+  if (symlink_created) {
+    bool leaked = false;
+    for (const auto& item : rm_json["data"])
+      if (item["id"] == "leak") leaked = true;
+    require(!leaked, "GET /v1/refmods must not follow a symlink out of refmods/");
+  }
 
   const auto rm_post = cli_http.Post("/v1/refmods", auth, "{}", "application/json");
   require(rm_post && rm_post->status == 405 && rm_post->get_header_value("Allow") == "GET",
           "POST /v1/refmods returns 405 with Allow: GET");
 
-  // 1x1 RGBA PNG with alpha=0 (transparent) so convert_openai_rgba_mask triggers
   const std::string rgba_png_b64 =
       "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
   const std::string png_b64 = "data:image/png;base64," + cli::base64::encode("stub-png-bytes");
