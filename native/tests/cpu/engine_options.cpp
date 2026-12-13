@@ -1242,6 +1242,84 @@ int main(int argc, char** argv) {
                     std::string::npos,
                 "preflight rejects --canvas combined with --dub");
 
+        const std::vector<std::string_view> g_zs = {
+            "guidance=zero-star:zero-init,tcfg,norm=0.8:pre", "slg=7,8,9:scale=2.5:range=0.05..0.25:rescale=0.6"};
+        const model::Options g_parsed = model::parse(g_zs);
+        require(g_parsed.pack.guidance.mode == model::CfgMode::zero_star && g_parsed.pack.guidance.zero_star_init_zero &&
+                    g_parsed.pack.guidance.tcfg && std::abs(g_parsed.pack.guidance.cfg_norm_strength - 0.8f) < 1e-6f &&
+                    g_parsed.pack.guidance.cfg_norm_pre,
+                "composed guidance zero-star:zero-init,tcfg,norm=0.8:pre parses cleanly");
+        require(g_parsed.pack.guidance.slg_block_mask == ((1ULL << 7) | (1ULL << 8) | (1ULL << 9)) &&
+                    std::abs(g_parsed.pack.guidance.slg_scale - 2.5f) < 1e-6f &&
+                    std::abs(g_parsed.pack.guidance.slg_start - 0.05f) < 1e-6f &&
+                    std::abs(g_parsed.pack.guidance.slg_end - 0.25f) < 1e-6f &&
+                    std::abs(g_parsed.pack.guidance.slg_rescale - 0.6f) < 1e-6f,
+                "composed slg spec parses cleanly");
+
+        const model::Options g_reordered = model::parse(std::vector<std::string_view>{
+            "guidance=norm=1.0:post,tcfg,apg:0.0:5.0:-0.75", "slg=7..9:rescale=0.2:range=0.1..0.5:scale=1.5"});
+        require(g_reordered.pack.guidance.mode == model::CfgMode::apg &&
+                    std::abs(g_reordered.pack.guidance.apg_eta - 0.0f) < 1e-6f &&
+                    std::abs(g_reordered.pack.guidance.apg_norm_threshold - 5.0f) < 1e-6f &&
+                    std::abs(g_reordered.pack.guidance.apg_momentum + 0.75f) < 1e-6f &&
+                    g_reordered.pack.guidance.tcfg && std::abs(g_reordered.pack.guidance.cfg_norm_strength - 1.0f) < 1e-6f &&
+                    !g_reordered.pack.guidance.cfg_norm_pre,
+                "guidance stages parse in any order");
+        require(g_reordered.pack.guidance.slg_block_mask == ((1ULL << 7) | (1ULL << 8) | (1ULL << 9)) &&
+                    std::abs(g_reordered.pack.guidance.slg_scale - 1.5f) < 1e-6f &&
+                    std::abs(g_reordered.pack.guidance.slg_start - 0.1f) < 1e-6f &&
+                    std::abs(g_reordered.pack.guidance.slg_end - 0.5f) < 1e-6f &&
+                    std::abs(g_reordered.pack.guidance.slg_rescale - 0.2f) < 1e-6f,
+                "slg ranges and modifiers parse in any order");
+
+        const model::Options g_override = model::parse(std::vector<std::string_view>{
+            "guidance=zero-star:zero-init,tcfg,norm=0.8:pre", "slg=7,8,9:scale=2.5:range=0.1..0.5",
+            "guidance=off", "slg=7"});
+        require(!g_override.pack.guidance.needs_cfg() && g_override.pack.guidance.mode == model::CfgMode::linear &&
+                    !g_override.pack.guidance.tcfg && g_override.pack.guidance.cfg_norm_strength == 0.f &&
+                    g_override.pack.guidance.slg_block_mask == (1ULL << 7) && g_override.pack.guidance.slg_scale == 3.f &&
+                    std::abs(g_override.pack.guidance.slg_start - 0.01f) < 1e-6f &&
+                    std::abs(g_override.pack.guidance.slg_end - 0.15f) < 1e-6f,
+                "repeating --guidance or --slg resets its own fields atomically without clobbering the other");
+        require(!model::parse(std::vector<std::string_view>{"slg=7,8,9:scale=0"}).pack.guidance.has_slg(),
+                "--slg with :scale=0 disables SLG");
+        require(!model::parse(std::vector<std::string_view>{"slg=7,8,9", "slg=off"}).pack.guidance.has_slg(),
+                "--slg off resets SLG");
+
+        const auto g_defs = model::option_defs();
+        auto g_has_def = [&](std::string_view key) {
+          return std::any_of(g_defs.begin(), g_defs.end(), [&](const engine::OptionDef& d) { return d.key == key; });
+        };
+        require(g_has_def("guidance") && g_has_def("slg"), "H3 option_defs must register guidance and slg");
+        for (const char* removed : {"tcfg", "cfg-norm", "slg-blocks", "slg-scale", "slg-range", "slg-rescale"}) {
+          require(!g_has_def(removed), std::string("removed flag must not be registered: ") + removed);
+          const std::string pair = std::string(removed) + "=1";
+          const std::vector<std::string_view> one = {pair};
+          require(!check::error_of([&] { (void)model::parse(one); }).empty(),
+                  std::string("removed flag must be rejected: ") + removed);
+        }
+
+        auto require_param_err = [&](std::string_view pair, std::string_view want_param) {
+          std::string got_param;
+          try {
+            const std::vector<std::string_view> one = {pair};
+            (void)model::parse(one);
+          } catch (const engine::ValidationError& e) {
+            got_param = e.param;
+          }
+          require(got_param == want_param,
+                  std::string("invalid option '") + std::string(pair) + "' must throw ValidationError(" +
+                      std::string(want_param) + "), got '" + got_param + "'");
+        };
+        for (const char* bad_g : {"guidance=", "guidance=unknown", "guidance=zero-star,apg", "guidance=linear,zero-star",
+                                  "guidance=tcfg,tcfg", "guidance=norm=0.5,norm=0.8", "guidance=zero-star,",
+                                  "guidance=,tcfg", "guidance=off,tcfg", "guidance=apg:1:-1:0", "guidance=norm=-0.5",
+                                  "guidance=norm=1.0:bad"})
+          require_param_err(bad_g, "guidance");
+        for (const char* bad_s : {"slg=", "slg=50", "slg=9..7", "slg=7,,8", "slg=off:scale=2", "slg=7:scale=1:scale=2",
+                                  "slg=7:range=0.5..0.1", "slg=7:rescale=1.2", "slg=7:bogus=1", "slg=7:"})
+          require_param_err(bad_s, "slg");
+
         cli::DoctorReport dr{};
         dr.cuda_ok = true;
         dr.gpu_name = "RTX 4090";

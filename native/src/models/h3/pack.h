@@ -110,6 +110,7 @@ struct RenderCompat {
   WindowBlend window_blend{};
   int steps = 0;
   int stop_after_step = 0;
+  bool has_guidance = false;
 };
 
 void check_render_compat(const Geometry& g, const WindowPlan& wplan, const RenderCompat& c);

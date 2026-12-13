@@ -640,6 +640,7 @@ void init_request_noise(model::Request& r, const Encoded& e, const Geometry& g, 
   if (audio_floats > 0) r.audio = noise_scaling(r.sigmas.front(), r.noise_audio, r.clean_audio);
 
   r.sampler = settings.sampler;
+  r.guidance = settings.guidance;
   const int noises = model::noise_count(settings.sampler, r.sigmas);
   for (int i = 0; i < noises; ++i) {
     r.step_noise_video.push_back(normal(video_floats, seed, step_noise_stream + 2 * i));
@@ -1169,6 +1170,8 @@ void check_render_compat(const Geometry& g, const WindowPlan& wplan, const Rende
     fail("sampler: render_windowed does not support --dwd-adapter; disable --dwd-adapter or pass --window-frames 0");
   if (c.cfg_scale > 1.0f)
     fail("pack_windows: CFG (--cfg > 1.0) is not supported with windowed MultiDiffusion; use --cfg 1.0 or pass --window-frames 0");
+  if (c.has_guidance)
+    fail("pack_windows: composable guidance (--guidance / --slg) is not supported with windowed MultiDiffusion; pass --window-frames 0 or disable guidance");
   if (c.keyframe_until > 0.f && g.has_keyframes())
     fail("pack_windows: --keyframe-until > 0 with keyframes is not supported with windowed MultiDiffusion; set --keyframe-until 0 or pass --window-frames 0");
   if (g.has_any_vae_guide() && (c.ref_tokens_mode != RefTokensMode::full || c.has_ref_mask))

@@ -157,6 +157,10 @@ void check_control_compat(const model::Options& opts) {
     throw engine::ValidationError("controlnet: the CodecOPSD :ref LoRA is not supported with --controlnet yet", "lora");
   if (!opts.capture_hessians.empty())
     throw engine::ValidationError("controlnet: --capture-hessians is not supported with --controlnet", "controlnet");
+  if (opts.pack.guidance.has_slg())
+    throw engine::ValidationError(
+        "guidance: --slg cannot be combined with --controlnet (skipped layers have no residual to inject into)",
+        "slg");
 }
 
 void check_control_options(const model::Options& opts, bool check_render_inputs) {

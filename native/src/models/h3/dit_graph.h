@@ -86,11 +86,12 @@ struct GraphGate {
 };
 
 GraphGate check_graph_gate(const Model& model, const Request& request, int step, int steps, float sigma,
-                           const plan::Settings& attention, cudaStream_t stream);
+                           const plan::Settings& attention, cudaStream_t stream, std::uint64_t skip_block_mask = 0);
 
 using EagerBlocksFn = void (*)(void* ctx, bool allow_block_progress);
 
 void dispatch_dit_blocks(Model& model, const Request& request, int step, int steps, float sigma,
-                         const plan::Settings& attention, cudaStream_t stream, EagerBlocksFn run_eager, void* ctx);
+                         const plan::Settings& attention, cudaStream_t stream, EagerBlocksFn run_eager, void* ctx,
+                         std::uint64_t skip_block_mask = 0);
 
 }

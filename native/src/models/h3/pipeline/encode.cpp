@@ -505,7 +505,8 @@ engine::WindowPlan plan_h3_windows(const model::Options& opts, const model::Mode
         if (!engine::window_tokens_fit_int(est, 1024)) return {false, 0};
         const model::FitEstimate fe = model::estimate_fit(
             model, int(1024 + est.media_tokens), 1024, int(est.ref_video_tokens), int(est.media_tokens),
-            est.latent_floats, steps, attn, cfg_scale > 1.0f, has_dwd, !opts.controlnet.path.empty());
+            est.latent_floats, steps, attn, cfg_scale > 1.0f, has_dwd, !opts.controlnet.path.empty(),
+            model::guidance::workspace_bytes(opts.pack.guidance, est.latent_floats, cfg_scale > 1.0f));
         return {fe.fits, fe.peak_bytes};
       });
 }
@@ -550,6 +551,13 @@ void resolve_inputs(const model::Options& opts, const model::Model& model, Rende
     if (s.geometry.frames <= 1 || s.geometry.audio_t <= 0)
       throw engine::ValidationError("dub: --dub requires a multi-frame video (--frames >= 5)", "dub");
   }
+  if (s.eff_pack.guidance.needs_cfg() && s.eff.cfg_scale <= 1.0f)
+    throw engine::ValidationError(
+        "guidance: --guidance stages (zero-star, apg, tcfg, norm) require --cfg > 1.0", "guidance");
+  if (s.eff_pack.guidance.has_slg() && !opts.controlnet.path.empty())
+    throw engine::ValidationError(
+        "guidance: --slg cannot be combined with --controlnet (skipped layers have no residual to inject into)",
+        "slg");
   if (s.geometry.frames == 1) {
     s.eff_pack.audio_mode = engine::AudioMode::none;
     strip_audio(s);
@@ -586,7 +594,8 @@ void resolve_inputs(const model::Options& opts, const model::Model& model, Rende
        .sampler = s.eff_pack.sampler,
        .window_blend = opts.window_blend,
        .steps = steps,
-       .stop_after_step = stop_step});
+       .stop_after_step = stop_step,
+       .has_guidance = !s.eff_pack.guidance.is_default()});
   if (s.relay.fn) {
     s.relay.base.frames = s.geometry.frames, s.relay.base.width = s.geometry.width, s.relay.base.height = s.geometry.height;
     s.relay.base.video_t = s.geometry.video_t, s.relay.base.video_h = s.geometry.height / 16,
