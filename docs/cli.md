@@ -849,6 +849,14 @@ curl -s -X POST http://127.0.0.1:8765/free
 
 `tela serve` accepts `--crf <0..51>` and `--pix-fmt <yuv420p|yuv444p>` as server-wide `.mp4` defaults (falling back to `$TELA_CRF` / `16` and `yuv420p`), overridable per request via JSON `"crf"` and `"pix_fmt"`. A thin zero-dependency ComfyUI custom node pack talking to `/v1/*` lives in [`comfyui/`](../comfyui/README.md). `--port <n>` is shorthand for `--listen 127.0.0.1:<n>` and rejects values outside `1..65535`.
 
+### Static WebUI (`webui/index.html` / `--webui-dir` / `TELA_WEBUI_DIR`)
+
+`tela serve` automatically serves a drop-in static WebUI at `/` (and `/index.html`, plus optional companion assets under `/ui/*`) whenever a regular `index.html` is present in the fixed `webui/` directory (`<exe_dir>/webui`, `<exe_dir>/../share/tela/webui`, or `<cwd>/webui`):
+
+- **Drop-in replacement:** Replace `webui/index.html` with any custom single-file static HTML page to interact directly with `/health`, `/free`, and `/v1/*` without rebuilding or restarting the server.
+- **Default bilingual UI:** The shipped [`webui/index.html`](../webui/index.html) defaults to English, auto-switches to Chinese when `navigator.language` starts with `zh`, and provides an in-page `EN / 中文` toggle.
+- **Override or disable:** Pass `--webui-dir <path>` (or set `TELA_WEBUI_DIR=<path>`) to serve from a custom directory, or pass `--webui-dir off` / `TELA_WEBUI_DIR=off` to disable static page hosting. Path traversal and symlinks are rejected; static assets remain publicly readable so the page can prompt for the Bearer key when `--api-key` is enabled.
+
 ### API Key Authentication (`--api-key` / `--api-key-file` / `TELA_API_KEY`)
 
 By default `tela serve` binds `127.0.0.1:8765` with no authentication. Pass `--api-key <key>`, `--api-key-file <path>`, or set `TELA_API_KEY` (used when neither flag is passed) to gate every `/v1/*` route plus `/free` and `/render`:

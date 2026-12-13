@@ -74,11 +74,19 @@ nlohmann::json openai_error(int status, const std::string& message, std::optiona
                             std::optional<std::string> code = std::nullopt);
 void send_json(httplib::Response& res, int status, const nlohmann::json& body);
 
+struct StaticAsset {
+  std::filesystem::path path;
+  std::string_view content_type;
+};
+std::filesystem::path resolve_webui_dir(const std::filesystem::path& explicit_dir, bool disabled = false);
+std::optional<StaticAsset> find_webui_asset(const std::filesystem::path& root, std::string_view url_path);
+
 struct ServerCore {
   RenderBackend backend;
   std::string bind_host;
   int bound_port = 0, max_workers = 32;
   std::filesystem::path work_dir;
+  std::filesystem::path webui_dir;
   bool owns_work_dir = false;
 
   httplib::Server http;
@@ -110,6 +118,7 @@ struct ServerCore {
   void start_bg();
   void stop() noexcept;
   void register_routes();
+  bool handle_webui(const httplib::Request& req, httplib::Response& res);
   std::string current_default_model() const {
     std::lock_guard<std::mutex> lk(model_mu);
     return default_model;

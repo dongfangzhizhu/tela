@@ -658,6 +658,7 @@ std::optional<std::string> allowed_methods_for(const serve_detail::ServerCore& s
     return "POST";
   if (p == "/v1/videos") return "GET, POST";
   if (p.starts_with("/v1/videos/")) return "GET, DELETE";
+  if (serve_detail::find_webui_asset(s.webui_dir, p)) return "GET";
   return std::nullopt;
 }
 
@@ -748,6 +749,7 @@ void serve_detail::ServerCore::register_routes() {
         else send_json(res, 404, openai_error(404, "video job not found: " + id, "id"));
         return;
       }
+      if (handle_webui(req, res)) return;
       send_not_found_or_405(*this, res, "GET", p);
     });
   });

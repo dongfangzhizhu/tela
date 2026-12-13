@@ -187,6 +187,7 @@ serve_detail::ServerCore::ServerCore(RenderBackend b, std::string h, int p, int 
     owns_work_dir = true;
   } else work_dir = backend.work_dir;
   fs::create_directories(work_dir);
+  webui_dir = resolve_webui_dir(backend.webui_dir, backend.webui_disabled);
 
   // Pre-warm libstdc++ classic locale ctype cache on main thread to avoid TSan race in httplib workers.
   (void)std::use_facet<std::ctype<char>>(std::locale::classic()).narrow('A', 0);
@@ -289,6 +290,7 @@ int serve(const ServeConfig& cfg) {
   backend.max_body_mb = cfg.max_body_mb, backend.max_video_jobs = cfg.max_video_jobs;
   backend.max_image_artifacts = cfg.max_image_artifacts, backend.allow_local_paths = cfg.allow_local_paths;
   backend.allow_legacy_render = cfg.allow_legacy_render, backend.initially_ready = false;
+  backend.webui_dir = cfg.webui_dir, backend.webui_disabled = cfg.webui_disabled;
   backend.preload_codecs = serves_preloaded_codecs(st.policy.global_options);
   backend.resolve_spec = [&](std::string_view model) -> std::optional<engine::ModelSpec> {
     std::string def_m; engine::ModelSpec def_s{};
@@ -315,6 +317,9 @@ int serve(const ServeConfig& cfg) {
   HttpServer server(std::move(backend), cfg.host, cfg.port);
   server.start();
   std::fprintf(stderr, "tela serve: listening on %s:%d gpu=%s (loading weights...)\n", server.host().c_str(), server.port(), gpu_name.c_str());
+  if (const fs::path ui = serve_detail::resolve_webui_dir(cfg.webui_dir, cfg.webui_disabled); !ui.empty()) {
+    std::fprintf(stderr, "tela serve: static webui enabled at / (dir=%s)\n", parse::utf8_from_path(ui).c_str());
+  }
   if (cfg.api_key.empty() && !auth::is_loopback_host(server.host())) {
     std::fprintf(stderr,
                  "tela serve: warning: listening on %s with no --api-key: anyone able to reach this port can submit renders\n",
@@ -386,7 +391,12 @@ int serve(const ServeConfig& cfg) {
 ServeConfig parse_serve_args(const std::vector<std::string>& args) {
   ServeConfig cfg;
   cfg.cors_origin = os::env_var("TELA_CORS_ORIGIN");
-  if (const std::string wd = os::env_var("TELA_WORK_DIR"); !wd.empty()) cfg.work_dir = wd;
+  if (const std::string wd = os::env_var("TELA_WORK_DIR"); !wd.empty()) cfg.work_dir = parse::path_from_utf8(wd);
+  if (const std::string ui = os::env_var("TELA_WEBUI_DIR"); !ui.empty()) {
+    const std::string low = ascii_lower(parse::trim(ui));
+    if (low == "off" || low == "none") cfg.webui_disabled = true;
+    else cfg.webui_dir = parse::path_from_utf8(ui);
+  }
   if (const std::string ls = os::env_var("TELA_LISTEN"); !ls.empty()) std::tie(cfg.host, cfg.port) = parse_listen_addr(ls);
 
   bool has_crf = false;
@@ -404,7 +414,13 @@ ServeConfig parse_serve_args(const std::vector<std::string>& args) {
     else if (key == "api-key") { has_api_key = true; raw_api_key = cur.need(key, eq); }
     else if (key == "api-key-file") { has_api_key_file = true; api_key_file = cur.need(key, eq); }
     else if (key == "cors-origin") { cfg.cors_origin = cur.need(key, eq); if (has_header_crlf(cfg.cors_origin)) usage("--cors-origin must not contain CR or LF"); }
-    else if (key == "work-dir") cfg.work_dir = cur.need(key, eq);
+    else if (key == "work-dir") cfg.work_dir = parse::path_from_utf8(cur.need(key, eq));
+    else if (key == "webui-dir") {
+      const std::string v = cur.need(key, eq);
+      const std::string low = ascii_lower(parse::trim(v));
+      if (low == "off" || low == "none") { cfg.webui_disabled = true; cfg.webui_dir.clear(); }
+      else { cfg.webui_disabled = false; cfg.webui_dir = parse::path_from_utf8(v); }
+    }
     else if (key == "job-ttl-s") { cfg.job_ttl_s = parse_flag_int<int>(key, cur.need(key, eq)); if (cfg.job_ttl_s < 0) usage("--job-ttl-s must be 0 or more"); }
     else if (key == "max-work-mb") cfg.max_work_mb = parse_flag_int<std::size_t>(key, cur.need(key, eq));
     else if (key == "max-body-mb") { cfg.max_body_mb = parse_flag_int<std::size_t>(key, cur.need(key, eq)); if (cfg.max_body_mb == 0) usage("--max-body-mb must be positive"); }

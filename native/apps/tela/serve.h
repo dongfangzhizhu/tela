@@ -37,6 +37,8 @@ struct ServeConfig {
   std::size_t max_image_artifacts = k_max_image_artifacts;
   bool allow_local_paths = false;
   bool allow_legacy_render = false;
+  std::filesystem::path webui_dir;
+  bool webui_disabled = false;
   std::vector<std::string> engine_options;
   engine::VideoEncodeOptions video_encode{};
 };
@@ -86,6 +88,8 @@ struct RenderBackend {
   std::size_t max_image_artifacts = k_max_image_artifacts;
   bool allow_local_paths = false;
   bool allow_legacy_render = false;
+  std::filesystem::path webui_dir;
+  bool webui_disabled = false;
   bool preload_codecs = true;
   bool initially_ready = true;
 };
