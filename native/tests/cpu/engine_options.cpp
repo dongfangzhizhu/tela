@@ -1199,23 +1199,48 @@ int main(int argc, char** argv) {
         require(engine::parse(os_on).is_oneshot, "one-shot=on sets is_oneshot");
         require(!engine::parse(os_off).is_oneshot, "oneshot=off clears is_oneshot");
 
-        cli::RenderSpec v2a_spec{};
-        cli::apply_spec_field(v2a_spec, "v2a", "clip.mp4", cli::SpecPolicy::local_fs);
-        require(cli::v2a_source_video(v2a_spec.options) == fs::path("clip.mp4"),
-                "--v2a expands to canvas + lock-video + audio=generate");
-        require(std::find(v2a_spec.options.begin(), v2a_spec.options.end(), "audio=generate") !=
-                    v2a_spec.options.end(),
-                "--v2a sets default audio=generate");
+        cli::RenderSpec dub_spec{};
+        cli::apply_spec_field(dub_spec, "dub", "clip.mp4", cli::SpecPolicy::local_fs);
+        require(dub_spec.options == std::vector<std::string>{"dub=clip.mp4"},
+                "--dub stores clean dub=<video> without synthetic canvas/lock-video/audio options");
+        require(cli::dub_source_video(dub_spec.options) == fs::path("clip.mp4"),
+                "dub_source_video resolves active --dub path");
+        cli::apply_spec_field(dub_spec, "dub", "next.mp4", cli::SpecPolicy::local_fs);
+        require(cli::dub_source_video(dub_spec.options) == fs::path("next.mp4"),
+                "later --dub overrides earlier --dub");
+        cli::apply_spec_field(dub_spec, "dub", "off", cli::SpecPolicy::local_fs);
+        require(cli::dub_source_video(dub_spec.options).empty(), "dub=off clears active dub video");
         require(!check::error_of([&] {
-                  cli::apply_spec_field(v2a_spec, "canvas", "other.mp4", cli::SpecPolicy::local_fs);
+                  cli::RenderSpec s{};
+                  cli::apply_spec_field(s, "v2a", "clip.mp4", cli::SpecPolicy::local_fs);
                 }).empty(),
-                "--v2a rejects explicit --canvas");
-        cli::RenderSpec canvas_first{};
-        cli::apply_spec_field(canvas_first, "canvas", "other.mp4", cli::SpecPolicy::local_fs);
+                "--v2a is removed and rejected as unknown");
         require(!check::error_of([&] {
-                  cli::apply_spec_field(canvas_first, "v2a", "clip.mp4", cli::SpecPolicy::local_fs);
+                  cli::RenderSpec s{};
+                  cli::apply_spec_field(s, "lock-video", "on", cli::SpecPolicy::local_fs);
                 }).empty(),
-                "explicit --canvas rejects --v2a");
+                "--lock-video is removed and rejected as unknown");
+        require(!check::error_of([&] {
+                  cli::RenderSpec s{};
+                  cli::apply_spec_field(s, "dub", "/etc/passwd", cli::SpecPolicy::http_upload);
+                }).empty(),
+                "HTTP upload policy rejects local path for --dub");
+        const fs::path dub_real = scratch / "dub_real.mp4";
+        std::ofstream(dub_real) << "stub";
+        cli::RenderSpec dub_override_spec{};
+        cli::apply_spec_field(dub_override_spec, "dub", (scratch / "deleted_old.mp4").string(), cli::SpecPolicy::local_fs);
+        cli::apply_spec_field(dub_override_spec, "dub", dub_real.string(), cli::SpecPolicy::local_fs);
+        cli::validate_local_media_inputs(dub_override_spec);
+        cli::apply_spec_field(dub_override_spec, "dub", "off", cli::SpecPolicy::local_fs);
+        cli::validate_local_media_inputs(dub_override_spec);
+        const std::vector<std::string> dub_plus_canvas = {"dub=" + dub_real.string(), "canvas=" + dub_real.string()};
+        require(check::error_of([&] { cli::preflight_validate_options(dub_plus_canvas); }).find("--dub") !=
+                    std::string::npos,
+                "preflight rejects --dub combined with --canvas");
+        const std::vector<std::string> canvas_plus_dub = {"canvas=" + dub_real.string(), "dub=" + dub_real.string()};
+        require(check::error_of([&] { cli::preflight_validate_options(canvas_plus_dub); }).find("--dub") !=
+                    std::string::npos,
+                "preflight rejects --canvas combined with --dub");
 
         cli::DoctorReport dr{};
         dr.cuda_ok = true;

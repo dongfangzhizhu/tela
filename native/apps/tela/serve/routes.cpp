@@ -484,6 +484,8 @@ void handle_image(serve_detail::ServerCore& s, const httplib::Request& req, http
   if (output_format != "png" && output_format != "jpeg" && output_format != "webp")
     throw BadRequest("'output_format' must be png, jpeg, or webp", "output_format");
 
+  if (!dub_source_video(spec.options).empty())
+    throw BadRequest("--dub requires a video endpoint", "dub");
   if (is_edit) wire_edit_canvas_and_mask(s, spec, mask_path, temps, family);
   spec.frames = 1;
   validate_spec_geometry(spec);

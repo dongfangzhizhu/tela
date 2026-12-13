@@ -491,28 +491,27 @@ bool serves_preloaded_codecs(const std::vector<std::string>& engine_options) {
   return true;
 }
 
-std::filesystem::path v2a_source_video(const std::vector<std::string>& options) {
-  bool locked = false;
-  std::string canvas;
+std::filesystem::path dub_source_video(const std::vector<std::string>& options) {
+  std::string dub;
   for (const std::string& opt : options) {
     const auto [key, value, has_eq] = parse::split_pair(opt, true);
-    if (key == "lock-video") {
+    if (key == "reset") {
       const std::string low = ascii_lower(value);
-      locked = !has_eq || low.empty() || low == "on" || low == "1" || low == "true";
-    } else if (key == "canvas" && has_eq) {
+      if (!has_eq || low.empty() || low == "on" || low == "1" || low == "true") dub.clear();
+    } else if (key == "dub" && has_eq) {
       const std::string low = ascii_lower(value);
-      if (low == "off" || low == "none" || low.empty()) canvas.clear();
-      else canvas = std::string(value);
+      if (low.empty() || low == "off" || low == "none") dub.clear();
+      else dub = std::string(value);
     }
   }
-  return (locked && !canvas.empty()) ? parse::path_from_utf8(canvas) : fs::path{};
+  return dub.empty() ? fs::path{} : parse::path_from_utf8(dub);
 }
 
 void write_output_media(const tela_outputs& outputs, const fs::path& path, const engine::VideoEncodeOptions& encode,
                         double fps, std::string_view metadata_json, const fs::path& remux_video) {
   if (!outputs.frames && outputs.audio && outputs.audio_samples > 0) {
     if (is_image_output_ext(path))
-      throw std::runtime_error("v2a: cannot write audio-only output to image path " + parse::utf8_from_path(path));
+      throw std::runtime_error("dub: cannot write audio-only output to image path " + parse::utf8_from_path(path));
     engine::remux_video_with_audio(remux_video, outputs.audio, outputs.audio_samples, outputs.audio_rate, path,
                                    metadata_json);
   } else if (is_image_output_ext(path)) {
@@ -805,31 +804,6 @@ void apply_spec_field(RenderSpec& spec, std::string_view raw_key, std::string_vi
     spec.refs.push_back(trusted_upload_path ? std::string(value) : res.resolve_media(param, value));
     return;
   }
-  if (key == "v2a") {
-    if (!find_known_option("lock-video", family) || !find_known_option("canvas", family))
-      throw BadRequest("unknown option 'v2a'", param, 400, "unknown_parameter");
-    if (value.empty()) throw BadRequest("'v2a' must not be empty", param);
-    bool active_canvas = false;
-    for (const std::string& opt : spec.options) {
-      const auto [ok, ov, has_eq] = parse::split_pair(opt, true);
-      if (ok != "canvas") continue;
-      const std::string low_v = ascii_lower(ov);
-      active_canvas = !low_v.empty() && low_v != "off" && low_v != "none";
-    }
-    if (active_canvas)
-      throw BadRequest("--v2a cannot be combined with explicit --canvas", param);
-    const std::string resolved =
-        (policy == SpecPolicy::http_upload && !trusted_upload_path && !(res.allow_local_paths && !value.starts_with("data:")))
-            ? res.resolve_media(param, value)
-            : std::string(value);
-    spec.has_v2a = true;
-    spec.options.push_back("canvas=" + resolved);
-    spec.options.push_back("lock-video=on");
-    if (!has_option_key(spec.options, "audio")) spec.options.push_back("audio=generate");
-    return;
-  }
-  if (key == "canvas" && spec.has_v2a)
-    throw BadRequest("--v2a cannot be combined with explicit --canvas", param);
 
   const engine::OptionDef* def = find_known_option(key, family);
   if (!def) throw BadRequest("unknown option '" + key + "'", param, 400, "unknown_parameter");
@@ -922,7 +896,6 @@ void parse_spec_json(const nlohmann::json& j, RenderSpec& spec, SpecPolicy polic
     }
     const bool must_be_string =
         norm == "prompt" || norm == "prompt-neg" || norm == "model" || norm == "out" || norm == "pix-fmt" ||
-        norm == "v2a" ||
         (def && (def->kind == engine::OptionKind::media_input || def->kind == engine::OptionKind::model_asset ||
                  def->kind == engine::OptionKind::host_path));
     if (must_be_string && !val.is_string()) throw BadRequest("'" + raw_key + "' must be a string", raw_key);
@@ -1020,11 +993,23 @@ void validate_spec_geometry(const RenderSpec& spec) {
 
 void validate_local_media_inputs(const RenderSpec& spec, const engine::Family* family) {
   check_refs_exist(parse_refs(spec.refs));
+  std::vector<std::pair<std::string, std::string>> active_media;
   for (const std::string& opt : spec.options) {
     const auto [k, v, has_eq] = parse::split_pair(opt, true);
+    if (k == "reset") {
+      const std::string low = ascii_lower(v);
+      if (!has_eq || low.empty() || low == "on" || low == "1" || low == "true") active_media.clear();
+      continue;
+    }
     if (!has_eq) continue;
     const engine::OptionDef* def = find_known_option(k, family);
     if (!def || def->kind != engine::OptionKind::media_input) continue;
+    if (!def->repeatable) {
+      std::erase_if(active_media, [&](const auto& p) { return p.first == k; });
+    }
+    active_media.emplace_back(k, std::string(v));
+  }
+  for (const auto& [k, v] : active_media) {
     const fs::path p = extract_media_option_path(v);
     if (!p.empty() && !fs::exists(p)) {
       std::string label = k;

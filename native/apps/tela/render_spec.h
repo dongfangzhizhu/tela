@@ -52,7 +52,6 @@ struct RenderSpec {
   std::uint64_t seed = 0;
   engine::VideoEncodeOptions video_encode{};
   bool has_crf = false;
-  bool has_v2a = false;
 };
 
 struct SizeSpec { bool is_wh = false; double mp = 0.0; std::string mp_text; int w = 0, h = 0; };
@@ -176,7 +175,7 @@ inline bool output_needs_ffmpeg(const std::filesystem::path& path) {
   return ext != ".safetensors" && ext != ".png";
 }
 bool serves_preloaded_codecs(const std::vector<std::string>& engine_options);
-std::filesystem::path v2a_source_video(const std::vector<std::string>& options);
+std::filesystem::path dub_source_video(const std::vector<std::string>& options);
 void write_output_media(const tela_outputs& outputs, const std::filesystem::path& path,
                         const engine::VideoEncodeOptions& encode = {}, double fps = 24.0,
                         std::string_view metadata_json = {}, const std::filesystem::path& remux_video = {});

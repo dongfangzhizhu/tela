@@ -723,7 +723,7 @@ void remux_video_with_audio(const fs::path& src_video, const float* pcm, int sam
   const std::string ext = parse::ascii_lower(parse::utf8_from_path(out_path.extension()));
   const bool audio_only =
       (ext == ".wav" || ext == ".flac" || ext == ".mp3" || ext == ".aac" || ext == ".m4a" || ext == ".ogg");
-  if (!audio_only) check_file(src_video, "v2a source video");
+  if (!audio_only) check_file(src_video, "dub source video");
 
   const std::string tag = ".tmp." + std::to_string(os::process_id());
   fs::path sound = out_path;

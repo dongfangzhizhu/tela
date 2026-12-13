@@ -244,59 +244,101 @@ void test_mask_spec_and_options() {
                  "denoise>1 throws");
 
   {
-    const std::vector<std::string_view> lv_on = {"lock-video=on", "audio=generate"};
-    const model::Options lv_opts = model::parse(lv_on);
-    check::require(lv_opts.pack.is_lock_video, "options parses lock-video=on");
-    check::require(!check::error_of([&] { pipeline::check_canvas_options(lv_opts); }).empty(),
-                   "lock-video without canvas throws");
+    check::require(!check::error_of([&] {
+                     const std::vector<std::string_view> old_lv = {"lock-video=on"};
+                     (void)model::parse(old_lv);
+                   }).empty(),
+                   "lock-video is removed and rejected as unknown");
 
-    const check::ScratchDir td("v2a_lock_video");
+    const check::ScratchDir td("dub_options");
     const std::filesystem::path vid = td.dir / "clip.mp4";
+    const std::filesystem::path vid2 = td.dir / "clip2.mp4";
     const std::filesystem::path img = td.dir / "frame.png";
+    const std::filesystem::path lat = td.dir / "lat.safetensors";
     const std::filesystem::path msk = td.dir / "mask.png";
     std::ofstream(vid) << "stub";
+    std::ofstream(vid2) << "stub";
     std::ofstream(img) << "stub";
+    std::ofstream(lat) << "stub";
     std::ofstream(msk) << "stub";
 
-    model::Options ok_lv = lv_opts;
-    ok_lv.canvas = vid;
-    pipeline::check_canvas_options(ok_lv);
+    const std::string dub_arg = "dub=" + vid.string();
+    const std::string dub2_arg = "dub=" + vid2.string();
+    const std::vector<std::string_view> dub_on = {dub_arg};
+    const model::Options ok_dub = model::parse(dub_on);
+    check::require(ok_dub.dub == vid && ok_dub.canvas.empty() && ok_dub.pack.is_lock_video,
+                   "options parses dub=<video> without setting canvas");
+    pipeline::check_canvas_options(ok_dub);
 
-    model::Options partial_lv = ok_lv;
-    partial_lv.pack.audio_mode = AudioMode::forced;
-    partial_lv.pack.audio_window = {500, 1500};
-    pipeline::check_canvas_options(partial_lv);
+    const std::vector<std::string_view> dub_override = {dub_arg, dub2_arg};
+    const model::Options over = model::parse(dub_override);
+    check::require(over.dub == vid2 && over.pack.is_lock_video, "second dub=<video> overrides first");
 
-    model::Options bad_img = ok_lv;
-    bad_img.canvas = img;
-    check::require(!check::error_of([&] { pipeline::check_canvas_options(bad_img); }).empty(),
-                   "lock-video rejects image canvas");
+    const std::vector<std::string_view> dub_off = {dub_arg, "dub=off"};
+    const model::Options cleared = model::parse(dub_off);
+    check::require(cleared.dub.empty() && !cleared.pack.is_lock_video, "dub=off clears dub and is_lock_video");
+    pipeline::check_canvas_options(cleared);
 
-    model::Options bad_none = ok_lv;
+    const std::vector<std::string_view> dub_none = {dub_arg, "dub=none"};
+    const model::Options cleared_none = model::parse(dub_none);
+    check::require(cleared_none.dub.empty() && !cleared_none.pack.is_lock_video, "dub=none clears dub");
+
+    model::Options partial_dub = ok_dub;
+    partial_dub.has_explicit_audio_mode = true;
+    partial_dub.pack.audio_mode = AudioMode::forced;
+    partial_dub.pack.audio_window = {500, 1500};
+    pipeline::check_canvas_options(partial_dub);
+
+    auto expect_dub_err = [](const model::Options& o, const char* msg) {
+      const std::string err = check::error_of([&] { pipeline::check_canvas_options(o); });
+      check::require(err.find("--dub") != std::string::npos, std::string(msg) + ": " + err);
+    };
+
+    model::Options bad_canvas = ok_dub;
+    bad_canvas.canvas = vid2;
+    expect_dub_err(bad_canvas, "dub rejects --canvas");
+
+    model::Options bad_img = ok_dub;
+    bad_img.dub = img;
+    expect_dub_err(bad_img, "dub rejects image input");
+
+    model::Options bad_lat = ok_dub;
+    bad_lat.dub = lat;
+    expect_dub_err(bad_lat, "dub rejects latent safetensors");
+
+    model::Options bad_none = ok_dub;
     bad_none.pack.audio_mode = AudioMode::none;
-    check::require(!check::error_of([&] { pipeline::check_canvas_options(bad_none); }).empty(),
-                   "lock-video rejects audio=none");
+    expect_dub_err(bad_none, "dub rejects audio=none");
 
-    model::Options bad_forced = ok_lv;
+    model::Options bad_forced = ok_dub;
+    bad_forced.has_explicit_audio_mode = true;
     bad_forced.pack.audio_mode = AudioMode::forced;
     bad_forced.pack.audio_window = {};
-    check::require(!check::error_of([&] { pipeline::check_canvas_options(bad_forced); }).empty(),
-                   "lock-video rejects full audio=forced");
+    expect_dub_err(bad_forced, "dub rejects full audio=forced");
 
-    model::Options bad_mask = ok_lv;
+    model::Options bad_mask = ok_dub;
     bad_mask.mask.path = msk;
-    check::require(!check::error_of([&] { pipeline::check_canvas_options(bad_mask); }).empty(),
-                   "lock-video rejects --mask");
+    expect_dub_err(bad_mask, "dub rejects --mask");
 
-    model::Options bad_ff = ok_lv;
+    model::Options bad_ff = ok_dub;
     bad_ff.pack.is_facefix = true;
-    check::require(!check::error_of([&] { pipeline::check_canvas_options(bad_ff); }).empty(),
-                   "lock-video rejects --facefix");
+    expect_dub_err(bad_ff, "dub rejects --facefix");
 
-    model::Options bad_den = ok_lv;
+    model::Options bad_den = ok_dub;
     bad_den.pack.denoise = 0.7f;
-    check::require(!check::error_of([&] { pipeline::check_canvas_options(bad_den); }).empty(),
-                   "lock-video rejects --denoise < 1.0");
+    expect_dub_err(bad_den, "dub rejects --denoise < 1.0");
+
+    model::Options bad_dwd = ok_dub;
+    bad_dwd.dwd_adapter = lat;
+    expect_dub_err(bad_dwd, "dub rejects --dwd-adapter");
+
+    model::Options bad_lu = ok_dub;
+    bad_lu.latent_upscaler.checkpoint = lat;
+    expect_dub_err(bad_lu, "dub rejects --latent-upscaler");
+
+    model::Options bad_up = ok_dub;
+    bad_up.upscaler = engine::UpscalerSpec{.checkpoint = lat};
+    expect_dub_err(bad_up, "dub rejects --upscaler");
   }
 }
 
@@ -586,10 +628,10 @@ void test_pack_and_modulation_invariants() {
     }
   }
   {
-    const std::vector<std::string_view> default_v2a = {"canvas=clip.mp4", "lock-video=on"};
-    model::Options o = model::parse(default_v2a);
+    const std::vector<std::string_view> default_dub = {"dub=clip.mp4"};
+    model::Options o = model::parse(default_dub);
     check::require(o.pack.is_lock_video && !o.has_explicit_audio_mode,
-                   "default --canvas <v> --lock-video leaves has_explicit_audio_mode false");
+                   "default --dub <video> leaves has_explicit_audio_mode false");
     engine::inpaint::CanvasMedia cm;
     cm.audio_samples = 32000;
     cm.audio_rate = 32000;
@@ -599,7 +641,7 @@ void test_pack_and_modulation_invariants() {
     eff.frames = 22;
     engine::resolve_render_audio(eff, o.pack, o.has_explicit_audio_mode, buf, cm, 22);
     check::require(o.pack.audio_mode == engine::AudioMode::generate,
-                   "resolve_render_audio defaults --lock-video to AudioMode::generate even when canvas has audio");
+                   "resolve_render_audio defaults --dub to AudioMode::generate even when source video has audio");
   }
 }
 

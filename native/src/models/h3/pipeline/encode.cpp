@@ -546,10 +546,9 @@ void resolve_inputs(const model::Options& opts, const model::Model& model, Rende
   s.geometry = engine::geometry(s.eff, s.eff_pack, s.keyframes.empty() ? nullptr : &s.keyframes);
   if (s.eff_pack.is_lock_video) {
     if (!model.weights.has_audio)
-      throw engine::ValidationError("v2a: --lock-video is not supported on image-only checkpoints without audio",
-                                    "lock-video");
+      throw engine::ValidationError("dub: --dub is not supported on image-only checkpoints without audio", "dub");
     if (s.geometry.frames <= 1 || s.geometry.audio_t <= 0)
-      throw engine::ValidationError("v2a: --lock-video requires a multi-frame video (--frames >= 5)", "lock-video");
+      throw engine::ValidationError("dub: --dub requires a multi-frame video (--frames >= 5)", "dub");
   }
   if (s.geometry.frames == 1) {
     s.eff_pack.audio_mode = engine::AudioMode::none;

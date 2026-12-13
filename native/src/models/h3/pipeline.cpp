@@ -151,6 +151,8 @@ void check_control_compat(const model::Options& opts) {
   if (!opts.canvas.empty())
     throw engine::ValidationError("controlnet: --canvas, --mask and --facefix are not supported with --controlnet yet",
                                   "canvas");
+  if (!opts.dub.empty())
+    throw engine::ValidationError("controlnet: --dub is not supported with --controlnet", "dub");
   if (!opts.codec_opsd.lora.empty())
     throw engine::ValidationError("controlnet: the CodecOPSD :ref LoRA is not supported with --controlnet yet", "lora");
   if (!opts.capture_hessians.empty())

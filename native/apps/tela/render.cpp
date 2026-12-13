@@ -201,7 +201,7 @@ RenderCli parse_args(const std::vector<std::string>& args) {
     cli.has_prompt = !cli.spec.prompt.empty();
     cli.refs = parse_refs(cli.spec.refs);
   }
-  bool cli_has_refs = false, cli_has_frames = false, cli_has_seconds = false, cli_has_model = false, cli_has_canvas = false;
+  bool cli_has_refs = false, cli_has_frames = false, cli_has_seconds = false, cli_has_model = false;
   auto begin_ref_override = [&] {
     if (!cli.from.empty() && !cli_has_refs) {
       cli.spec.refs.clear();
@@ -271,20 +271,12 @@ RenderCli parse_args(const std::vector<std::string>& args) {
     } else if (norm == "dry-run" || norm == "explain") {
       cli.dry_run = eq ? parse::toggle(key, *eq) : true;
     } else if (norm == "cfg" || norm == "size" || norm == "seed" || norm == "width" || norm == "height" ||
-               norm == "frames" || norm == "seconds" || norm == "crf" || norm == "pix-fmt" || norm == "model" ||
-               norm == "v2a") {
+               norm == "frames" || norm == "seconds" || norm == "crf" || norm == "pix-fmt" || norm == "model") {
       try {
         if (norm == "frames") { if (!cli_has_seconds) cli.spec.seconds.reset(); cli_has_frames = true; }
         else if (norm == "seconds") { if (!cli_has_frames) cli.spec.frames = 0; cli_has_seconds = true; }
         else if (norm == "width" || norm == "height") { cli.spec.size.clear(); }
         else if (norm == "model") { cli_has_model = true; }
-        else if (norm == "v2a" && !cli.from.empty() && !cli_has_canvas) {
-          std::erase_if(cli.spec.options, [](const std::string& opt) {
-            const std::string k = parse::split_pair(opt, true).key;
-            return k == "canvas" || k == "lock-video";
-          });
-          cli.spec.has_v2a = false;
-        }
         apply_spec_field(cli.spec, norm, cur.need(key, eq), SpecPolicy::local_fs);
       } catch (const std::exception& e) {
         usage(e.what());
@@ -294,7 +286,6 @@ RenderCli parse_args(const std::vector<std::string>& args) {
       if (!def) usage("unknown option '" + norm + "'");
       const std::string val = (def->kind == engine::OptionKind::flag) ? cur.opt(eq) : cur.need(key, eq);
       try {
-        if (norm == "canvas") cli_has_canvas = true;
         apply_spec_field(cli.spec, norm, val, SpecPolicy::local_fs);
       } catch (const std::exception& e) {
         usage(e.what());
@@ -684,9 +675,8 @@ void run_clips(const RenderCli& cli) {
   const bool is_upscaler = pre_target.standalone_upscaler || (pre_probed && pre_probed->spec.is_upscaler);
   const bool image_only_model = pre_probed && !pre_probed->spec.supports_video;
   const bool upscaler_image_in = is_upscaler && cli.refs.guides.empty() && !is_batch && !cli.refs.sheets.empty();
-  if (is_image_out && !v2a_source_video(cli.spec.options).empty())
-    throw std::runtime_error("v2a: --lock-video / --v2a cannot write to image output " +
-                             parse::utf8_from_path(cli.output));
+  if (is_image_out && !dub_source_video(cli.spec.options).empty())
+    throw std::runtime_error("dub: --dub cannot write to image output " + parse::utf8_from_path(cli.output));
   if (is_image_out && (!cli.refs.guides.empty() || is_batch))
     throw std::runtime_error("video --ref/--guide requires --frames >= 5 (image output " + cli.output.string() +
                              " is not allowed; use an .mp4 output)");
@@ -799,7 +789,7 @@ void run_clips(const RenderCli& cli) {
         if (!out.frames && !(out.audio && out.audio_samples > 0) && out.latent)
           throw std::runtime_error(
               "render produced latents without decoded frames; pass -o <path.safetensors> or remove --decode=off");
-        const fs::path remux_src = v2a_source_video(cli.spec.options);
+        const fs::path remux_src = dub_source_video(cli.spec.options);
         if (i + 1 < run_count) {
           auto owned = std::make_shared<OwnedOutput>(copy_output(out));
           const engine::VideoEncodeOptions encode = cli.spec.video_encode;
@@ -844,8 +834,8 @@ void run_shots(const RenderCli& cli) {
     throw std::runtime_error("--shots cannot be combined with --" + lkey);
   if (is_decode_disabled(cli.spec.options))
     throw std::runtime_error("--shots cannot be combined with --decode=off");
-  if (!v2a_source_video(cli.spec.options).empty())
-    throw std::runtime_error("--shots cannot be combined with --lock-video / --v2a");
+  if (!dub_source_video(cli.spec.options).empty())
+    throw std::runtime_error("--shots cannot be combined with --dub");
   engine::require_media_tool("ffmpeg", "--shots");
   check_refs_exist(cli.refs);
   validate_local_media_inputs(cli.spec);
@@ -880,8 +870,8 @@ void run_shots(const RenderCli& cli) {
       check_opts.push_back(ff_key + "=" + (sf.chains_prev ? "chain" : sf.first));
     if (!lf_key.empty() && sf.last != "off") check_opts.push_back(lf_key + "=" + sf.last);
     if (eff_refs.has_prompt_refs()) check_opts.push_back("prompt-refs=" + prompt_refs_value(eff_refs));
-    if (!v2a_source_video(check_opts).empty())
-      throw std::runtime_error(tag + "cannot use --lock-video / --v2a in --shots");
+    if (!dub_source_video(check_opts).empty())
+      throw std::runtime_error(tag + "cannot use --dub in --shots");
     preflight_validate_options(check_opts);
   }
   validate_shot_media_upfront(shots);

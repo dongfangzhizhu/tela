@@ -477,7 +477,7 @@ int main() {
           }
       tela_outputs src_out{};
       src_out.frames = rgb.data(), src_out.frame_count = frames, src_out.width = w, src_out.height = h;
-      const fs::path src_mp4 = dir / "v2a_src.mp4";
+      const fs::path src_mp4 = dir / "dub_src.mp4";
       engine::write_clip(src_out, src_mp4, {}, 24.0, R"({"prompt":"stale source tag"})");
 
       std::vector<float> sine(std::size_t(samples) * 2);
@@ -487,13 +487,13 @@ int main() {
         sine[2 * std::size_t(i) + 1] = -v;
       }
 
-      const fs::path remuxed_mp4 = dir / "v2a_remux.mp4";
-      const std::string v2a_meta = R"({"prompt":"new v2a foley","v2a":"v2a_src.mp4"})";
-      engine::remux_video_with_audio(src_mp4, sine.data(), samples, rate, remuxed_mp4, v2a_meta);
+      const fs::path remuxed_mp4 = dir / "dub_remux.mp4";
+      const std::string dub_meta = R"({"prompt":"new dub foley","options":["dub=dub_src.mp4"]})";
+      engine::remux_video_with_audio(src_mp4, sine.data(), samples, rate, remuxed_mp4, dub_meta);
       const std::optional<std::string> got_meta = engine::read_media_comment(remuxed_mp4);
-      check::require(got_meta.has_value() && *got_meta == v2a_meta,
-                     "remuxed mp4 embeds new V2A metadata comment instead of stale source tag");
-      const fs::path remuxed_clean = dir / "v2a_remux_clean.mp4";
+      check::require(got_meta.has_value() && *got_meta == dub_meta,
+                     "remuxed mp4 embeds new dub metadata comment instead of stale source tag");
+      const fs::path remuxed_clean = dir / "dub_remux_clean.mp4";
       engine::remux_video_with_audio(src_mp4, sine.data(), samples, rate, remuxed_clean);
       const std::optional<std::string> cleared_meta = engine::read_media_comment(remuxed_clean);
       check::require(!cleared_meta.has_value() || cleared_meta->empty(),
@@ -511,7 +511,7 @@ int main() {
       check::require(back.audio_samples > 0 && rms(back.audio.data(), back.audio.size()) > 0.05,
                      "remuxed mp4 carries non-silent generated audio track");
 
-      const fs::path audio_wav = dir / "v2a_only.wav";
+      const fs::path audio_wav = dir / "dub_only.wav";
       engine::remux_video_with_audio({}, sine.data(), samples, rate, audio_wav);
       check::require(fs::exists(audio_wav) && fs::file_size(audio_wav) > 1024,
                      "audio-only remux writes standalone wav without source video");
@@ -519,7 +519,7 @@ int main() {
       check::require(wav_back.count > 0 && rms(wav_back.samples.data(), wav_back.samples.size()) > 0.05,
                      "standalone wav reads back with matching non-silent audio");
 
-      const fs::path inplace_mp4 = dir / "v2a_inplace.mp4";
+      const fs::path inplace_mp4 = dir / "dub_inplace.mp4";
       fs::copy_file(src_mp4, inplace_mp4, fs::copy_options::overwrite_existing);
       engine::remux_video_with_audio(inplace_mp4, sine.data(), samples, rate, inplace_mp4);
       const engine::Clip inplace_back = engine::read_clip(inplace_mp4);
@@ -527,7 +527,7 @@ int main() {
                          rms(inplace_back.audio.data(), inplace_back.audio.size()) > 0.05,
                      "in-place remux atomically replaces source video without corruption");
 
-      const fs::path remuxed_webm = dir / "v2a_remux.webm";
+      const fs::path remuxed_webm = dir / "dub_remux.webm";
       try {
         engine::remux_video_with_audio(src_mp4, sine.data(), samples, rate, remuxed_webm);
         const engine::Clip webm_back = engine::read_clip(remuxed_webm);

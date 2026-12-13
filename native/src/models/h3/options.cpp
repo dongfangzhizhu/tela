@@ -341,8 +341,9 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
     options.pack.diff_diffusion = named(key, value, k_diff, ascii_lower(value));
   } else if (key == "facefix") {
     options.pack.is_facefix = toggle(key, value);
-  } else if (key == "lock-video") {
-    options.pack.is_lock_video = toggle(key, value);
+  } else if (key == "dub") {
+    set_opt_path(options.dub, key, value);
+    options.pack.is_lock_video = !options.dub.empty();
   } else if (plan::set(options.attention, key, value, block_count)) {
     return true;
   } else {
@@ -462,7 +463,7 @@ std::span<const engine::OptionDef> option_defs() noexcept {
       {"denoise", K::number, H::allow},
       {"diff-diffusion", K::text, H::allow},
       {"facefix", K::flag, H::allow},
-      {"lock-video", K::flag, H::allow},
+      {"dub", K::media_input, H::upload_only},
       {"spark", K::flag, H::allow},
       {"spark-warmup", K::number, H::allow},
       {"spark-min-rows", K::integer, H::allow},
