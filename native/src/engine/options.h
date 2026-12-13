@@ -50,6 +50,13 @@ struct PromptRefs {
   bool operator==(const PromptRefs&) const = default;
 };
 
+struct CondNoiseAug {
+  std::optional<float> visual;
+  std::optional<float> audio;
+  bool empty() const noexcept { return !visual && !audio; }
+  bool operator==(const CondNoiseAug&) const = default;
+};
+
 inline void validate_control_schedule(const ControlSchedule& s) {
   if (!(std::isfinite(s.strength) && s.strength >= 0.f))
     throw parse::ValidationError("controlnet: strength must be finite and 0 or more", "controlnet");
@@ -93,6 +100,8 @@ struct Options {
   linear::Format quantize_format = linear::Format::int4;
   bool is_nvfp4_hadamard = false;
   std::optional<plan::CudaGraph> cuda_graph;
+  std::vector<std::string> spark_specs;
+  CondNoiseAug cond_noise_aug;
   gpu::Overrides overrides;
   std::string text_quant;
   std::optional<UpscalerSpec> upscaler;
@@ -138,9 +147,12 @@ Options parse_with_auto_preset(std::span<const std::string_view> pairs, Options 
                                const std::filesystem::path& default_preset = {});
 UpscalerSpec parse_upscaler_spec(std::string_view key, std::string_view value);
 ControlSpec parse_control_spec(std::string_view key, std::string_view value);
+CondNoiseAug parse_cond_noise_aug(std::string_view key, std::string_view value);
 void validate_control(const Options& opts, const ModelSpec& spec, bool require_media = true);
 void validate_dials(const Options& opts, const ModelSpec& spec);
 void validate_prompt_refs(const Options& opts, const ModelSpec& spec);
+void validate_spark(const Options& opts, const ModelSpec& spec);
+void validate_cond_noise_aug(const Options& opts, const ModelSpec& spec);
 using parse::ValidationError;
 
 std::span<const OptionDef> option_defs() noexcept;

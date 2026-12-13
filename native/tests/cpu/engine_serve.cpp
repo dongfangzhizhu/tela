@@ -249,6 +249,7 @@ void test_option_schema_completeness() {
       "checkpoint=/models/a_h3.safetensors",
       "vram-budget=12gb",
       "spark=on",
+      "cond-noise-aug=0.95",
       "quant=vae-video-dec=int8",
       "lora=ref_opsd.safetensors:0.5:ref",
   };
@@ -258,7 +259,7 @@ void test_option_schema_completeness() {
   const auto eff_other = cli::build_effective_options(p3, "/models/b_mock.safetensors", "mock_image",
                                                       std::vector<std::string>{"checkpoint=b_mock.safetensors", "steps=20"});
   require(has(eff_other, "vram-budget=12gb") && has(eff_other, "steps=20") && !has(eff_other, "spark=on") &&
-              !has(eff_other, "quant=vae-video-dec=int8"),
+              !has(eff_other, "cond-noise-aug=0.95") && !has(eff_other, "quant=vae-video-dec=int8"),
           "family isolation strips H3 startup options on different family");
 }
 

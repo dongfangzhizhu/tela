@@ -26,11 +26,11 @@ void test_engine_option_keys() {
   for (const char* k : {"reset", "preset", "checkpoint", "models", "text-encoder", "tokenizer", "act-scales",
                         "hessians", "capture-hessians", "lora", "format", "hadamard", "device", "encode-cache",
                         "preload-codecs", "vram-budget", "gpu-limit", "preview", "residency", "cfg", "prompt-neg",
-                        "quant", "sampler", "steps", "megapixels", "cuda-graph"}) {
+                        "quant", "sampler", "steps", "megapixels", "cuda-graph", "spark", "cond-noise-aug"}) {
     require(engine::is_engine_option_key(k), std::string("expected engine key: ") + k);
   }
   for (const char* k : {"video-vae", "video-vae-decode", "image-vae", "audio-vae", "knots", "shift", "refmod",
-                        "spark", "step-cache", "ref-cache", "dwd-adapter", "first-frame", "last-frame", "foo"}) {
+                        "step-cache", "ref-cache", "dwd-adapter", "first-frame", "last-frame", "foo"}) {
     require(!engine::is_engine_option_key(k), std::string("expected non-engine key: ") + k);
   }
 }
@@ -69,16 +69,15 @@ void test_engine_parse_core_and_extra() {
       "quant=vae-video-enc=fp16",
       "lora=opsd.safetensors:0.5:ref",
       "video-vae=custom_vae.safetensors",
-      "spark",
       "custom-flag=42",
   };
   require(o.extra == expected_extra, "non-engine options forwarded in order to opts.extra");
+  require(o.spark_specs == std::vector<std::string>{""}, "bare spark flag parsed into opts.spark_specs");
 
   const engine::Options cleared = parse_opts({"lora=none"}, o);
   const std::vector<std::string> expected_cleared_extra = {
       "quant=vae-video-enc=fp16",
       "video-vae=custom_vae.safetensors",
-      "spark",
       "custom-flag=42",
   };
   require(cleared.loras.empty() && cleared.extra == expected_cleared_extra,
@@ -87,7 +86,7 @@ void test_engine_parse_core_and_extra() {
 
   const engine::Options reset = parse_opts({"reset=on", "cfg=1.0"}, o);
   require(reset.has_reset && reset.checkpoint.empty() && reset.extra.empty() && reset.loras.empty() &&
-              reset.text_quant.empty() && !reset.has_explicit_text_quant &&
+              reset.spark_specs.empty() && reset.text_quant.empty() && !reset.has_explicit_text_quant &&
               std::fabs(reset.cfg_scale - 1.0f) < 1e-6f,
           "reset=on clears all prior state including extra");
 

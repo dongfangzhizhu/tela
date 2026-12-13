@@ -450,6 +450,8 @@ void run_dry_run(const RenderCli& cli) {
   const auto& probed = target.probed;
   if (probed) {
     engine::validate_prompt_refs(parsed, probed->spec);
+    engine::validate_spark(parsed, probed->spec);
+    engine::validate_cond_noise_aug(parsed, probed->spec);
     for (const ShotEntry& shot : shots) {
       const RefBundle& eff_refs = shot.has_refs ? shot.refs : cli.refs;
       if (!eff_refs.has_prompt_refs()) continue;

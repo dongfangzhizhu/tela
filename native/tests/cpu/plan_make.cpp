@@ -166,6 +166,63 @@ void test_spark_reblock_reuse_toggle() {
   expect_rejected("spark-reblock-reuse", "sometimes");
 }
 
+void test_spark_dense_layers() {
+  auto expect_rejected = [](std::string_view key, std::string_view value) {
+    plan::Settings s;
+    const std::string err = check::error_of([&] { (void)plan::set(s, key, value, k_blocks); });
+    check::require(!err.empty(), std::string(key) + "=" + std::string(value) + " must be rejected");
+  };
+
+  plan::Settings s;
+  s.variant = plan::Variant::spark;
+  s.warmup = 0.f;
+  s.min_rows = 0;
+
+  check::require(plan::set(s, "spark", "on:dense=4", k_blocks) && s.variant == plan::Variant::spark &&
+                     s.dense_block_mask == 0xFULL,
+                 "spark=on:dense=4 sets lowest 4 bits");
+  check::require(plan::set(s, "spark", "on:dense=0,1,48,49:topk=0.08:warmup=0.1:min-rows=0:tau=0.5:reblock-reuse=off",
+                           k_blocks) &&
+                     s.dense_block_mask == ((1ULL << 0) | (1ULL << 1) | (1ULL << 48) | (1ULL << 49)) &&
+                     s.topk == 0.08f && s.warmup == 0.1f && s.min_rows == 0 && s.tau == 0.5f && !s.reblock_reuse,
+                 "spark colon modifiers set dense mask and spark parameters");
+  s.warmup = 0.f;
+  check::require(plan::set(s, "spark", "on:dense=0..2,48-49", k_blocks) &&
+                     s.dense_block_mask == ((1ULL << 0) | (1ULL << 1) | (1ULL << 2) | (1ULL << 48) | (1ULL << 49)),
+                 "spark=on:dense supports inclusive .. and - ranges");
+
+  plan::Layout lay;
+  lay.rows = 16500;
+  lay.reusable_begin = lay.rows;
+  lay.segments = {{0, lay.rows, true}};
+  check::require(plan::is_dense_step(s, {1, 6, 0, k_blocks, &lay}), "masked block 0 is dense");
+  check::require(plan::is_dense_step(s, {1, 6, 49, k_blocks, &lay}), "masked block 49 is dense");
+  check::require(!plan::is_dense_step(s, {1, 6, 3, k_blocks, &lay}), "unmasked block 3 stays sparse");
+  check::require(!plan::all_blocks_dense(s, 1, 6, k_blocks, lay), "partial dense mask is not all_blocks_dense");
+
+  check::require(plan::set(s, "spark", "on:dense=50", k_blocks), "spark=on:dense=50 masks all H3 blocks");
+  check::require(plan::all_blocks_dense(s, 1, 6, k_blocks, lay), "all-masked blocks are all_blocks_dense");
+  check::require(plan::state_bytes(s, lay, k_dims) == plan::dense_state_bytes(lay, heads),
+                 "all-masked dense layers skip spark state_bytes");
+
+  check::require(plan::set(s, "spark", "on:dense=off", k_blocks) && s.dense_block_mask == 0ULL,
+                 "spark=on:dense=off clears mask");
+  check::require(plan::set(s, "spark", "on:dense=none", k_blocks) && s.dense_block_mask == 0ULL,
+                 "spark=on:dense=none clears mask");
+  check::require(plan::set(s, "spark", "on:dense=0", k_blocks) && s.dense_block_mask == 0ULL,
+                 "spark=on:dense=0 clears mask");
+
+  expect_rejected("spark", "on:dense=51");
+  expect_rejected("spark", "on:dense=-1");
+  expect_rejected("spark", "on:dense=0,50");
+  expect_rejected("spark", "on:dense=5..2");
+  expect_rejected("spark", "on:dense=0,,2");
+  expect_rejected("spark", "on:dense=bogus");
+  expect_rejected("spark", "on:bogus=1");
+  check::require(!plan::set(s, "spark-dense-layers", "4", k_blocks),
+                 "standalone spark-dense-layers flag is removed");
+}
+
 void test_spark_state_bytes() {
   for (const int video_rows : {512, 547, 16500, 16 * 8192}) {
     plan::Layout lay;
@@ -282,6 +339,7 @@ int main() {
   return check::run("plan_make", [] {
     test_spark_state_bytes();
     test_spark_reblock_reuse_toggle();
+    test_spark_dense_layers();
     test_reblock_smem_caps();
     test_plan_spark_range();
     test_reblock_bytes_bounds();

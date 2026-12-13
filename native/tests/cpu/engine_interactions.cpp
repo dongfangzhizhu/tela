@@ -234,7 +234,7 @@ void test_serve_preset_model_mask_and_multipart_matrix() {
     require(parsed.overrides.weights == linear::Format::int4 && parsed.overrides.linear == linear::Path::w4a8 &&
                 parsed.loras.size() == 1 && parsed.loras[0].path == "style.safetensors" && parsed.steps == 4 &&
                 parsed.sampler_name == "euler" && parsed.vram_budget_bytes == (std::size_t(16) << 30) &&
-                !parsed.is_preload_codecs && has_opt(parsed.extra, "spark=on"),
+                !parsed.is_preload_codecs && parsed.spark_specs == std::vector<std::string>{"on"},
             "serve startup preset engine options preserved and CLI overrides win");
 
     cli::ServeOptionPolicy reset_policy;

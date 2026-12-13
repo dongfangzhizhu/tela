@@ -313,6 +313,16 @@ bool apply_option(Options& opts, std::string_view norm, std::string_view value, 
     opts.cuda_graph = plan::parse_cuda_graph(norm, value);
     return true;
   }
+  if (norm == "spark") {
+    plan::Settings check_spark;
+    plan::set(check_spark, norm, value, 64);
+    opts.spark_specs.emplace_back(value);
+    return true;
+  }
+  if (norm == "cond-noise-aug") {
+    opts.cond_noise_aug = parse_cond_noise_aug(norm, value);
+    return true;
+  }
   if (norm == "upscaler") {
     const std::string low = ascii_lower(value);
     if (low == "off" || low == "none") opts.upscaler.reset();
@@ -375,6 +385,8 @@ std::span<const OptionDef> option_defs() noexcept {
        false, true},
       {"control", OptionKind::media_input, HttpPolicy::upload_only},
       {"prompt-refs", OptionKind::text, HttpPolicy::deny},
+      {"spark", OptionKind::flag, HttpPolicy::allow, OptionRole::none, nullptr, false, false, true},
+      {"cond-noise-aug", OptionKind::text, HttpPolicy::allow, OptionRole::none, nullptr, false, false, true},
   };
   return k_defs;
 }
@@ -628,6 +640,65 @@ void validate_dials(const Options& opts, const ModelSpec& spec) {
   if (opts.dials.empty() || spec.supports_dials) return;
   const std::string family = (spec.family && *spec.family) ? std::string(spec.family) : std::string("this model");
   throw ValidationError("dial: " + family + " does not support --dial", "dial");
+}
+
+CondNoiseAug parse_cond_noise_aug(std::string_view key, std::string_view value) {
+  const std::string_view trimmed = trim(value);
+  if (trimmed.empty())
+    fail(key, value, "wanted <0..1> or [visual=<0..1>][:audio=<0..1>] (or off)");
+  const std::string low = ascii_lower(trimmed);
+  if (low == "off" || low == "none") return {};
+
+  CondNoiseAug aug;
+  const std::vector<std::string_view> tokens = parse::split_colon_modifiers(trimmed);
+  for (std::size_t i = 0; i < tokens.size(); ++i) {
+    const std::string_view tok = trim(tokens[i]);
+    if (tok.empty()) fail(key, value, "empty modifier after ':'");
+    const std::size_t eq = tok.find('=');
+    if (eq == std::string_view::npos) {
+      if (i != 0) fail(key, value, "wanted visual=<0..1> or audio=<0..1> after ':'");
+      const float v = number<float>(key, value, tok);
+      if (!(v >= 0.f && v <= 1.f)) fail(key, value, "visual must be in [0, 1]");
+      aug.visual = v;
+      continue;
+    }
+    if (eq == 0 || eq + 1 == tok.size())
+      fail(key, value, "modifier '" + std::string(tok) + "' must be visual=<0..1> or audio=<0..1>");
+    const std::string mk = ascii_lower(trim(tok.substr(0, eq)));
+    const std::string_view mv = trim(tok.substr(eq + 1));
+    const float v = number<float>(key, value, mv);
+    if (!(v >= 0.f && v <= 1.f)) fail(key, value, mk + " must be in [0, 1]");
+    if (mk == "visual") {
+      if (aug.visual) fail(key, value, "duplicate visual modifier");
+      aug.visual = v;
+    } else if (mk == "audio") {
+      if (aug.audio) fail(key, value, "duplicate audio modifier");
+      aug.audio = v;
+    } else {
+      fail(key, value, "unknown modifier '" + mk + "' (expected visual or audio)");
+    }
+  }
+  return aug;
+}
+
+void validate_spark(const Options& opts, const ModelSpec& spec) {
+  if (opts.spark_specs.empty()) return;
+  if (!spec.supports_spark) {
+    const std::string family = (spec.family && *spec.family) ? std::string(spec.family) : std::string("this model");
+    throw ValidationError("spark: " + family + " does not support --spark", "spark");
+  }
+  plan::Settings check_spark;
+  for (const std::string& v : opts.spark_specs) plan::set(check_spark, "spark", v, spec.total_blocks);
+}
+
+void validate_cond_noise_aug(const Options& opts, const ModelSpec& spec) {
+  if (opts.cond_noise_aug.empty()) return;
+  const std::string family = (spec.family && *spec.family) ? std::string(spec.family) : std::string("this model");
+  if (!spec.supports_cond_noise_aug)
+    throw ValidationError("cond-noise-aug: " + family + " does not support --cond-noise-aug", "cond-noise-aug");
+  if (opts.cond_noise_aug.audio && !spec.supports_audio)
+    throw ValidationError("cond-noise-aug: " + family + " does not support audio conditioning noise augmentation",
+                          "cond-noise-aug");
 }
 
 void validate_prompt_refs(const Options& opts, const ModelSpec& spec) {

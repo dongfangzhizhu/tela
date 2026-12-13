@@ -537,7 +537,7 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
     apply_guidance(options.pack.guidance, key, value);
   } else if (key == "slg") {
     apply_slg(options.pack.guidance, key, value);
-  } else if (plan::set(options.attention, key, value, block_count)) {
+  } else if (key != "spark" && plan::set(options.attention, key, value, block_count)) {
     return true;
   } else {
     return false;
@@ -595,6 +595,11 @@ void apply_h3_pair(Options& options, std::string_view pair, ParseState& state) {
       if (low == "none" || low == "off") options.codec_opsd.lora.clear();
     } else if (norm == "cuda-graph" && options.cuda_graph) {
       options.attention.cuda_graph = *options.cuda_graph;
+    } else if (norm == "spark") {
+      plan::set(options.attention, norm, value, block_count);
+    } else if (norm == "cond-noise-aug") {
+      options.pack.visual_aug = options.cond_noise_aug.visual.value_or(0.999f);
+      options.pack.audio_aug = options.cond_noise_aug.audio.value_or(1.f);
     } else if (norm == "checkpoint" && !prev_ckpt.empty() && options.checkpoint != prev_ckpt && !state.has_knots) {
       options.pack.knots.clear();
       if (options.steps == 0) options.has_explicit_knots = false;
@@ -660,7 +665,6 @@ std::span<const engine::OptionDef> option_defs() noexcept {
       {"dub", K::media_input, H::upload_only},
       {"guidance", K::text, H::allow},
       {"slg", K::text, H::allow},
-      {"spark", K::flag, H::allow},
       {"spark-warmup", K::number, H::allow},
       {"spark-min-rows", K::integer, H::allow},
       {"spark-topk", K::number, H::allow},

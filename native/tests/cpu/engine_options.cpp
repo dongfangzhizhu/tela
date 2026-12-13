@@ -178,11 +178,11 @@ void run() {
       "mask=m.png",
       "denoise=0.7",
       "knots=1,0.5,0",
-      "spark=on",
       "quant=vae-video-dec=int8",
       "lora=r.safetensors:0.5:ref",
   };
   require(with_h3.extra == expected_extra, "H3-only options forwarded verbatim into opts.extra");
+  require(with_h3.spark_specs == std::vector<std::string>{"on"}, "spark=on parsed into shared engine::Options");
 
   TempFiles tmp("tela_cap_test");
   const fs::path dummy_ckpt = tmp.dir / "dummy_ckpt.safetensors";
@@ -230,7 +230,8 @@ void run() {
 
   require(mixed.checkpoint == "mixed.safetensors" && mixed.steps == 8 &&
               std::fabs(mixed.cfg_scale - 2.5f) < 1e-6f &&
-              mixed.extra == std::vector<std::string>({"spark=on", "knots=1,0.5,0"}),
+              mixed.spark_specs == std::vector<std::string>({"on"}) &&
+              mixed.extra == std::vector<std::string>({"knots=1,0.5,0"}),
           "preset splits universal and family options cleanly");
 
   const engine::Options cleared = parse_eng({"reset=on"}, mixed);
@@ -1377,6 +1378,62 @@ int main(int argc, char** argv) {
           const std::vector<std::string_view> one = {bad_ext};
           require(!check::error_of([&] { (void)model::parse(one); }).empty(),
                   std::string("invalid --extend must throw: ") + bad_ext);
+        }
+
+        const std::vector<std::string_view> cond_opts = {
+            "cond-noise-aug=visual=0.95:audio=0.92", "spark=on:dense=0,1,48,49"};
+        const model::Options cond_parsed = model::parse(cond_opts);
+        require(cond_parsed.pack.visual_aug == 0.95f && cond_parsed.pack.audio_aug == 0.92f,
+                "cond-noise-aug visual/audio parse into pack settings");
+        require(cond_parsed.attention.variant == plan::Variant::spark &&
+                    cond_parsed.attention.dense_block_mask == ((1ULL << 0) | (1ULL << 1) | (1ULL << 48) | (1ULL << 49)),
+                "spark=on:dense=... parses into attention.dense_block_mask");
+        const std::vector<std::string_view> short_aug = {"cond-noise-aug=0.9:audio=0.85"};
+        const model::Options short_parsed = model::parse(short_aug);
+        require(short_parsed.pack.visual_aug == 0.9f && short_parsed.pack.audio_aug == 0.85f,
+                "cond-noise-aug bare visual shorthand + audio parses cleanly");
+        const std::vector<std::string_view> vis_only = {"cond-noise-aug=0.93"};
+        const model::Options vis_parsed = model::parse(vis_only);
+        require(vis_parsed.pack.visual_aug == 0.93f && vis_parsed.pack.audio_aug == 1.f,
+                "cond-noise-aug bare visual leaves audio default 1.0");
+        require(engine::find_option("spark") != nullptr && engine::find_option("cond-noise-aug") != nullptr,
+                "shared engine::option_defs expose spark and cond-noise-aug");
+        require(cli::find_known_option("spark") != nullptr && cli::find_known_option("cond-noise-aug") != nullptr,
+                "CLI/HTTP find_known_option resolves shared spark and cond-noise-aug");
+        require(engine::find_option("spark-dense-layers") == nullptr &&
+                    engine::find_option("visual-cond-noise-aug") == nullptr &&
+                    engine::find_option("audio-cond-noise-aug") == nullptr,
+                "removed H3-only flags are not registered");
+
+        engine::ModelSpec no_spark_spec{};
+        no_spark_spec.family = "other";
+        no_spark_spec.total_blocks = 24;
+        no_spark_spec.supports_spark = false;
+        no_spark_spec.supports_cond_noise_aug = false;
+        no_spark_spec.supports_audio = false;
+        const std::string_view spark_pair[] = {"spark=on:dense=0,1"};
+        require(!check::error_of([&] { engine::validate_spark(engine::parse(spark_pair), no_spark_spec); }).empty(),
+                "validate_spark rejects non-Spark model families");
+        const std::string_view aug_pair[] = {"cond-noise-aug=0.95"};
+        require(!check::error_of([&] { engine::validate_cond_noise_aug(engine::parse(aug_pair), no_spark_spec); }).empty(),
+                "validate_cond_noise_aug rejects models without cond_noise_aug");
+        engine::ModelSpec video_only_aug = no_spark_spec;
+        video_only_aug.supports_cond_noise_aug = true;
+        const std::string_view audio_aug_pair[] = {"cond-noise-aug=visual=0.95:audio=0.9"};
+        require(!check::error_of([&] { engine::validate_cond_noise_aug(engine::parse(audio_aug_pair), video_only_aug); }).empty(),
+                "validate_cond_noise_aug rejects audio modifier on non-audio models");
+        engine::ModelSpec small_spark = no_spark_spec;
+        small_spark.supports_spark = true;
+        small_spark.total_blocks = 12;
+        const std::string_view oob_spark[] = {"spark=on:dense=0,12"};
+        require(!check::error_of([&] { engine::validate_spark(engine::parse(oob_spark), small_spark); }).empty(),
+                "validate_spark rejects dense block index >= spec.total_blocks");
+
+        for (const char* bad_opt : {"cond-noise-aug=-0.1", "cond-noise-aug=1.1", "cond-noise-aug=audio=-0.01",
+                                    "cond-noise-aug=audio=1.5", "cond-noise-aug=bogus=0.5"}) {
+          const std::vector<std::string_view> one = {bad_opt};
+          require(!check::error_of([&] { (void)model::parse(one); }).empty(),
+                  std::string("out-of-range option must throw: ") + bad_opt);
         }
 
         cli::DoctorReport dr{};

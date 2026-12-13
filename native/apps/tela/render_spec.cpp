@@ -1070,6 +1070,8 @@ void preflight_validate_options(std::span<const std::string> opts, const engine:
       engine::validate_control(parsed, *eff_spec, true);
       engine::validate_dials(parsed, *eff_spec);
       engine::validate_prompt_refs(parsed, *eff_spec);
+      engine::validate_spark(parsed, *eff_spec);
+      engine::validate_cond_noise_aug(parsed, *eff_spec);
     }
     if (target && target->validate) { target->validate(parsed); return; }
     std::exception_ptr first_err;
@@ -1132,6 +1134,10 @@ void partition_startup_options(std::span<const std::string> engine_options, Serv
     if (ev.kind != engine::OptionEvent::Kind::pair) continue;
     const auto [k, v, has_eq] = parse::split_pair(ev.text, true);
     if (k == "checkpoint" || !engine::is_engine_option_key(k)) continue;
+    if (k == "spark" || k == "cond-noise-aug") {
+      policy.startup_family_options.push_back(ev.text);
+      continue;
+    }
     if (k == "quant" && has_eq) {
       const std::string part = ascii_lower(v.substr(0, v.find('=')));
       if (part != "dit" && part != "attn" && part != "attn-dense" && part != "attn-sparse" && part != "text") continue;
