@@ -2,6 +2,7 @@
 
 #include "core/check.h"
 #include "core/cuda_raii.h"
+#include "models/realita/kernels/rope_kv.h"
 
 #include <algorithm>
 #include <set>
@@ -10,8 +11,8 @@
 
 namespace tela::models::realita {
 
-KVCache::KVCache(const StreamingPlan& plan, int num_blocks, int heads, int head_dim, int device)
-    : plan_(&plan), num_blocks_(num_blocks), heads_(heads), head_dim_(head_dim), device_(device) {
+KVCache::KVCache(const StreamingPlan& plan, int num_blocks, int heads, int head_dim, int device, KvDtype dtype)
+    : plan_(&plan), num_blocks_(num_blocks), heads_(heads), head_dim_(head_dim), device_(device), dtype_(dtype) {
   if (num_blocks_ < 1 || heads_ < 1 || head_dim_ < 1) {
     throw std::runtime_error("realita: KVCache dimensions must be positive");
   }
@@ -115,12 +116,20 @@ JoinedKvView KVCache::get_and_update(int block_idx, const __nv_bfloat16* key, co
   }
 
   if (persist_) {
-    const std::size_t half = std::size_t(rows) * rb;
     SlotBuffer slot;
     slot.rows = rows;
-    slot.storage.resize(half * 2);
-    gpu::copy_d2d(slot.key_ptr(), key, half, stream);
-    gpu::copy_d2d(slot.val_ptr(half), value, half, stream);
+    if (dtype_ == KvDtype::fp8_e4m3) {
+      const std::size_t data_b = slot.key_data_bytes(heads_, head_dim_, dtype_);
+      const std::size_t sc_b = slot.scale_bytes(heads_, dtype_);
+      slot.storage.resize((data_b + sc_b) * 2);
+      kernels::quantize_kv_fp8(key, rows, heads_, slot.key_fp8(), slot.key_scales(data_b), stream);
+      kernels::quantize_kv_fp8(value, rows, heads_, slot.val_fp8(data_b), slot.val_scales(data_b, sc_b), stream);
+    } else {
+      const std::size_t half = std::size_t(rows) * rb;
+      slot.storage.resize(half * 2);
+      gpu::copy_d2d(slot.key_bf16(), key, half, stream);
+      gpu::copy_d2d(slot.val_bf16(half), value, half, stream);
+    }
     block.insert_or_assign(*entry_key_, std::move(slot));
   }
 
@@ -133,17 +142,26 @@ JoinedKvView KVCache::get_and_update(int block_idx, const __nv_bfloat16* key, co
   __nv_bfloat16* dst_k = reinterpret_cast<__nv_bfloat16*>(key_workspace_.at(0));
   __nv_bfloat16* dst_v = reinterpret_cast<__nv_bfloat16*>(val_workspace_.at(0));
 
-  std::size_t byte_off = 0;
+  std::size_t row_off = 0;
   for (const CacheKey& pk : prefix_keys_) {
     const SlotBuffer& slot = block.at(pk);
-    const std::size_t half = std::size_t(slot.rows) * rb;
-    gpu::copy_d2d(reinterpret_cast<std::byte*>(dst_k) + byte_off, slot.key_ptr(), half, stream);
-    gpu::copy_d2d(reinterpret_cast<std::byte*>(dst_v) + byte_off, slot.val_ptr(half), half, stream);
-    byte_off += half;
+    __nv_bfloat16* dk = dst_k + row_off * std::size_t(heads_) * head_dim_;
+    __nv_bfloat16* dv = dst_v + row_off * std::size_t(heads_) * head_dim_;
+    if (dtype_ == KvDtype::fp8_e4m3) {
+      const std::size_t data_b = slot.key_data_bytes(heads_, head_dim_, dtype_);
+      const std::size_t sc_b = slot.scale_bytes(heads_, dtype_);
+      kernels::dequantize_kv_fp8(slot.key_fp8(), slot.key_scales(data_b), slot.rows, heads_, dk, stream);
+      kernels::dequantize_kv_fp8(slot.val_fp8(data_b), slot.val_scales(data_b, sc_b), slot.rows, heads_, dv, stream);
+    } else {
+      const std::size_t half = std::size_t(slot.rows) * rb;
+      gpu::copy_d2d(dk, slot.key_bf16(), half, stream);
+      gpu::copy_d2d(dv, slot.val_bf16(half), half, stream);
+    }
+    row_off += static_cast<std::size_t>(slot.rows);
   }
   const std::size_t cur_bytes = std::size_t(rows) * rb;
-  gpu::copy_d2d(reinterpret_cast<std::byte*>(dst_k) + byte_off, key, cur_bytes, stream);
-  gpu::copy_d2d(reinterpret_cast<std::byte*>(dst_v) + byte_off, value, cur_bytes, stream);
+  gpu::copy_d2d(dst_k + row_off * std::size_t(heads_) * head_dim_, key, cur_bytes, stream);
+  gpu::copy_d2d(dst_v + row_off * std::size_t(heads_) * head_dim_, value, cur_bytes, stream);
 
   return {dst_k, dst_v, prefix_rows, end_row};
 }
@@ -209,14 +227,32 @@ void KVCache::finish_chunk(int chunk_index, cudaStream_t stream) {
           SlotBuffer compact;
           compact.rows = arows.count();
           if (old_slot.storage.capacity() > 0 && compact.rows > 0) {
-            const std::size_t old_half = std::size_t(old_slot.rows) * rb;
-            const std::size_t new_half = std::size_t(compact.rows) * rb;
-            const std::size_t byte_off = std::size_t(arows.start) * rb;
-            compact.storage.resize(new_half * 2);
-            gpu::copy_d2d(compact.key_ptr(), reinterpret_cast<const std::byte*>(old_slot.key_ptr()) + byte_off,
-                          new_half, stream);
-            gpu::copy_d2d(compact.val_ptr(new_half),
-                          reinterpret_cast<const std::byte*>(old_slot.val_ptr(old_half)) + byte_off, new_half, stream);
+            if (dtype_ == KvDtype::fp8_e4m3) {
+              const std::size_t old_data = old_slot.key_data_bytes(heads_, head_dim_, dtype_);
+              const std::size_t old_sc = old_slot.scale_bytes(heads_, dtype_);
+              const std::size_t new_data = compact.key_data_bytes(heads_, head_dim_, dtype_);
+              const std::size_t new_sc = compact.scale_bytes(heads_, dtype_);
+              const std::size_t data_off = std::size_t(arows.start) * heads_ * head_dim_;
+              const std::size_t sc_off = std::size_t(arows.start) * heads_ * sizeof(float);
+              compact.storage.resize((new_data + new_sc) * 2);
+              gpu::copy_d2d(compact.key_fp8(), old_slot.key_fp8() + data_off, new_data, stream);
+              gpu::copy_d2d(compact.val_fp8(new_data), old_slot.val_fp8(old_data) + data_off, new_data, stream);
+              gpu::copy_d2d(compact.key_scales(new_data),
+                            reinterpret_cast<const std::byte*>(old_slot.key_scales(old_data)) + sc_off, new_sc, stream);
+              gpu::copy_d2d(compact.val_scales(new_data, new_sc),
+                            reinterpret_cast<const std::byte*>(old_slot.val_scales(old_data, old_sc)) + sc_off, new_sc,
+                            stream);
+            } else {
+              const std::size_t old_half = std::size_t(old_slot.rows) * rb;
+              const std::size_t new_half = std::size_t(compact.rows) * rb;
+              const std::size_t byte_off = std::size_t(arows.start) * rb;
+              compact.storage.resize(new_half * 2);
+              gpu::copy_d2d(compact.key_bf16(), reinterpret_cast<const std::byte*>(old_slot.key_bf16()) + byte_off,
+                            new_half, stream);
+              gpu::copy_d2d(compact.val_bf16(new_half),
+                            reinterpret_cast<const std::byte*>(old_slot.val_bf16(old_half)) + byte_off, new_half,
+                            stream);
+            }
           }
           block.insert_or_assign(audio_key, std::move(compact));
         }

@@ -15,6 +15,11 @@
 
 namespace tela::models::realita {
 
+enum class KvDtype : std::uint8_t {
+  bf16,
+  fp8_e4m3,
+};
+
 struct JoinedKvView {
   const __nv_bfloat16* key = nullptr;
   const __nv_bfloat16* value = nullptr;
@@ -26,11 +31,12 @@ struct JoinedKvView {
 class KVCache {
  public:
   KVCache(const StreamingPlan& plan, int num_blocks = k_num_blocks, int heads = k_num_heads,
-          int head_dim = k_head_dim, int device = -1);
+          int head_dim = k_head_dim, int device = -1, KvDtype dtype = KvDtype::bf16);
 
   int num_blocks() const noexcept { return num_blocks_; }
   int heads() const noexcept { return heads_; }
   int head_dim() const noexcept { return head_dim_; }
+  KvDtype dtype() const noexcept { return dtype_; }
   const StreamingPlan& plan() const noexcept { return *plan_; }
 
   void prepare(CacheKey entry_key, std::span<const CacheKey> prefix_keys, bool persist);
@@ -58,9 +64,26 @@ class KVCache {
     int rows = 0;
     Arena storage;
 
-    __nv_bfloat16* key_ptr() const noexcept { return reinterpret_cast<__nv_bfloat16*>(storage.at(0)); }
-    __nv_bfloat16* val_ptr(std::size_t half_bytes) const noexcept {
+    std::size_t key_data_bytes(int heads, int head_dim, KvDtype dt) const noexcept {
+      const std::size_t elem = (dt == KvDtype::fp8_e4m3) ? 1 : sizeof(__nv_bfloat16);
+      return std::size_t(rows) * std::size_t(heads) * std::size_t(head_dim) * elem;
+    }
+    std::size_t scale_bytes(int heads, KvDtype dt) const noexcept {
+      return (dt == KvDtype::fp8_e4m3) ? (std::size_t(rows) * std::size_t(heads) * sizeof(float)) : 0;
+    }
+    __nv_bfloat16* key_bf16() const noexcept { return reinterpret_cast<__nv_bfloat16*>(storage.at(0)); }
+    __nv_bfloat16* val_bf16(std::size_t half_bytes) const noexcept {
       return reinterpret_cast<__nv_bfloat16*>(storage.at(half_bytes));
+    }
+    std::uint8_t* key_fp8() const noexcept { return reinterpret_cast<std::uint8_t*>(storage.at(0)); }
+    std::uint8_t* val_fp8(std::size_t data_bytes) const noexcept {
+      return reinterpret_cast<std::uint8_t*>(storage.at(data_bytes));
+    }
+    float* key_scales(std::size_t data_bytes) const noexcept {
+      return reinterpret_cast<float*>(storage.at(data_bytes * 2));
+    }
+    float* val_scales(std::size_t data_bytes, std::size_t sc_bytes) const noexcept {
+      return reinterpret_cast<float*>(storage.at(data_bytes * 2 + sc_bytes));
     }
   };
 
@@ -75,6 +98,7 @@ class KVCache {
   int heads_ = 0;
   int head_dim_ = 0;
   int device_ = -1;
+  KvDtype dtype_ = KvDtype::bf16;
   using BlockMap = std::unordered_map<CacheKey, SlotBuffer, CacheKeyHash>;
   std::deque<BlockMap> buffers_;
   std::vector<CacheKey> prefix_keys_;

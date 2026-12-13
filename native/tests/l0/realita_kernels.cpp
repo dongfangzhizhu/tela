@@ -269,6 +269,78 @@ void test_kv_cache_and_rectangular_attn(cudaStream_t stream) {
   require(max_err < 0.03f, "rectangular (q_rows, kv_rows) attn::attend matches FP32 oracle");
 }
 
+void test_fp8_kv_cache(cudaStream_t stream) {
+  constexpr int k_heads = 4;
+  constexpr int k_dim = k_head_dim;
+  constexpr int k_width = k_heads * k_dim;
+  const int num_frames = 17 * 3 + 5;
+  StreamingPlanInput in;
+  in.text_token_tags = {std::vector<int>(8, k_text_tag), std::vector<int>(4, k_text_tag)};
+  in.references = {{8, 8, 1}};
+  in.num_latent_frames = video_latent_num_frames(num_frames);
+  in.latent_height = 8;
+  in.latent_width = 8;
+  in.num_audio_latents = audio_latent_num_frames(num_frames);
+  in.segment_starts = {0};
+
+  const StreamingPlan plan = StreamingPlan::build(in);
+  KVCache cache_bf16(plan, 1, k_heads, k_dim, 0, KvDtype::bf16);
+  KVCache cache_fp8(plan, 1, k_heads, k_dim, 0, KvDtype::fp8_e4m3);
+
+  auto make_buf = [&](int rows, std::uint64_t seed) {
+    std::vector<__nv_bfloat16> h(std::size_t(rows) * k_width);
+    for (std::size_t i = 0; i < h.size(); ++i) h[i] = __float2bfloat16(0.5f * det_val(seed + i));
+    Arena d;
+    d.resize(h.size() * 2);
+    CUDA_CHECK(cudaMemcpyAsync(d.at(0), h.data(), d.capacity(), cudaMemcpyHostToDevice, stream));
+    return d;
+  };
+
+  Arena d_gk = make_buf(8, 1100);
+  Arena d_gv = make_buf(8, 2200);
+  Arena d_rk = make_buf(16, 3300);
+  Arena d_rv = make_buf(16, 4400);
+
+  for (KVCache* c : {&cache_bf16, &cache_fp8}) {
+    c->prepare(k_global_key, {}, true);
+    (void)c->get_and_update(0, reinterpret_cast<const __nv_bfloat16*>(d_gk.at(0)),
+                            reinterpret_cast<const __nv_bfloat16*>(d_gv.at(0)), 8, stream);
+    c->prepare(k_reference_key, std::vector<CacheKey>{k_global_key}, true);
+    (void)c->get_and_update(0, reinterpret_cast<const __nv_bfloat16*>(d_rk.at(0)),
+                            reinterpret_cast<const __nv_bfloat16*>(d_rv.at(0)), 16, stream);
+    c->finalize_condition();
+  }
+
+  const int q_rows = plan.chunk_row_slice(0).count();
+  Arena d_ck = make_buf(q_rows, 5500);
+  Arena d_cv = make_buf(q_rows, 6600);
+  const auto prefix = plan.clean_prefix_keys(0);
+
+  cache_bf16.prepare(chunk_key(0), prefix, true);
+  const JoinedKvView j_bf16 = cache_bf16.get_and_update(0, reinterpret_cast<const __nv_bfloat16*>(d_ck.at(0)),
+                                                        reinterpret_cast<const __nv_bfloat16*>(d_cv.at(0)), q_rows,
+                                                        stream);
+  cache_fp8.prepare(chunk_key(0), prefix, true);
+  const JoinedKvView j_fp8 = cache_fp8.get_and_update(0, reinterpret_cast<const __nv_bfloat16*>(d_ck.at(0)),
+                                                      reinterpret_cast<const __nv_bfloat16*>(d_cv.at(0)), q_rows,
+                                                      stream);
+
+  require(j_bf16.end_row == j_fp8.end_row, "matching joined row count");
+  require(cache_fp8.allocated_bytes() < cache_bf16.allocated_bytes(), "FP8 KV cache uses less VRAM than BF16");
+
+  std::vector<__nv_bfloat16> h_bf16(std::size_t(j_bf16.end_row) * k_width);
+  std::vector<__nv_bfloat16> h_fp8(std::size_t(j_fp8.end_row) * k_width);
+  CUDA_CHECK(cudaMemcpyAsync(h_bf16.data(), j_bf16.key, h_bf16.size() * 2, cudaMemcpyDeviceToHost, stream));
+  CUDA_CHECK(cudaMemcpyAsync(h_fp8.data(), j_fp8.key, h_fp8.size() * 2, cudaMemcpyDeviceToHost, stream));
+  gpu::sync_download(stream);
+
+  float max_err = 0.0f;
+  for (std::size_t i = 0; i < h_bf16.size(); ++i) {
+    max_err = std::max(max_err, std::fabs(__bfloat162float(h_bf16[i]) - __bfloat162float(h_fp8[i])));
+  }
+  require(max_err < 0.04f, "FP8 E4M3 dequantized KV matches BF16 within tolerance");
+}
+
 }
 
 int main() {
@@ -277,5 +349,6 @@ int main() {
   gpu::Stream stream = gpu::Stream::create(true, true);
   test_qkv_split_and_rope_oracle(stream);
   test_kv_cache_and_rectangular_attn(stream);
+  test_fp8_kv_cache(stream);
   return 0;
 }

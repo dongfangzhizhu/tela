@@ -4,6 +4,8 @@
 #include "core/math.h"
 #include "models/realita/config.h"
 
+#include <cuda_fp8.h>
+
 #include <cstddef>
 #include <stdexcept>
 
@@ -115,6 +117,53 @@ bf16_to_f32_add_bias_kernel(const __nv_bfloat16* __restrict__ x, const __nv_bflo
   out[idx] = bias ? (v + __bfloat162float(bias[idx % cols])) : v;
 }
 
+__device__ __forceinline__ float warp_max(float v) {
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, offset));
+  }
+  return v;
+}
+
+__global__ void __launch_bounds__(k_block)
+quantize_kv_fp8_kernel(const __nv_bfloat16* __restrict__ src, int rows, int heads, std::uint8_t* __restrict__ dst_fp8,
+                       float* __restrict__ dst_scales) {
+  const int warp_id = int(blockIdx.x) * k_warps_per_block + int(threadIdx.x) / k_warp;
+  const int lane = int(threadIdx.x) & (k_warp - 1);
+  if (warp_id >= rows * heads) return;
+
+  const std::size_t base = std::size_t(warp_id) * k_head_dim;
+  float vals[4];
+  float local_max = 0.0f;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float v = __bfloat162float(src[base + lane * 4 + i]);
+    vals[i] = v;
+    local_max = fmaxf(local_max, fabsf(v));
+  }
+  const float max_abs = warp_max(local_max);
+  const float scale = (max_abs > 0.0f) ? (max_abs * (1.0f / 448.0f)) : 1.0f;
+  const float inv = (max_abs > 0.0f) ? (448.0f / max_abs) : 0.0f;
+  if (lane == 0) dst_scales[warp_id] = scale;
+
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const __nv_fp8_e4m3 q(vals[i] * inv);
+    dst_fp8[base + lane * 4 + i] = static_cast<std::uint8_t>(q.__x);
+  }
+}
+
+__global__ void __launch_bounds__(k_block)
+dequantize_kv_fp8_kernel(const std::uint8_t* __restrict__ src_fp8, const float* __restrict__ src_scales, int rows,
+                         int heads, __nv_bfloat16* __restrict__ dst) {
+  const std::size_t idx = std::size_t(blockIdx.x) * k_block + threadIdx.x;
+  const std::size_t total = std::size_t(rows) * heads * k_head_dim;
+  if (idx >= total) return;
+  const std::size_t rh = idx / k_head_dim;
+  __nv_fp8_e4m3 q;
+  q.__x = src_fp8[idx];
+  dst[idx] = __float2bfloat16(float(q) * src_scales[rh]);
+}
+
 }
 
 void qkv_qknorm_split(const __nv_bfloat16* qkv, const __nv_bfloat16* q_norm, const __nv_bfloat16* k_norm, float eps,
@@ -146,6 +195,26 @@ void bf16_to_f32_add_bias(const __nv_bfloat16* x, const __nv_bfloat16* bias, int
   }
   const std::size_t total = std::size_t(rows) * cols;
   bf16_to_f32_add_bias_kernel<<<blocks_for(total, k_block), k_block, 0, stream>>>(x, bias, rows, cols, out);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void quantize_kv_fp8(const __nv_bfloat16* src, int rows, int heads, std::uint8_t* dst_fp8, float* dst_scales,
+                     cudaStream_t stream) {
+  if (!src || !dst_fp8 || !dst_scales || rows <= 0 || heads <= 0) {
+    throw std::runtime_error("realita: invalid arguments to quantize_kv_fp8");
+  }
+  const int grid = blocks_for(rows * heads, k_warps_per_block);
+  quantize_kv_fp8_kernel<<<grid, k_block, 0, stream>>>(src, rows, heads, dst_fp8, dst_scales);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void dequantize_kv_fp8(const std::uint8_t* src_fp8, const float* src_scales, int rows, int heads, __nv_bfloat16* dst,
+                       cudaStream_t stream) {
+  if (!src_fp8 || !src_scales || !dst || rows <= 0 || heads <= 0) {
+    throw std::runtime_error("realita: invalid arguments to dequantize_kv_fp8");
+  }
+  const std::size_t total = std::size_t(rows) * heads * k_head_dim;
+  dequantize_kv_fp8_kernel<<<blocks_for(total, k_block), k_block, 0, stream>>>(src_fp8, src_scales, rows, heads, dst);
   CUDA_CHECK(cudaGetLastError());
 }
 
