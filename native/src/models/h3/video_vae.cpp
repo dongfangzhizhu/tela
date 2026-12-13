@@ -27,7 +27,10 @@
 #include <cuda_fp16.h>
 #include <library_types.h>
 
+#include <nlohmann/json.hpp>
+
 #include <algorithm>
+#include <fstream>
 #include <array>
 #include <cstring>
 #include <initializer_list>
@@ -904,16 +907,25 @@ struct Decoder::Impl {
     const Safetensors st(checkpoint);
     std::vector<HostCopy> batch;
     batch.reserve(96);
-    queue_or_convert(st, "latents_mean", {k_latent_channels}, latents_mean.data(), batch);
-    queue_or_convert(st, "latents_std", {k_latent_channels}, latents_std.data(), batch);
+    if (!st.has("latents_mean") &&
+        try_read_config_floats(st.config_dir(), "latents_mean", k_latent_channels, latents_mean.data())) {
+    } else {
+      queue_or_convert(st, "latents_mean", {k_latent_channels}, latents_mean.data(), batch);
+    }
+    if (!st.has("latents_std") &&
+        try_read_config_floats(st.config_dir(), "latents_std", k_latent_channels, latents_std.data())) {
+    } else {
+      queue_or_convert(st, "latents_std", {k_latent_channels}, latents_std.data(), batch);
+    }
 
     Bump sb = Bump::over(static_buf->data(), static_bytes);
     const StaticWeights sw = carve_video_static(sb);
     queue_or_convert(st, "post_quant_conv.weight", {k_latent_channels, k_latent_channels, 1, 1, 1}, sw.post_q_w, batch);
     queue_or_convert(st, "post_quant_conv.bias", {k_latent_channels}, sw.post_q_b, batch);
     std::vector<float> tmp_emb(std::size_t(k_dec_dim) * k_latent_channels);
-    queue_or_convert(st, "decoder.x_embedder.weight", {k_dec_dim, k_latent_channels}, tmp_emb.data(), batch);
-    queue_or_convert(st, "decoder.x_embedder.bias", {k_dec_dim}, sw.x_emb_b, batch);
+    const std::string emb_key = st.has("decoder.proj_in.weight") ? "decoder.proj_in" : "decoder.x_embedder";
+    queue_or_convert(st, emb_key + ".weight", {k_dec_dim, k_latent_channels}, tmp_emb.data(), batch);
+    queue_or_convert(st, emb_key + ".bias", {k_dec_dim}, sw.x_emb_b, batch);
     queue_or_convert(st, "decoder.register_tokens", {1, k_dec_reg_tokens, k_dec_dim}, sw.reg_tokens, batch);
     queue_or_convert(st, "decoder.norm_out.weight", {k_dec_dim}, sw.norm_out_w, batch);
     queue_or_convert(st, "decoder.norm_out.bias", {k_dec_dim}, sw.norm_out_b, batch);
@@ -929,6 +941,22 @@ struct Decoder::Impl {
 
     std::unique_ptr<W4WeightConverter> w4_conv;
     if (is_int4) w4_conv = std::make_unique<W4WeightConverter>();
+
+    const bool diffusers_dec = st.has("decoder.transformer_blocks.0.attn.to_q.weight");
+    auto quantize_rows_i8 = [](const float* src, int rows, int cols, std::int8_t* dst_codes, float* dst_scale) {
+      for (int r = 0; r < rows; ++r) {
+        const float* row = src + std::size_t(r) * cols;
+        float max_abs = 0.0f;
+        for (int c = 0; c < cols; ++c) max_abs = std::max(max_abs, std::fabs(row[c]));
+        const float scale = (max_abs > 0.0f) ? (max_abs / 127.0f) : 1.0f;
+        const float inv = 1.0f / scale;
+        dst_scale[r] = scale;
+        std::int8_t* out_row = dst_codes + std::size_t(r) * cols;
+        for (int c = 0; c < cols; ++c) {
+          out_row[c] = static_cast<std::int8_t>(std::clamp(static_cast<int>(std::lround(row[c] * inv)), -127, 127));
+        }
+      }
+    };
 
     for (int l = 0; l < k_dec_layers; ++l) {
       if (cancelled()) return false;
@@ -954,10 +982,38 @@ struct Decoder::Impl {
           else read_into(st, key + ".weight_scale", w.scale, static_cast<std::size_t>(w.rows));
         }
       };
-      load_lin(".attn.to_qkv", lw.qkv);
-      load_lin(".attn.to_out", lw.out);
-      load_lin(".ff.w1", lw.w1);
-      load_lin(".ff.w2", lw.w2);
+      if (diffusers_dec) {
+        if (w4_conv) {
+          throw std::runtime_error("vae::Decoder::load: Diffusers float VAE requires int8 decode precision");
+        }
+        auto load_float_lin = [&](const std::string& key, const nn::Linear& lin) {
+          const linear::Weight& w = lin.w;
+          queue_or_convert(st, key + ".bias", {w.rows}, const_cast<__nv_bfloat16*>(w.bias), batch);
+          std::vector<float> tmp(std::size_t(w.rows) * w.cols);
+          read_into(st, key + ".weight", tmp.data(), tmp.size());
+          quantize_rows_i8(tmp.data(), w.rows, w.cols, static_cast<std::int8_t*>(w.codes), w.scale);
+        };
+        const linear::Weight& qw = lw.qkv.w;
+        const int part_rows = qw.rows / 3;
+        std::vector<float> qkv_tmp(std::size_t(qw.rows) * qw.cols);
+        const char* qkv_names[3] = {".attn.to_q", ".attn.to_k", ".attn.to_v"};
+        for (int idx = 0; idx < 3; ++idx) {
+          const std::string k = p + qkv_names[idx];
+          queue_or_convert(st, k + ".bias", {part_rows},
+                           const_cast<__nv_bfloat16*>(qw.bias) + std::size_t(idx) * part_rows, batch);
+          read_into(st, k + ".weight", qkv_tmp.data() + std::size_t(idx) * part_rows * qw.cols,
+                    std::size_t(part_rows) * qw.cols);
+        }
+        quantize_rows_i8(qkv_tmp.data(), qw.rows, qw.cols, static_cast<std::int8_t*>(qw.codes), qw.scale);
+        load_float_lin(p + ".attn.to_out.0", lw.out);
+        load_float_lin(p + ".ff.net.0.proj", lw.w1);
+        load_float_lin(p + ".ff.net.2", lw.w2);
+      } else {
+        load_lin(".attn.to_qkv", lw.qkv);
+        load_lin(".attn.to_out", lw.out);
+        load_lin(".ff.w1", lw.w1);
+        load_lin(".ff.w2", lw.w2);
+      }
       if (!batch.empty() && (layers.spilled() || (l + 1) % 4 == 0 || l + 1 == k_dec_layers)) {
         uploader.read_host_batch(batch);
         batch.clear();
@@ -987,6 +1043,19 @@ void Decoder::set_vram_budget(std::size_t bytes) { impl_->vram_budget_bytes = by
 void Decoder::release_gpu() const noexcept {
   impl_->uploader.release_gpu();
   impl_->pinned_io.reset();
+}
+
+bool try_read_config_floats(const std::filesystem::path& config_dir, const char* key, int count, float* dst) {
+  std::ifstream ifs(config_dir / "config.json");
+  if (!ifs) return false;
+  const nlohmann::json doc = nlohmann::json::parse(ifs);
+  if (!doc.contains(key) || !doc.at(key).is_array()) return false;
+  const auto& arr = doc.at(key);
+  if (static_cast<int>(arr.size()) != count) {
+    throw std::runtime_error(std::string("video_vae: config.json ") + key + " length mismatch");
+  }
+  for (int i = 0; i < count; ++i) dst[i] = arr[static_cast<std::size_t>(i)].get<float>();
+  return true;
 }
 
 int Decoder::output_frames(int latent_t) {

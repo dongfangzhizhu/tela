@@ -6,6 +6,7 @@
 #include "engine/pipeline.h"
 #include "gpu/profile.h"
 #include "models/h3/audio_vae.h"
+#include "models/h3/video_vae.h"
 #include "models/qwen3vl/qwen3vl.h"
 #include "models/realita/dit_streaming.h"
 #include "models/realita/streaming_vae.h"
@@ -49,6 +50,14 @@ int main() try {
   const auto probed = engine::probe_model(dit_dir);
   require(probed.has_value() && std::string_view(probed->spec.family) == "realita",
           "engine::probe_model detects transformer_realita as realita");
+
+  const std::filesystem::path vae_dir = root / "vae";
+  if (std::filesystem::exists(vae_dir)) {
+    auto vae_enc = vae::Encoder::load(vae_dir);
+    require(vae_enc->scratch_bytes(1, 544, 960) > 0, "real Video VAE encoder loaded");
+    auto vae_dec = vae::Decoder::load(vae_dir);
+    require(vae_dec->scratch_bytes(7, 34, 60) > 0, "real Video VAE decoder loaded");
+  }
 
   const std::filesystem::path audio_vae_path = root / "audio_vae" / "diffusion_pytorch_model.safetensors";
   if (std::filesystem::exists(audio_vae_path)) {

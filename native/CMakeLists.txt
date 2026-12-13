@@ -267,6 +267,7 @@ add_library(tela_h3_video_vae STATIC
   src/models/h3/kernels/image_vae_kernels.cu
 )
 target_link_libraries(tela_h3_video_vae PUBLIC tela_common)
+target_include_directories(tela_h3_video_vae SYSTEM PRIVATE third_party)
 tela_apply_warnings(tela_h3_video_vae)
 
 add_library(tela_h3_audio_vae STATIC

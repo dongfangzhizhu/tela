@@ -495,8 +495,16 @@ struct Encoder::Impl {
 Encoder::Encoder(const std::filesystem::path& checkpoint, EncodePrecision precision) : impl_(std::make_unique<Impl>()) {
   impl_->precision = precision;
   const Safetensors st(checkpoint);
-  load_float(st, "latents_mean", {k_latent_channels}, impl_->latents_mean.data(), k_latent_channels);
-  load_float(st, "latents_std", {k_latent_channels}, impl_->latents_std.data(), k_latent_channels);
+  if (!st.has("latents_mean") &&
+      try_read_config_floats(st.config_dir(), "latents_mean", k_latent_channels, impl_->latents_mean.data())) {
+  } else {
+    load_float(st, "latents_mean", {k_latent_channels}, impl_->latents_mean.data(), k_latent_channels);
+  }
+  if (!st.has("latents_std") &&
+      try_read_config_floats(st.config_dir(), "latents_std", k_latent_channels, impl_->latents_std.data())) {
+  } else {
+    load_float(st, "latents_std", {k_latent_channels}, impl_->latents_std.data(), k_latent_channels);
+  }
 
   auto add_norm = [&](std::string name, int c) {
     impl_->norms.push_back({std::move(name), c, 0, 0});
@@ -507,23 +515,29 @@ Encoder::Encoder(const std::filesystem::path& checkpoint, EncodePrecision precis
     return int(impl_->convs.size()) - 1;
   };
 
+  const bool diffusers_enc = st.has("encoder.down_blocks.0.resnets.0.norm1.weight");
   impl_->conv_in_idx = add_conv("encoder.conv_in", 128, k_rgb_channels, 3, 3, 3, -1, false);
   for (int lvl = 0; lvl < k_levels; ++lvl) {
     impl_->down_conv[lvl] = -1;
     for (int blk = 0; blk < k_blocks; ++blk) {
-      const std::string p = "encoder.down." + std::to_string(lvl) + ".block." + std::to_string(blk);
+      const std::string p = diffusers_enc
+                                ? ("encoder.down_blocks." + std::to_string(lvl) + ".resnets." + std::to_string(blk))
+                                : ("encoder.down." + std::to_string(lvl) + ".block." + std::to_string(blk));
       const int cin = blk == 0 ? k_ch_in[lvl] : k_ch_out[lvl], cout = k_ch_out[lvl];
       impl_->block_norm1[lvl][blk] = add_norm(p + ".norm1", cin);
       impl_->block_conv1[lvl][blk] = add_conv(p + ".conv1", cout, cin, 3, 3, 3, lvl, false);
       impl_->block_norm2[lvl][blk] = add_norm(p + ".norm2", cout);
       impl_->block_conv2[lvl][blk] = add_conv(p + ".conv2", cout, cout, 3, 3, 3, lvl, false);
       impl_->block_short[lvl][blk] =
-          (cin != cout) ? add_conv(p + ".nin_shortcut", cout, cin, 1, 1, 1, lvl, true) : -1;
+          (cin != cout) ? add_conv(p + (diffusers_enc ? ".conv_shortcut" : ".nin_shortcut"), cout, cin, 1, 1, 1, lvl,
+                                   true)
+                        : -1;
     }
     if (k_space_down[lvl] * k_time_down[lvl] > 1)
-      impl_->down_conv[lvl] =
-          add_conv("encoder.down." + std::to_string(lvl) + ".downsample.conv", k_ch_out[lvl], k_ch_out[lvl], 3, 3, 3,
-                   lvl, false);
+      impl_->down_conv[lvl] = add_conv(
+          diffusers_enc ? ("encoder.down_blocks." + std::to_string(lvl) + ".downsamplers.0.conv")
+                        : ("encoder.down." + std::to_string(lvl) + ".downsample.conv"),
+          k_ch_out[lvl], k_ch_out[lvl], 3, 3, 3, lvl, false);
   }
   impl_->norm_out_idx = add_norm("encoder.norm_out", 1024);
   impl_->conv_out_idx = add_conv("encoder.conv_out", 48, 1024, 3, 3, 3, 6, false);

@@ -7,6 +7,7 @@
 
 #include <array>
 #include <cstddef>
+#include <filesystem>
 #include <type_traits>
 
 namespace tela::vae {
@@ -65,5 +66,7 @@ inline void carve_vit_static(Bump& b, StaticT& s, const VitStaticDims& d) {
   s.proj_out_w = b.alloc<__half>(std::size_t(d.proj_out_dim) * d.dim, d.align_f16);
   s.proj_out_b = b.alloc<ProjBiasT>(d.proj_out_dim, bias_align);
 }
+
+bool try_read_config_floats(const std::filesystem::path& config_dir, const char* key, int count, float* dst);
 
 }
