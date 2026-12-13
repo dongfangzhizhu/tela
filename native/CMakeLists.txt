@@ -404,6 +404,8 @@ add_library(tela_realita STATIC
   src/models/realita/scheduler.cpp
   src/models/realita/kv_cache.cpp
   src/models/realita/streaming_vae.cpp
+  src/models/realita/options.cpp
+  src/models/realita/pipeline.cpp
   src/models/realita/kernels/rope_kv.cu
 )
 target_link_libraries(tela_realita PUBLIC tela_h3_dit tela_h3_video_vae tela_h3_audio_vae tela_qwen3vl tela_engine_util)
@@ -424,7 +426,7 @@ target_compile_definitions(tela_engine_core PUBLIC TELA_STATIC)
 tela_apply_warnings(tela_engine_core)
 
 add_library(tela_engine_deps INTERFACE)
-target_link_libraries(tela_engine_deps INTERFACE tela_h3_pipeline tela_seedvr2 tela_relayvsr tela_ideogram4 tela_engine_util)
+target_link_libraries(tela_engine_deps INTERFACE tela_h3_pipeline tela_realita tela_seedvr2 tela_relayvsr tela_ideogram4 tela_engine_util)
 
 add_library(tela_engine STATIC $<TARGET_OBJECTS:tela_engine_core_obj> src/engine/registry.cpp src/engine/c_api.cpp)
 target_link_libraries(tela_engine PUBLIC tela_engine_deps)
@@ -663,6 +665,7 @@ if(TELA_TESTS)
   tela_add_test(cpu ideogram4_cpu tests/cpu/ideogram4_cpu.cpp tela_ideogram4)
   tela_add_test(cpu realita_streaming_plan tests/cpu/realita_streaming_plan.cpp tela_realita)
   tela_add_test(cpu realita_streaming_vae tests/cpu/realita_streaming_vae.cpp tela_realita)
+  tela_add_test(cpu realita_options_and_probe tests/cpu/realita_options_and_probe.cpp tela_realita tela_engine)
 
   tela_add_test(l0 basis_head tests/l0/basis_head.cu tela_h3_dit)
   tela_add_test(l0 seedvr2_ops tests/l0/seedvr2_ops.cpp tela_seedvr2)

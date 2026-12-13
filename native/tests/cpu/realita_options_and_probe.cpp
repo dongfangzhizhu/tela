@@ -1,0 +1,144 @@
+#include "check.h"
+
+#include "core/parse.h"
+#include "engine/pipeline.h"
+#include "models/realita/options.h"
+
+#include <nlohmann/json.hpp>
+
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+
+using check::require;
+namespace fs = std::filesystem;
+using namespace tela::models::realita;
+
+void write_minimal_safetensors(const fs::path& path, const std::string& family_meta) {
+  fs::create_directories(path.parent_path());
+  nlohmann::json header;
+  if (!family_meta.empty()) {
+    header["__metadata__"] = {{"tela_family", family_meta}};
+  }
+  header["proj_in.weight"] = {{"dtype", "BF16"}, {"shape", {4, 4}}, {"data_offsets", {0, 32}}};
+  header["blocks.0.attn.to_qkv.weight"] = {{"dtype", "BF16"}, {"shape", {4, 4}}, {"data_offsets", {32, 64}}};
+  const std::string hdr = header.dump();
+  const std::uint64_t hdr_len = hdr.size();
+
+  std::ofstream ofs(path, std::ios::binary);
+  require(ofs.good(), "create synthetic safetensors");
+  ofs.write(reinterpret_cast<const char*>(&hdr_len), sizeof(hdr_len));
+  ofs.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+  const std::vector<char> zeros(64, 0);
+  ofs.write(zeros.data(), static_cast<std::streamsize>(zeros.size()));
+}
+
+void test_manifest_parsing() {
+  const std::string json = R"({
+    "task": "RefA2V",
+    "global_prompt": "A presenter speaks clearly to the camera.",
+    "num_frames": 90,
+    "height": 544,
+    "width": 960,
+    "ref_image": "portrait.png",
+    "driving_audio": "speech.wav",
+    "segments": [
+      {"prompt": "Smiling warmly.", "num_chunks": 2},
+      {"prompt": "Nodding thoughtfully.", "num_chunks": 3}
+    ]
+  })";
+  const Manifest m = parse_manifest_json(json);
+  require(m.task == TaskKind::refa2v, "task parsed case-insensitively");
+  require(m.num_frames == 90 && m.height == 544 && m.width == 960, "dimensions parsed");
+  require(m.segments.size() == 2, "2 segments");
+  require(m.segments[0].start_chunk == 0 && m.segments[1].start_chunk == 2, "segment chunk starts");
+
+  bool threw = false;
+  try {
+    (void)parse_manifest_json(R"({"global_prompt": "x", "num_frames": 24})");
+  } catch (const std::exception&) {
+    threw = true;
+  }
+  require(threw, "invalid num_frames (not 17*n+5) rejected");
+}
+
+void test_options_and_validation() {
+  tela::engine::Options base;
+  base.extra.push_back("realita-task=refa2va");
+  base.extra.push_back("realita-video-shift=5.0");
+  base.extra.push_back("realita-audio-shift=3.0");
+  base.extra.push_back("realita-steps=4");
+  base.extra.push_back("realita-sink-chunks=1");
+  base.extra.push_back("realita-audio-chunks=7");
+  base.extra.push_back("realita-max-rope-offset=7");
+
+  const Options parsed = parse(base);
+  require(parsed.task == TaskKind::refa2va && parsed.steps == 4, "options parsed");
+  validate(base);
+
+  tela::engine::Options bad = base;
+  bad.extra.push_back("realita-max-rope-offset=5");
+  bool threw = false;
+  try {
+    validate(bad);
+  } catch (const std::exception&) {
+    threw = true;
+  }
+  require(threw, "invalid max-rope-offset rejected");
+}
+
+void test_probe_and_registry() {
+  const auto fams = tela::engine::families();
+  int realita_idx = -1;
+  int h3_idx = -1;
+  for (int i = 0; i < static_cast<int>(fams.size()); ++i) {
+    if (std::string_view(fams[i].name) == "realita") realita_idx = i;
+    if (std::string_view(fams[i].name) == "h3") h3_idx = i;
+  }
+  require(realita_idx >= 0 && h3_idx >= 0 && realita_idx < h3_idx,
+          "realita family registered before h3");
+
+  const fs::path tmp = fs::temp_directory_path() / "tela_realita_probe_test";
+  std::error_code ec;
+  fs::remove_all(tmp, ec);
+
+  const fs::path plain_h3 = tmp / "plain_h3" / "model.safetensors";
+  const fs::path meta_realita = tmp / "meta_tagged" / "model.safetensors";
+  const fs::path path_realita = tmp / "transformer_realita" / "model.safetensors";
+  write_minimal_safetensors(plain_h3, "");
+  write_minimal_safetensors(meta_realita, "realita");
+  write_minimal_safetensors(path_realita, "");
+
+  {
+    const tela::Safetensors st_plain(plain_h3);
+    require(!probe_model_spec(st_plain).has_value(), "plain H3 checkpoint is NOT claimed by realita");
+
+    const tela::Safetensors st_meta(meta_realita);
+    const auto spec_meta = probe_model_spec(st_meta);
+    require(spec_meta.has_value() && std::string_view(spec_meta->family) == "realita",
+            "metadata-tagged Realita checkpoint probed as realita");
+    require(spec_meta->total_blocks == 50 && spec_meta->latent_channels == 24 && spec_meta->supports_audio,
+            "Realita ModelSpec fields match");
+
+    const tela::Safetensors st_path(path_realita);
+    const auto spec_path = probe_model_spec(st_path);
+    require(spec_path.has_value() && std::string_view(spec_path->family) == "realita",
+            "transformer_realita path probed as realita");
+  }
+
+  fs::remove_all(tmp, ec);
+}
+
+}
+
+int main() {
+  test_manifest_parsing();
+  test_options_and_validation();
+  test_probe_and_registry();
+  return 0;
+}
