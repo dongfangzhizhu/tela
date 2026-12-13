@@ -3,8 +3,12 @@
 #include "core/arena.h"
 #include "core/check.h"
 #include "core/cuda_raii.h"
+#include "engine/pipeline.h"
 #include "gpu/profile.h"
+#include "models/h3/audio_vae.h"
+#include "models/qwen3vl/qwen3vl.h"
 #include "models/realita/dit_streaming.h"
+#include "models/realita/streaming_vae.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -32,7 +36,7 @@ bool all_finite_and_nonzero(const std::vector<float>& v) {
 
 }
 
-int main() {
+int main() try {
   int dev_count = 0;
   if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count == 0) return 77;
   const char* env_dir = std::getenv("TELA_REALITA_MODEL_DIR");
@@ -41,6 +45,30 @@ int main() {
   const std::filesystem::path root(env_dir);
   const std::filesystem::path dit_dir = root / "transformer_realita";
   if (!std::filesystem::exists(dit_dir)) return 77;
+
+  const auto probed = engine::probe_model(dit_dir);
+  require(probed.has_value() && std::string_view(probed->spec.family) == "realita",
+          "engine::probe_model detects transformer_realita as realita");
+
+  const std::filesystem::path audio_vae_path = root / "audio_vae" / "diffusion_pytorch_model.safetensors";
+  if (std::filesystem::exists(audio_vae_path)) {
+    auto aud_dec = audio_vae::DecoderHostModel::load(audio_vae_path);
+    const int ctx_lat = audio_decoder_context_latents(*aud_dec);
+    require(ctx_lat >= 30 && ctx_lat <= 45, "real Audio VAE decoder loaded with weight_norm folding");
+    auto aud_enc = audio_vae::HostModel::load(audio_vae_path);
+    require(aud_enc->weight_bytes > 0, "real Audio VAE encoder loaded with weight_norm folding");
+  }
+
+  const std::filesystem::path te_dir = root / "text_encoder";
+  const std::filesystem::path tok_dir = root / "tokenizer";
+  if (std::filesystem::exists(te_dir) && std::filesystem::exists(tok_dir)) {
+    text_encoder::OpenOptions te_opts;
+    te_opts.precision = text_encoder::WeightPrecision::bf16;
+    te_opts.load_vision = true;
+    auto te = text_encoder::open(te_dir, tok_dir, te_opts);
+    require(text_encoder::config(*te).hidden == k_text_dim, "real Qwen3-VL text_encoder opened");
+    text_encoder::release_vram(*te);
+  }
 
   gpu::Stream stream = gpu::Stream::create(true, true);
   const gpu::Facts facts = gpu::read(0);
@@ -123,4 +151,7 @@ int main() {
   std::cout << "realita_dit_smoke: 50-block BF16 streaming forward OK, kv_cache="
             << (cache.allocated_bytes() / (1024 * 1024)) << " MiB\n";
   return 0;
+} catch (const std::exception& e) {
+  std::cout << "realita_dit_smoke ERROR: " << e.what() << std::endl;
+  return 1;
 }

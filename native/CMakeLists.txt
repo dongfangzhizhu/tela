@@ -275,6 +275,7 @@ add_library(tela_h3_audio_vae STATIC
   src/models/h3/kernels/audio_vae_kernels.cu
 )
 target_link_libraries(tela_h3_audio_vae PUBLIC tela_common)
+target_include_directories(tela_h3_audio_vae SYSTEM PRIVATE third_party)
 tela_apply_warnings(tela_h3_audio_vae)
 
 add_library(tela_h3_latent_upscaler STATIC
@@ -762,5 +763,5 @@ if(TELA_TESTS)
   tela_add_test(l1 vae_blend_per_batch tests/l1/vae_blend_per_batch.cu tela_h3_video_vae)
   tela_add_test(l1 wan_vae_parity tests/l1/wan_vae_parity.cpp tela_wan_vae)
   tela_add_test(l1 h3_latent_upscaler_parity tests/l1/latent_upscaler_parity.cpp tela_h3_latent_upscaler)
-  tela_add_test(l1 realita_dit_smoke tests/l1/realita_dit_smoke.cpp tela_realita)
+  tela_add_test(l1 realita_dit_smoke tests/l1/realita_dit_smoke.cpp tela_realita tela_engine)
 endif()
