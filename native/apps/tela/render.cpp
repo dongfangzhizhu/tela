@@ -872,6 +872,8 @@ void run_shots(const RenderCli& cli) {
       check_opts.push_back(ff_key + "=" + (sf.chains_prev ? "chain" : sf.first));
     if (!lf_key.empty() && sf.last != "off") check_opts.push_back(lf_key + "=" + sf.last);
     if (eff_refs.has_prompt_refs()) check_opts.push_back("prompt-refs=" + prompt_refs_value(eff_refs));
+    if (!v2a_source_video(check_opts).empty())
+      throw std::runtime_error(tag + "cannot use --lock-video / --v2a in --shots");
     preflight_validate_options(check_opts);
   }
   validate_shot_media_upfront(shots);

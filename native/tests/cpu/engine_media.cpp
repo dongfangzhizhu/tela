@@ -489,7 +489,10 @@ int main() {
 
       const fs::path remuxed_mp4 = dir / "v2a_remux.mp4";
       engine::remux_video_with_audio(src_mp4, sine.data(), samples, rate, remuxed_mp4);
-      check::require(!fs::exists(fs::path(remuxed_mp4).concat(".f32")), "remux left behind temp .f32");
+      for (const auto& entry : fs::directory_iterator(dir)) {
+        const std::string name = entry.path().filename().string();
+        check::require(name.find(".f32") == std::string::npos, "remux left behind temp file: " + name);
+      }
       const engine::Clip orig = engine::read_clip(src_mp4);
       const engine::Clip back = engine::read_clip(remuxed_mp4);
       check::require(back.count == orig.count && back.width == orig.width && back.height == orig.height,

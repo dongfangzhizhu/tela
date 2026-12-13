@@ -496,11 +496,15 @@ struct StepCacheRunner {
   void snapshot(const Buffers& b, cudaStream_t stream) {
     if (!active) return;
     if (have_prev) {
-      if (!(video_locked && cache_audio))
+      const bool audio_only_cache = video_locked && cache_audio;
+      if (!audio_only_cache)
         plan::rel_l1_accum_gpu(b.denoised, prev_dev, video_floats, sums_dev, stream);
       if (cache_audio)
         plan::rel_l1_accum_gpu(b.denoised + video_floats, prev_dev + video_floats, audio_floats, sums_dev + 2, stream);
-      CUDA_CHECK(cudaMemcpyAsync(h_sums, sums_dev, (cache_audio ? 4 : 2) * sizeof(double), cudaMemcpyDeviceToHost, stream));
+      if (audio_only_cache)
+        CUDA_CHECK(cudaMemcpyAsync(h_sums + 2, sums_dev + 2, 2 * sizeof(double), cudaMemcpyDeviceToHost, stream));
+      else
+        CUDA_CHECK(cudaMemcpyAsync(h_sums, sums_dev, (cache_audio ? 4 : 2) * sizeof(double), cudaMemcpyDeviceToHost, stream));
       pending_metric = true;
       if (use_taylor) {
         std::swap(prev_dev, prev2_dev);
@@ -514,7 +518,7 @@ struct StepCacheRunner {
 
   void finish_snapshot() {
     if (!pending_metric) return;
-    last_rel_l1 = float(h_sums[0] / (h_sums[1] + 1e-8));
+    if (!(video_locked && cache_audio)) last_rel_l1 = float(h_sums[0] / (h_sums[1] + 1e-8));
     if (cache_audio) {
       last_audio_rel_l1 = float(h_sums[2] / (h_sums[3] + 1e-8));
       if (video_locked) last_rel_l1 = last_audio_rel_l1;
