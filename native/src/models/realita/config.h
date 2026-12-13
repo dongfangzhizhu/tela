@@ -46,6 +46,8 @@ inline constexpr int k_text_dim = 5120;
 inline constexpr int k_freq_dim = 256;
 inline constexpr int k_time_embed_hidden = 5376;
 inline constexpr int k_time_embed_dim = 2688;
+inline constexpr int k_curve_dim = 16;
+inline constexpr int k_curve_rows = 1025;
 inline constexpr float k_norm_eps = 1e-5f;
 
 enum class TaskKind : std::uint8_t {

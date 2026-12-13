@@ -407,6 +407,7 @@ add_library(tela_realita STATIC
   src/models/realita/kv_cache.cpp
   src/models/realita/streaming_vae.cpp
   src/models/realita/dit_streaming.cpp
+  src/models/realita/dit_quantize.cpp
   src/models/realita/options.cpp
   src/models/realita/pipeline.cpp
   src/models/realita/kernels/rope_kv.cu

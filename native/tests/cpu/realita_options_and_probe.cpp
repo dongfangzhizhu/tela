@@ -2,6 +2,7 @@
 
 #include "core/parse.h"
 #include "engine/pipeline.h"
+#include "models/realita/dit_quantize.h"
 #include "models/realita/options.h"
 
 #include <nlohmann/json.hpp>
@@ -134,11 +135,31 @@ void test_probe_and_registry() {
   fs::remove_all(tmp, ec);
 }
 
+void test_curve_svd() {
+  constexpr int k_rows = 65;
+  constexpr int k_cols = 32;
+  constexpr int k_rank = 4;
+  std::vector<float> mat(std::size_t(k_rows) * k_cols);
+  for (int r = 0; r < k_rows; ++r) {
+    const double t = double(r) / double(k_rows - 1);
+    for (int c = 0; c < k_cols; ++c) {
+      mat[std::size_t(r) * k_cols + c] =
+          static_cast<float>(std::sin(3.0 * t + 0.1 * c) + 0.5 * std::cos(7.0 * t - 0.2 * c));
+    }
+  }
+  const CurveSvd svd = compute_curve_svd(mat, k_rows, k_cols, k_rank);
+  require(svd.rel_error < 1e-4, "rank-4 SVD accurately captures smooth trig curve");
+  const std::vector<float> ts = {0.0f, 0.5f, 1.0f};
+  const std::vector<float> sampled = sample_curve_table(svd.curve_table, k_rows, k_rank, ts);
+  require(sampled.size() == ts.size() * k_rank, "sampled curve shape");
+}
+
 }
 
 int main() {
   test_manifest_parsing();
   test_options_and_validation();
   test_probe_and_registry();
+  test_curve_svd();
   return 0;
 }

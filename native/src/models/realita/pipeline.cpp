@@ -8,6 +8,7 @@
 #include "models/h3/audio_vae.h"
 #include "models/h3/video_vae.h"
 #include "models/qwen3vl/qwen3vl.h"
+#include "models/realita/dit_quantize.h"
 #include "models/realita/dit_streaming.h"
 #include "models/realita/kv_cache.h"
 #include "models/realita/options.h"
@@ -517,7 +518,7 @@ engine::Family family() {
       .validate = validate,
       .find_default_ckpt = nullptr,
       .create = make,
-      .quantize = nullptr,
+      .quantize = quantize_checkpoint,
       .resolve_alias = nullptr,
   };
 }

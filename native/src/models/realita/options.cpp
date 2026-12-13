@@ -26,7 +26,8 @@ bool has_h3_dit_tensors(const Safetensors& st) noexcept {
     const std::string p(pfx);
     if ((st.has(p + "proj_in.weight") || st.has(p + "x_embedder.weight")) &&
         (st.has(p + "blocks.0.attn.to_qkv.weight") || st.has(p + "transformer_blocks.0.attn.to_qkv.weight") ||
-         st.has(p + "blocks.0.attn.to_q.weight") || st.has(p + "transformer_blocks.0.attn.to_q.weight"))) {
+         st.has(p + "blocks.0.attn.to_q.weight") || st.has(p + "transformer_blocks.0.attn.to_q.weight") ||
+         st.has(p + "transformer_blocks.0.qkv.qweight"))) {
       return true;
     }
   }
