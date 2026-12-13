@@ -260,7 +260,7 @@ void ReblockCache::prepare(int blocks, int sparse, int heads, bool use_stage, st
     prefetched_block_ = -1, d2h_pending_ = false;
     return;
   }
-  if (!pinned_ || pinned_->size() < need)
+  if (!pinned_ || pinned_->size() != need)
     pinned_ = try_pin(need, os::host_pin_headroom_bytes());
   if (!use_stage) {
     dev_stage_.release();

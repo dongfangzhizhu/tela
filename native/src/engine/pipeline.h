@@ -39,6 +39,7 @@ struct OptionDef {
   bool repeatable = false;
   bool allow_at_file = false;
   bool allow_colon_suffix = false;
+  bool family_scoped = false;
 };
 
 struct ResidencyStatus {

@@ -50,6 +50,12 @@ struct PromptRefs {
   bool operator==(const PromptRefs&) const = default;
 };
 
+struct SparkOption {
+  bool enabled = false;
+  std::uint64_t dense_block_mask = 0;
+  bool operator==(const SparkOption&) const = default;
+};
+
 struct CondNoiseAug {
   std::optional<float> visual;
   std::optional<float> audio;
@@ -100,7 +106,7 @@ struct Options {
   linear::Format quantize_format = linear::Format::int4;
   bool is_nvfp4_hadamard = false;
   std::optional<plan::CudaGraph> cuda_graph;
-  std::vector<std::string> spark_specs;
+  SparkOption spark;
   CondNoiseAug cond_noise_aug;
   gpu::Overrides overrides;
   std::string text_quant;

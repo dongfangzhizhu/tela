@@ -72,7 +72,7 @@ void test_engine_parse_core_and_extra() {
       "custom-flag=42",
   };
   require(o.extra == expected_extra, "non-engine options forwarded in order to opts.extra");
-  require(o.spark_specs == std::vector<std::string>{""}, "bare spark flag parsed into opts.spark_specs");
+  require(o.spark.enabled, "bare spark flag parsed into opts.spark");
 
   const engine::Options cleared = parse_opts({"lora=none"}, o);
   const std::vector<std::string> expected_cleared_extra = {
@@ -86,7 +86,7 @@ void test_engine_parse_core_and_extra() {
 
   const engine::Options reset = parse_opts({"reset=on", "cfg=1.0"}, o);
   require(reset.has_reset && reset.checkpoint.empty() && reset.extra.empty() && reset.loras.empty() &&
-              reset.spark_specs.empty() && reset.text_quant.empty() && !reset.has_explicit_text_quant &&
+              !reset.spark.enabled && reset.spark.dense_block_mask == 0 && reset.text_quant.empty() && !reset.has_explicit_text_quant &&
               std::fabs(reset.cfg_scale - 1.0f) < 1e-6f,
           "reset=on clears all prior state including extra");
 

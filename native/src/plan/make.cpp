@@ -208,12 +208,11 @@ bool is_dense_block(const Settings& settings, int block) noexcept {
 bool is_dense_step(const Settings& settings, const Position& at) {
   if (settings.variant == Variant::dense || at.step < warmup_steps(settings, at.steps) || at.layout->rows < settings.min_rows)
     return true;
-  if (is_dense_block(settings, at.block)) return true;
   if (!spark_rows_in_range(*at.layout)) {
     if (at.block == 0 && at.step == warmup_steps(settings, at.steps)) log_spark_fallback(*at.layout);
     return true;
   }
-  return false;
+  return is_dense_block(settings, at.block);
 }
 
 bool all_blocks_dense(const Settings& settings, int step, int steps, int blocks, const plan::Layout& layout) {
@@ -504,10 +503,35 @@ bool set(Settings& settings, std::string_view key, std::string_view value, int m
     settings.reuse_blocks = enable_adaptive ? default_reuse : 0;
     settings.reuse_adaptive = enable_adaptive;
   };
+  auto apply_spark_param = [&](std::string_view mk, std::string_view mv) -> bool {
+    if (mk == "topk") {
+      const float v = number<float>(key, value, mv);
+      if (!(v > 0.f && v < 1.f)) fail(key, value, "topk must be in (0, 1)");
+      settings.topk = v;
+    } else if (mk == "warmup") {
+      const float v = number<float>(key, value, mv);
+      if (!(v >= 0.f && v <= 1.f)) fail(key, value, "warmup must be in [0, 1]");
+      settings.warmup = v;
+    } else if (mk == "min-rows") {
+      const int v = number<int>(key, value, mv);
+      if (v < 0) fail(key, value, "min-rows must be 0 or more");
+      settings.min_rows = v;
+    } else if (mk == "tau") {
+      const float v = number<float>(key, value, mv);
+      if (!(v > 0.f && v < std::numeric_limits<float>::infinity())) fail(key, value, "tau must be positive and finite");
+      settings.tau = v;
+    } else if (mk == "reblock-reuse") {
+      settings.reblock_reuse = parse_on_off(key, mv);
+    } else {
+      return false;
+    }
+    return true;
+  };
   if (k == "spark") {
     const std::vector<std::string_view> tokens = parse::split_colon_modifiers(value);
     const std::string_view head = tokens.empty() ? std::string_view{} : parse::trim(tokens[0]);
     settings.variant = parse_on_off(key, head) ? Variant::spark : Variant::dense;
+    if (settings.variant == Variant::dense) settings.dense_block_mask = 0;
     for (std::size_t i = 1; i < tokens.size(); ++i) {
       const std::string_view tok = parse::trim(tokens[i]);
       if (tok.empty()) fail(key, value, "empty modifier after ':'");
@@ -517,49 +541,15 @@ bool set(Settings& settings, std::string_view key, std::string_view value, int m
       std::string mk = parse::ascii_lower(parse::trim(tok.substr(0, eq)));
       std::replace(mk.begin(), mk.end(), '_', '-');
       const std::string_view mv = parse::trim(tok.substr(eq + 1));
+      if (mv.empty()) fail(key, value, "empty value for modifier '" + mk + "'");
       if (mk == "dense") {
         settings.dense_block_mask = parse_dense_layers(key, mv, max_blocks);
-      } else if (mk == "topk") {
-        const float v = number<float>(key, value, mv);
-        if (!(v > 0.f && v < 1.f)) fail(key, value, "topk must be in (0, 1)");
-        settings.topk = v;
-      } else if (mk == "warmup") {
-        const float v = number<float>(key, value, mv);
-        if (!(v >= 0.f && v <= 1.f)) fail(key, value, "warmup must be in [0, 1]");
-        settings.warmup = v;
-      } else if (mk == "min-rows") {
-        const int v = number<int>(key, value, mv);
-        if (v < 0) fail(key, value, "min-rows must be 0 or more");
-        settings.min_rows = v;
-      } else if (mk == "tau") {
-        const float v = number<float>(key, value, mv);
-        if (!(v > 0.f && v < std::numeric_limits<float>::infinity())) fail(key, value, "tau must be positive and finite");
-        settings.tau = v;
-      } else if (mk == "reblock-reuse") {
-        settings.reblock_reuse = parse_on_off(key, mv);
-      } else {
+      } else if (!apply_spark_param(mk, mv)) {
         fail(key, value,
              "unknown spark modifier '" + mk + "' (expected dense, topk, warmup, min-rows, tau, or reblock-reuse)");
       }
     }
-  } else if (k == "spark-warmup") {
-    const float v = number<float>(key, value, value);
-    if (!(v >= 0.f && v <= 1.f)) fail(key, value, "must be in [0, 1]");
-    settings.warmup = v;
-  } else if (k == "spark-min-rows") {
-    const int v = number<int>(key, value, value);
-    if (v < 0) fail(key, value, "must be 0 or more");
-    settings.min_rows = v;
-  } else if (k == "spark-topk") {
-    const float v = number<float>(key, value, value);
-    if (!(v > 0.f && v < 1.f)) fail(key, value, "must be in (0, 1)");
-    settings.topk = v;
-  } else if (k == "spark-tau") {
-    const float v = number<float>(key, value, value);
-    if (!(v > 0.f && v < std::numeric_limits<float>::infinity())) fail(key, value, "must be positive and finite");
-    settings.tau = v;
-  } else if (k == "spark-reblock-reuse") {
-    settings.reblock_reuse = parse_on_off(key, value);
+  } else if (k.starts_with("spark-") && apply_spark_param(std::string_view(k).substr(6), value)) {
   } else if (k == "step-cache") {
     if (value == "off") {
       settings.step_cache = StepCache::off;

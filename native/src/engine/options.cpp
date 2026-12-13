@@ -315,8 +315,11 @@ bool apply_option(Options& opts, std::string_view norm, std::string_view value, 
   }
   if (norm == "spark") {
     plan::Settings check_spark;
+    check_spark.variant = opts.spark.enabled ? plan::Variant::spark : plan::Variant::dense;
+    check_spark.dense_block_mask = opts.spark.dense_block_mask;
     plan::set(check_spark, norm, value, 64);
-    opts.spark_specs.emplace_back(value);
+    opts.spark.enabled = (check_spark.variant == plan::Variant::spark);
+    opts.spark.dense_block_mask = opts.spark.enabled ? check_spark.dense_block_mask : 0;
     return true;
   }
   if (norm == "cond-noise-aug") {
@@ -385,8 +388,8 @@ std::span<const OptionDef> option_defs() noexcept {
        false, true},
       {"control", OptionKind::media_input, HttpPolicy::upload_only},
       {"prompt-refs", OptionKind::text, HttpPolicy::deny},
-      {"spark", OptionKind::flag, HttpPolicy::allow, OptionRole::none, nullptr, false, false, true},
-      {"cond-noise-aug", OptionKind::text, HttpPolicy::allow, OptionRole::none, nullptr, false, false, true},
+      {"spark", OptionKind::flag, HttpPolicy::allow, OptionRole::none, nullptr, false, false, false, true},
+      {"cond-noise-aug", OptionKind::text, HttpPolicy::allow, OptionRole::none, nullptr, false, false, false, true},
   };
   return k_defs;
 }
@@ -682,13 +685,17 @@ CondNoiseAug parse_cond_noise_aug(std::string_view key, std::string_view value) 
 }
 
 void validate_spark(const Options& opts, const ModelSpec& spec) {
-  if (opts.spark_specs.empty()) return;
+  if (!opts.spark.enabled) return;
   if (!spec.supports_spark) {
     const std::string family = (spec.family && *spec.family) ? std::string(spec.family) : std::string("this model");
     throw ValidationError("spark: " + family + " does not support --spark", "spark");
   }
-  plan::Settings check_spark;
-  for (const std::string& v : opts.spark_specs) plan::set(check_spark, "spark", v, spec.total_blocks);
+  if (spec.total_blocks > 0 && spec.total_blocks < 64) {
+    const std::uint64_t valid = (std::uint64_t(1) << spec.total_blocks) - 1ULL;
+    if ((opts.spark.dense_block_mask & ~valid) != 0)
+      throw ValidationError("spark: dense block index out of range for " + std::to_string(spec.total_blocks) + " blocks",
+                            "spark");
+  }
 }
 
 void validate_cond_noise_aug(const Options& opts, const ModelSpec& spec) {

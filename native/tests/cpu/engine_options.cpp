@@ -182,7 +182,7 @@ void run() {
       "lora=r.safetensors:0.5:ref",
   };
   require(with_h3.extra == expected_extra, "H3-only options forwarded verbatim into opts.extra");
-  require(with_h3.spark_specs == std::vector<std::string>{"on"}, "spark=on parsed into shared engine::Options");
+  require(with_h3.spark.enabled, "spark=on parsed into shared engine::Options");
 
   TempFiles tmp("tela_cap_test");
   const fs::path dummy_ckpt = tmp.dir / "dummy_ckpt.safetensors";
@@ -230,7 +230,7 @@ void run() {
 
   require(mixed.checkpoint == "mixed.safetensors" && mixed.steps == 8 &&
               std::fabs(mixed.cfg_scale - 2.5f) < 1e-6f &&
-              mixed.spark_specs == std::vector<std::string>({"on"}) &&
+              mixed.spark.enabled &&
               mixed.extra == std::vector<std::string>({"knots=1,0.5,0"}),
           "preset splits universal and family options cleanly");
 
@@ -1414,6 +1414,9 @@ int main(int argc, char** argv) {
         const std::string_view spark_pair[] = {"spark=on:dense=0,1"};
         require(!check::error_of([&] { engine::validate_spark(engine::parse(spark_pair), no_spark_spec); }).empty(),
                 "validate_spark rejects non-Spark model families");
+        const std::string_view spark_off[] = {"spark=off"};
+        require(check::error_of([&] { engine::validate_spark(engine::parse(spark_off), no_spark_spec); }).empty(),
+                "validate_spark allows spark=off on non-Spark model families");
         const std::string_view aug_pair[] = {"cond-noise-aug=0.95"};
         require(!check::error_of([&] { engine::validate_cond_noise_aug(engine::parse(aug_pair), no_spark_spec); }).empty(),
                 "validate_cond_noise_aug rejects models without cond_noise_aug");
@@ -1428,9 +1431,16 @@ int main(int argc, char** argv) {
         const std::string_view oob_spark[] = {"spark=on:dense=0,12"};
         require(!check::error_of([&] { engine::validate_spark(engine::parse(oob_spark), small_spark); }).empty(),
                 "validate_spark rejects dense block index >= spec.total_blocks");
+        const std::string_view override_spark[] = {"spark=on:dense=0,49", "spark=on:dense=0,11"};
+        require(check::error_of([&] { engine::validate_spark(engine::parse(override_spark), small_spark); }).empty(),
+                "later spark override replaces out-of-range dense mask");
+        const std::string_view off_then_on[] = {"spark=on:dense=0,49", "spark=off", "spark=on"};
+        require(engine::parse(off_then_on).spark.dense_block_mask == 0,
+                "spark=off clears stale dense_block_mask");
 
         for (const char* bad_opt : {"cond-noise-aug=-0.1", "cond-noise-aug=1.1", "cond-noise-aug=audio=-0.01",
-                                    "cond-noise-aug=audio=1.5", "cond-noise-aug=bogus=0.5"}) {
+                                    "cond-noise-aug=audio=1.5", "cond-noise-aug=bogus=0.5",
+                                    "spark=on:dense= ", "spark=on:reblock-reuse= "}) {
           const std::vector<std::string_view> one = {bad_opt};
           require(!check::error_of([&] { (void)model::parse(one); }).empty(),
                   std::string("out-of-range option must throw: ") + bad_opt);

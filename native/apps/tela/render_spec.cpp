@@ -1129,20 +1129,39 @@ void partition_startup_options(std::span<const std::string> engine_options, Serv
 
   const std::vector<std::string_view> views(engine_options.begin(), engine_options.end());
   const engine::Options parsed = engine::parse(views);
-  for (const std::string& ex : parsed.extra) policy.startup_family_options.push_back(ex);
   for (const engine::OptionEvent& ev : parsed.history) {
     if (ev.kind != engine::OptionEvent::Kind::pair) continue;
     const auto [k, v, has_eq] = parse::split_pair(ev.text, true);
-    if (k == "checkpoint" || !engine::is_engine_option_key(k)) continue;
-    if (k == "spark" || k == "cond-noise-aug") {
+    if (k == "checkpoint") continue;
+    const engine::OptionDef* def = engine::find_option(k, nullptr);
+    if (!def || def->family_scoped) {
       policy.startup_family_options.push_back(ev.text);
       continue;
     }
     if (k == "quant" && has_eq) {
       const std::string part = ascii_lower(v.substr(0, v.find('=')));
-      if (part != "dit" && part != "attn" && part != "attn-dense" && part != "attn-sparse" && part != "text") continue;
+      if (part != "dit" && part != "attn" && part != "attn-dense" && part != "attn-sparse" && part != "text") {
+        policy.startup_family_options.push_back(ev.text);
+        continue;
+      }
     }
-    if (k == "lora" && has_eq && ascii_lower(v).ends_with(":ref")) continue;
+    if (k == "reset") {
+      policy.startup_family_options.clear();
+      policy.global_options.clear();
+      continue;
+    }
+    if (k == "lora" && has_eq) {
+      const std::string low_v = ascii_lower(v);
+      if (low_v == "none" || low_v == "off") {
+        std::erase_if(policy.startup_family_options, [](const std::string& opt) {
+          const auto [ok, ov, oeq] = parse::split_pair(opt, true);
+          return ok == "lora" && oeq && ascii_lower(ov).ends_with(":ref");
+        });
+      } else if (low_v.ends_with(":ref")) {
+        policy.startup_family_options.push_back(ev.text);
+        continue;
+      }
+    }
     policy.global_options.push_back(ev.text);
   }
   if (!parsed.has_explicit_preload_codecs) policy.global_options.insert(policy.global_options.begin(), "preload-codecs=on");

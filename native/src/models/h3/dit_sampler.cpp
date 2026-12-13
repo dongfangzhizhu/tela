@@ -57,9 +57,9 @@ void mask_input_at(const Request& request, const Latents& latents, const EvalPoi
   float audio_factor = 1.f, audio_noise_factor = 1.f;
   if (latents.mask != nullptr && request.audio_scale != 1.f) {
     const float sigma_v = std::max(eval.sigma, 1e-6f);
-    audio_factor = (sigma_v / shift_sigma(sigma_v, request.shift_video, request.shift_audio)) / request.audio_scale;
-    // Pre-divide noise by carry
-    audio_noise_factor = audio_factor * request.audio_scale;
+    const float inv_carry = sigma_v / shift_sigma(sigma_v, request.shift_video, request.shift_audio);
+    audio_factor = inv_carry / request.audio_scale;
+    audio_noise_factor = inv_carry;
   }
   steps::mask_input(x, latents.noise, latents.clean, latents.mask, x_in, latents.video_floats, latents.floats,
                     request.visual_aug, audio_factor, stream, diff_threshold_for_step(request, eval.step, false),
