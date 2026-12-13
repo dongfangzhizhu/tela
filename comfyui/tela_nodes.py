@@ -2,8 +2,8 @@ import base64
 import http.client
 import io
 import json
+import mimetypes
 import os
-import struct
 import subprocess
 import tempfile
 import time
@@ -16,6 +16,7 @@ DEFAULT_SERVER_URL = "http://127.0.0.1:8080"
 RETRY_BUDGET_S = 30.0
 RETRY_BACKOFF_INITIAL_S = 0.25
 RETRY_BACKOFF_MAX_S = 2.0
+_ORIG_URLOPEN = urllib.request.urlopen
 _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
@@ -40,7 +41,7 @@ def _http_request(
         headers["Authorization"] = f"Bearer {api_key}"
     deadline = time.monotonic() + float(retry_budget_s)
     delay_s = RETRY_BACKOFF_INITIAL_S
-    opener = _NO_PROXY_OPENER.open if _is_loopback(url) else urllib.request.urlopen
+    opener = _NO_PROXY_OPENER.open if (_is_loopback(url) and urllib.request.urlopen is _ORIG_URLOPEN) else urllib.request.urlopen
     while True:
         req = urllib.request.Request(url, data=body, headers=headers, method=method)
         try:
@@ -90,10 +91,24 @@ def _tensor_to_data_uri(image_tensor, frame_index=0):
     arr = _to_numpy(image_tensor)
     if arr.ndim == 4:
         arr = arr[frame_index]
+    if arr.ndim == 3 and arr.shape[-1] > 3:
+        arr = arr[..., :3]
     rgb = (np.clip(arr, 0.0, 1.0) * 255.0).round().astype(np.uint8)
     buf = io.BytesIO()
     Image.fromarray(rgb, mode="RGB").save(buf, format="PNG")
     return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def _file_to_data_uri(path_or_uri, default_mime="video/mp4"):
+    text = path_or_uri.strip()
+    if text.startswith("data:"):
+        return text
+    mime, _ = mimetypes.guess_type(text)
+    if not mime:
+        mime = default_mime
+    with open(text, "rb") as fp:
+        raw = fp.read()
+    return f"data:{mime};base64," + base64.b64encode(raw).decode("ascii")
 
 
 def _mask_to_data_uri(mask_tensor):
@@ -153,6 +168,7 @@ def _decode_mp4_to_tensors(mp4_path):
     import numpy as np
     import torch
 
+    abs_path = os.path.abspath(mp4_path)
     frames = []
     audio_chunks = []
     audio_sr = 32000
@@ -160,18 +176,23 @@ def _decode_mp4_to_tensors(mp4_path):
     try:
         import av
 
-        with av.open(mp4_path) as container:
-            if container.streams.video:
-                for frame in container.decode(video=0):
-                    frames.append(frame.to_ndarray(format="rgb24").astype(np.float32) / 255.0)
-        with av.open(mp4_path) as container:
-            if container.streams.audio:
-                stream = container.streams.audio[0]
-                audio_sr = int(stream.rate or 32000)
+        with av.open(abs_path) as container:
+            v_stream = container.streams.video[0] if container.streams.video else None
+            a_stream = container.streams.audio[0] if container.streams.audio else None
+            resampler = None
+            if a_stream is not None:
+                audio_sr = int(a_stream.rate or 32000)
                 resampler = av.AudioResampler(format="fltp", layout="stereo", rate=audio_sr)
-                for aframe in container.decode(audio=0):
-                    for resampled in resampler.resample(aframe):
-                        audio_chunks.append(resampled.to_ndarray())
+            streams = [s for s in (v_stream, a_stream) if s is not None]
+            if streams:
+                for packet in container.demux(streams):
+                    if v_stream is not None and packet.stream == v_stream:
+                        for frame in packet.decode():
+                            frames.append(frame.to_ndarray(format="rgb24").astype(np.float32) / 255.0)
+                    elif a_stream is not None and packet.stream == a_stream:
+                        for aframe in packet.decode():
+                            for resampled in resampler.resample(aframe):
+                                audio_chunks.append(resampled.to_ndarray())
     except ImportError:
         probe = subprocess.run(
             [
@@ -184,15 +205,20 @@ def _decode_mp4_to_tensors(mp4_path):
                 "stream=width,height",
                 "-of",
                 "csv=p=0:s=x",
-                mp4_path,
+                abs_path,
             ],
             capture_output=True,
             text=True,
             check=True,
         )
-        w, h = [int(x) for x in probe.stdout.strip().splitlines()[0].split("x")]
+        lines = [ln.strip() for ln in probe.stdout.splitlines() if ln.strip()]
+        if not lines or "x" not in lines[0]:
+            raise RuntimeError(f"ffprobe could not determine dimensions for {abs_path}")
+        w, h = [int(x) for x in lines[0].split("x", 1)]
+        if w <= 0 or h <= 0:
+            raise RuntimeError(f"invalid video dimensions {w}x{h} for {abs_path}")
         vid_raw = subprocess.run(
-            ["ffmpeg", "-v", "error", "-i", mp4_path, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+            ["ffmpeg", "-v", "error", "-i", abs_path, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
             capture_output=True,
             check=True,
         ).stdout
@@ -202,7 +228,7 @@ def _decode_mp4_to_tensors(mp4_path):
             arr = np.frombuffer(vid_raw[: n_frames * frame_bytes], dtype=np.uint8).reshape(n_frames, h, w, 3)
             frames = [arr.astype(np.float32) / 255.0]
         aud_proc = subprocess.run(
-            ["ffmpeg", "-v", "error", "-i", mp4_path, "-f", "f32le", "-ar", str(audio_sr), "-ac", "2", "-"],
+            ["ffmpeg", "-v", "error", "-i", abs_path, "-f", "f32le", "-ar", str(audio_sr), "-ac", "2", "-"],
             capture_output=True,
             check=False,
         )
@@ -212,13 +238,12 @@ def _decode_mp4_to_tensors(mp4_path):
                 inter = np.frombuffer(aud_proc.stdout[: n_samp * 8], dtype=np.float32).reshape(n_samp, 2)
                 audio_chunks.append(inter.T)
 
-    if frames:
-        if len(frames) == 1 and frames[0].ndim == 4:
-            images = torch.from_numpy(frames[0])
-        else:
-            images = torch.from_numpy(np.stack(frames, axis=0))
+    if not frames:
+        raise RuntimeError(f"decoded 0 video frames from {abs_path}")
+    if len(frames) == 1 and frames[0].ndim == 4:
+        images = torch.from_numpy(frames[0])
     else:
-        images = torch.zeros((1, 64, 64, 3), dtype=torch.float32)
+        images = torch.from_numpy(np.stack(frames, axis=0))
 
     if audio_chunks:
         cat = np.concatenate(audio_chunks, axis=1).astype(np.float32)
@@ -231,15 +256,14 @@ def _decode_mp4_to_tensors(mp4_path):
     return images, {"waveform": waveform, "sample_rate": audio_sr}
 
 
-def _resolve_server(server, fallback_url, fallback_model="", fallback_quant=""):
+def _resolve_server(server, fallback_url, override_model=""):
     if isinstance(server, dict):
         return (
             server.get("server_url", fallback_url).rstrip("/"),
-            server.get("model", fallback_model) or fallback_model,
-            server.get("quant", fallback_quant) or fallback_quant,
+            override_model or server.get("model", ""),
             server.get("api_key", ""),
         )
-    return fallback_url.rstrip("/"), fallback_model, fallback_quant, ""
+    return fallback_url.rstrip("/"), override_model, ""
 
 
 def _apply_common_bundles(payload, refs=None, inpaint=None, advanced=None):
@@ -274,7 +298,6 @@ class TelaServerConfig:
             },
             "optional": {
                 "model": ("STRING", {"default": ""}),
-                "quant": ("STRING", {"default": ""}),
                 "api_key": ("STRING", {"default": ""}),
             },
         }
@@ -284,12 +307,11 @@ class TelaServerConfig:
     FUNCTION = "configure"
     CATEGORY = "tela"
 
-    def configure(self, server_url, model="", quant="", api_key=""):
+    def configure(self, server_url, model="", api_key=""):
         return (
             {
                 "server_url": server_url.rstrip("/"),
                 "model": model.strip(),
-                "quant": quant.strip(),
                 "api_key": api_key.strip(),
             },
         )
@@ -316,7 +338,7 @@ class TelaFreeVRAM:
 
     def free_vram(self, server_url, server=None, trigger=None):
         _ = trigger
-        base, _, _, api_key = _resolve_server(server, server_url)
+        base, _, api_key = _resolve_server(server, server_url)
         resp = _json_request(base + "/free", method="POST", payload={}, api_key=api_key, timeout=60)
         return (json.dumps(resp),)
 
@@ -372,7 +394,7 @@ class TelaRefs:
                     item["window"] = window.strip()
                 out["refs"].append(item)
         if video_path.strip():
-            item = {"data": video_path.strip()}
+            item = {"data": _file_to_data_uri(video_path, "video/mp4")}
             if prompt_only:
                 item["prompt_only"] = True
             if window.strip():
@@ -410,17 +432,13 @@ class TelaAdvancedOptions:
                     ],
                     {"default": ""},
                 ),
-                "preset": ("STRING", {"default": ""}),
                 "shift": ("STRING", {"default": ""}),
                 "knots": ("STRING", {"default": ""}),
-                "lora": ("STRING", {"default": ""}),
                 "spark": (["", "on", "off"], {"default": ""}),
                 "spark_topk": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 1.0, "step": 0.05}),
                 "step_cache": (["", "off", "reuse", "tea", "taylor", "reuse+tea", "reuse+taylor"], {"default": ""}),
                 "ref_tokens": (["", "full", "codec", "pcrg"], {"default": ""}),
                 "ref_cache": (["", "auto", "off", "dna"], {"default": ""}),
-                "dwd_adapter": ("STRING", {"default": ""}),
-                "image_vae": ("STRING", {"default": ""}),
                 "extra_options": ("STRING", {"multiline": True, "default": ""}),
             },
         }
@@ -433,39 +451,29 @@ class TelaAdvancedOptions:
     def build(
         self,
         sampler="",
-        preset="",
         shift="",
         knots="",
-        lora="",
         spark="",
         spark_topk=0.0,
         step_cache="",
         ref_tokens="",
         ref_cache="",
-        dwd_adapter="",
-        image_vae="",
         extra_options="",
     ):
         opts = {}
         for k, v in (
             ("sampler", sampler),
-            ("preset", preset),
             ("shift", shift),
             ("knots", knots),
             ("spark", spark),
             ("step-cache", step_cache),
             ("ref-tokens", ref_tokens),
             ("ref-cache", ref_cache),
-            ("dwd-adapter", dwd_adapter),
-            ("image-vae", image_vae),
         ):
             if isinstance(v, str) and v.strip():
                 opts[k] = v.strip()
         if spark_topk > 0.0:
             opts["spark-topk"] = float(spark_topk)
-        if lora.strip():
-            loras = [ln.strip() for ln in lora.splitlines() if ln.strip()]
-            opts["lora"] = loras if len(loras) > 1 else loras[0]
         extras = [ln.strip() for ln in extra_options.splitlines() if ln.strip()]
         if extras:
             opts["extra_options"] = extras
@@ -487,7 +495,6 @@ class TelaInpaint:
                 "mask_invert": ("BOOLEAN", {"default": False}),
                 "mask_grow": ("INT", {"default": 0, "min": 0, "max": 256}),
                 "mask_feather": ("INT", {"default": 0, "min": 0, "max": 256}),
-                "lock_video": ("BOOLEAN", {"default": False}),
             },
         }
 
@@ -507,14 +514,13 @@ class TelaInpaint:
         mask_invert=False,
         mask_grow=0,
         mask_feather=0,
-        lock_video=False,
     ):
         out = {
             "denoise": float(denoise),
             "diff-diffusion": diff_diffusion,
         }
         if canvas_video_path.strip():
-            out["canvas"] = canvas_video_path.strip()
+            out["canvas"] = _file_to_data_uri(canvas_video_path, "video/mp4")
         elif canvas_image is not None:
             out["canvas"] = _tensor_to_data_uri(canvas_image)
         if mask is not None:
@@ -527,8 +533,6 @@ class TelaInpaint:
             out["mask_grow"] = int(mask_grow)
         if mask_feather > 0:
             out["mask_feather"] = int(mask_feather)
-        if lock_video:
-            out["lock-video"] = True
         return (out,)
 
 
@@ -550,7 +554,7 @@ class TelaRefModList:
     CATEGORY = "tela"
 
     def list_refmods(self, server_url, server=None):
-        base, _, _, api_key = _resolve_server(server, server_url)
+        base, _, api_key = _resolve_server(server, server_url)
         resp = _json_request(base + "/v1/refmods", method="GET", api_key=api_key, timeout=30)
         return (json.dumps(resp),)
 
@@ -570,10 +574,10 @@ class TelaImageRender:
             "optional": {
                 "model": ("STRING", {"default": ""}),
                 "quant": ("STRING", {"default": ""}),
+                "ref_image": ("IMAGE",),
                 "prompt_neg": ("STRING", {"multiline": True, "default": ""}),
                 "server": ("TELA_SERVER",),
                 "refs": ("TELA_REFS",),
-                "ref_image": ("IMAGE",),
                 "inpaint": ("TELA_INPAINT",),
                 "advanced": ("TELA_OPTS",),
             },
@@ -594,14 +598,15 @@ class TelaImageRender:
         cfg,
         model="",
         quant="",
+        ref_image=None,
         prompt_neg="",
         server=None,
         refs=None,
-        ref_image=None,
         inpaint=None,
         advanced=None,
     ):
-        base, eff_model, eff_quant, api_key = _resolve_server(server, server_url, model.strip(), quant.strip())
+        _ = quant
+        base, eff_model, api_key = _resolve_server(server, server_url, model.strip())
         payload = {"prompt": prompt, "size": size, "seed": int(seed), "response_format": "b64_json"}
         if prompt_neg.strip():
             payload["prompt-neg"] = prompt_neg
@@ -611,8 +616,6 @@ class TelaImageRender:
             payload["cfg"] = float(cfg)
         if eff_model:
             payload["model"] = eff_model
-        if eff_quant:
-            payload["quant"] = eff_quant
 
         _apply_common_bundles(payload, refs=refs, inpaint=inpaint, advanced=advanced)
         endpoint = "/v1/images/generations"
@@ -642,15 +645,17 @@ class TelaVideoRender:
             "optional": {
                 "model": ("STRING", {"default": ""}),
                 "quant": ("STRING", {"default": ""}),
-                "prompt_neg": ("STRING", {"multiline": True, "default": ""}),
                 "steps": ("INT", {"default": 0, "min": 0, "max": 100}),
                 "cfg": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 20.0, "step": 0.1}),
+                "poll_interval_s": ("FLOAT", {"default": 0.5, "min": 0.1, "max": 10.0, "step": 0.1}),
+                "output_path": ("STRING", {"default": ""}),
+                "ref_image": ("IMAGE",),
+                "prompt_neg": ("STRING", {"multiline": True, "default": ""}),
                 "seconds": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 120.0, "step": 0.5}),
                 "first_frame": ("IMAGE",),
                 "last_frame": ("IMAGE",),
                 "server": ("TELA_SERVER",),
                 "refs": ("TELA_REFS",),
-                "ref_image": ("IMAGE",),
                 "inpaint": ("TELA_INPAINT",),
                 "advanced": ("TELA_OPTS",),
                 "remake": ("BOOLEAN", {"default": False}),
@@ -662,14 +667,12 @@ class TelaVideoRender:
                 "window_rope": (["", "local", "global"], {"default": ""}),
                 "crf": ("INT", {"default": -1, "min": -1, "max": 51}),
                 "pix_fmt": (["", "yuv420p", "yuv444p"], {"default": ""}),
-                "decode_tensors": ("BOOLEAN", {"default": True}),
-                "poll_interval_s": ("FLOAT", {"default": 0.5, "min": 0.1, "max": 10.0, "step": 0.1}),
-                "output_path": ("STRING", {"default": ""}),
+                "decode_tensors": ("BOOLEAN", {"default": False}),
             },
         }
 
-    RETURN_TYPES = ("IMAGE", "AUDIO", "STRING")
-    RETURN_NAMES = ("images", "audio", "video_path")
+    RETURN_TYPES = ("STRING", "IMAGE", "AUDIO")
+    RETURN_NAMES = ("video_path", "images", "audio")
     FUNCTION = "render"
     OUTPUT_NODE = True
     CATEGORY = "tela"
@@ -684,15 +687,17 @@ class TelaVideoRender:
         audio,
         model="",
         quant="",
-        prompt_neg="",
         steps=0,
         cfg=0.0,
+        poll_interval_s=0.5,
+        output_path="",
+        ref_image=None,
+        prompt_neg="",
         seconds=0.0,
         first_frame=None,
         last_frame=None,
         server=None,
         refs=None,
-        ref_image=None,
         inpaint=None,
         advanced=None,
         remake=False,
@@ -704,11 +709,10 @@ class TelaVideoRender:
         window_rope="",
         crf=-1,
         pix_fmt="",
-        decode_tensors=True,
-        poll_interval_s=0.5,
-        output_path="",
+        decode_tensors=False,
     ):
-        base, eff_model, eff_quant, api_key = _resolve_server(server, server_url, model.strip(), quant.strip())
+        _ = quant
+        base, eff_model, api_key = _resolve_server(server, server_url, model.strip())
         payload = {"prompt": prompt, "size": size, "seed": int(seed), "audio": audio}
         if seconds > 0.0:
             payload["seconds"] = float(seconds)
@@ -722,8 +726,6 @@ class TelaVideoRender:
             payload["cfg"] = float(cfg)
         if eff_model:
             payload["model"] = eff_model
-        if eff_quant:
-            payload["quant"] = eff_quant
         if ref_image is not None:
             payload["input_reference"] = _tensor_to_data_uri(ref_image)
         if first_frame is not None:
@@ -791,11 +793,9 @@ class TelaVideoRender:
         if decode_tensors:
             images, audio_out = _decode_mp4_to_tensors(out_file)
         else:
-            import torch
-
-            images = torch.zeros((1, 64, 64, 3), dtype=torch.float32)
-            audio_out = {"waveform": torch.zeros((1, 2, 0), dtype=torch.float32), "sample_rate": 32000}
-        return (images, audio_out, out_file)
+            images = None
+            audio_out = None
+        return (out_file, images, audio_out)
 
 
 NODE_CLASS_MAPPINGS = {

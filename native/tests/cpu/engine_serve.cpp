@@ -1134,6 +1134,10 @@ void test_structured_refs_inpaint_and_refmods() {
   require(rm_json["object"] == "list" && rm_json["data"].size() == 1 && rm_json["data"][0]["id"] == "hero",
           "GET /v1/refmods lists refmods/*.safetensors");
 
+  const auto rm_post = cli_http.Post("/v1/refmods", "{}", "application/json");
+  require(rm_post && rm_post->status == 405 && rm_post->get_header_value("Allow") == "GET",
+          "POST /v1/refmods returns 405 with Allow: GET");
+
   const std::string png_b64 = "data:image/png;base64," + cli::base64::encode("stub-png-bytes");
   const nlohmann::json body = {
       {"prompt", "edit test"},
@@ -1154,6 +1158,35 @@ void test_structured_refs_inpaint_and_refmods() {
     return o.starts_with("mask=") && o.find(":invert:grow=6:feather=4") != std::string::npos;
   });
   require(mask_it != captured.options.end(), "inpaint_mask + mask_invert/grow/feather formats mask option cleanly");
+
+  const nlohmann::json canvas_only = {
+      {"prompt", "canvas only edit"},
+      {"size", "512x512"},
+      {"canvas", png_b64},
+      {"inpaint_mask", png_b64},
+  };
+  const auto canvas_res = cli_http.Post("/v1/images/edits", canvas_only.dump(), "application/json");
+  require(canvas_res && canvas_res->status == 200, "POST /v1/images/edits accepts canvas + inpaint_mask without refs");
+
+  const nlohmann::json structured_images = {
+      {"prompt", "structured images"},
+      {"size", "512x512"},
+      {"images", nlohmann::json::array({{{"data", png_b64}, {"size", "max"}}})},
+  };
+  const auto simg_res = cli_http.Post("/v1/images/edits", structured_images.dump(), "application/json");
+  require(simg_res && simg_res->status == 200, "POST /v1/images/edits accepts structured objects in images[]");
+
+  for (const nlohmann::json& bad : std::vector<nlohmann::json>{
+           {{"prompt", "bad size"}, {"refs", nlohmann::json::array({{{"data", png_b64}, {"size", "1mp:prompt"}}})}},
+           {{"prompt", "bad win"}, {"refs", nlohmann::json::array({{{"data", png_b64}, {"window", "0:prompt"}}})}},
+           {{"prompt", "neg grow"}, {"canvas", png_b64}, {"inpaint_mask", png_b64}, {"mask_grow", -1}},
+           {{"prompt", "huge feather"}, {"canvas", png_b64}, {"inpaint_mask", png_b64}, {"mask_feather", 9999}},
+           {{"prompt", "both masks"}, {"canvas", png_b64}, {"mask", png_b64}, {"inpaint_mask", png_b64}},
+           {{"prompt", "orphan mod"}, {"canvas", png_b64}, {"mask_invert", true}},
+       }) {
+    const auto bad_res = cli_http.Post("/v1/images/edits", bad.dump(), "application/json");
+    require(bad_res && bad_res->status == 400, "invalid edit payload must return 400: " + bad.dump());
+  }
   server.stop();
 }
 
