@@ -464,8 +464,8 @@ int main() {
     }
 
     {
-      constexpr int w = 64, h = 64, frames = 12, rate = 32000;
-      const int samples = int(std::llround(double(frames) / 24.0 * rate));
+      constexpr int w = 64, h = 64, frames = 13, rate = 32000;
+      const int samples = int(std::floor(double(frames) * rate / 24.0));
       std::vector<std::uint8_t> rgb(std::size_t(frames) * w * h * 3);
       for (int f = 0; f < frames; ++f)
         for (int y = 0; y < h; ++y)
@@ -504,6 +504,7 @@ int main() {
       }
       const engine::Clip orig = engine::read_clip(src_mp4);
       const engine::Clip back = engine::read_clip(remuxed_mp4);
+      check::require(orig.count == frames, "source mp4 holds the full non-multiple-of-3 frame count");
       check::require(back.count == orig.count && back.width == orig.width && back.height == orig.height,
                      "remuxed mp4 preserves exact video dimensions and frame count");
       check::require(back.frames == orig.frames, "lossless -c:v copy remux preserves identical decoded video frames");

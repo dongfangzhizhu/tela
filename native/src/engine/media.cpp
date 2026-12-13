@@ -758,7 +758,7 @@ void remux_video_with_audio(const fs::path& src_video, const float* pcm, int sam
     const bool is_webm = (ext == ".webm");
     args = {ffmpeg, "-nostdin", "-v", "error", "-y", "-i", parse::utf8_from_path(src_video), "-f", "f32le", "-ar",
             std::to_string(rate), "-ac", "2", "-i", parse::utf8_from_path(sound), "-map", "0:v:0", "-map", "1:a:0",
-            "-c:v", "copy", "-c:a", is_webm ? "libopus" : "aac", "-b:a", "192k", "-shortest"};
+            "-c:v", "copy", "-c:a", is_webm ? "libopus" : "aac", "-b:a", "192k"};
     if (ext == ".mp4" || ext == ".mov" || ext == ".m4v") args.insert(args.end(), {"-movflags", "+faststart"});
     if (!metadata_comment.empty()) args.insert(args.end(), {"-metadata", "comment=" + std::string(metadata_comment)});
     else args.insert(args.end(), {"-metadata", "comment="});
