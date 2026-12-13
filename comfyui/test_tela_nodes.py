@@ -380,9 +380,10 @@ class TelaComposableNodesTest(unittest.TestCase):
                 video_path=vid_path,
                 refmod="hero\nvillain:0.8",
             )
-            self.assertEqual(len(refs["refs"]), 2)
+            self.assertEqual(len(refs["refs"]), 1)
+            self.assertEqual(len(refs["videos"]), 1)
             self.assertTrue(refs["refs"][0]["data"].startswith("data:image/png;base64,"))
-            self.assertTrue(refs["refs"][1]["data"].startswith("data:video/mp4;base64,"))
+            self.assertTrue(refs["videos"][0]["data"].startswith("data:video/mp4;base64,"))
             self.assertEqual(refs["refmod"], ["hero", "villain:0.8"])
 
             (inpaint,) = tela_nodes.TelaInpaint().build(

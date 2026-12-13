@@ -1111,11 +1111,13 @@ void test_structured_refs_inpaint_and_refmods() {
   const fs::path rm_dir = td.dir / "refmods";
   fs::create_directories(rm_dir);
   write_bytes(rm_dir / "hero.safetensors", "stub-refmod-bytes");
+  write_bytes(rm_dir / "alpha.safetensors", "stub-refmod-alpha");
 
   cli::RenderSpec captured{};
   cli::RenderBackend backend;
   backend.models_dir = td.dir;
   backend.default_model = "h3-test";
+  backend.api_key = "secret-key-137";
   backend.vram_mb = [] { return std::pair<std::uint64_t, std::uint64_t>{20000, 24000}; };
   backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn&) -> cli::RenderResult {
     captured = spec;
@@ -1127,37 +1129,47 @@ void test_structured_refs_inpaint_and_refmods() {
   server.start();
   server.set_ready(true);
   httplib::Client cli_http("127.0.0.1", server.port());
+  const httplib::Headers auth = {{"Authorization", "Bearer secret-key-137"}};
 
-  const auto rm_res = cli_http.Get("/v1/refmods");
+  const auto rm_unauth = cli_http.Get("/v1/refmods");
+  require(rm_unauth && rm_unauth->status == 401, "GET /v1/refmods returns 401 without Bearer token");
+
+  const auto rm_res = cli_http.Get("/v1/refmods", auth);
   require(rm_res && rm_res->status == 200, "GET /v1/refmods returns 200");
   const auto rm_json = nlohmann::json::parse(rm_res->body);
-  require(rm_json["object"] == "list" && rm_json["data"].size() == 1 && rm_json["data"][0]["id"] == "hero",
-          "GET /v1/refmods lists refmods/*.safetensors");
+  require(rm_json["object"] == "list" && rm_json["data"].size() == 2 &&
+              rm_json["data"][0]["id"] == "alpha" && rm_json["data"][1]["id"] == "hero",
+          "GET /v1/refmods lists refmods/*.safetensors sorted deterministically");
 
-  const auto rm_post = cli_http.Post("/v1/refmods", "{}", "application/json");
+  const auto rm_post = cli_http.Post("/v1/refmods", auth, "{}", "application/json");
   require(rm_post && rm_post->status == 405 && rm_post->get_header_value("Allow") == "GET",
           "POST /v1/refmods returns 405 with Allow: GET");
 
+  // 1x1 RGBA PNG with alpha=0 (transparent) so convert_openai_rgba_mask triggers
+  const std::string rgba_png_b64 =
+      "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
   const std::string png_b64 = "data:image/png;base64," + cli::base64::encode("stub-png-bytes");
   const nlohmann::json body = {
       {"prompt", "edit test"},
       {"size", "512x512"},
       {"canvas", png_b64},
       {"refs", nlohmann::json::array({{{"data", png_b64}, {"size", "1mp"}, {"prompt_only", true}, {"window", "0..1"}}})},
-      {"inpaint_mask", png_b64},
+      {"inpaint_mask", rgba_png_b64},
       {"mask_invert", true},
       {"mask_grow", 6},
       {"mask_feather", 4},
   };
-  const auto edit_res = cli_http.Post("/v1/images/edits", body.dump(), "application/json");
+  const auto edit_res = cli_http.Post("/v1/images/edits", auth, body.dump(), "application/json");
   require(edit_res && edit_res->status == 200,
           "POST /v1/images/edits with structured refs & inpaint_mask succeeds: " + (edit_res ? edit_res->body : "null"));
   require(!captured.refs.empty() && captured.refs[0].find(":1mp:w0-1:prompt") != std::string::npos,
           "structured ref object attaches :size:w<range>:prompt suffixes");
   const auto mask_it = std::find_if(captured.options.begin(), captured.options.end(), [](const std::string& o) {
-    return o.starts_with("mask=") && o.find(":invert:grow=6:feather=4") != std::string::npos;
+    return o.starts_with("mask=") && o.find("mask_alpha_") != std::string::npos &&
+           o.find(":invert:grow=6:feather=4") != std::string::npos;
   });
-  require(mask_it != captured.options.end(), "inpaint_mask + mask_invert/grow/feather formats mask option cleanly");
+  require(mask_it != captured.options.end(),
+          "RGBA alpha inpaint_mask runs convert_openai_rgba_mask before appending modifiers");
 
   const nlohmann::json canvas_only = {
       {"prompt", "canvas only edit"},
@@ -1165,7 +1177,7 @@ void test_structured_refs_inpaint_and_refmods() {
       {"canvas", png_b64},
       {"inpaint_mask", png_b64},
   };
-  const auto canvas_res = cli_http.Post("/v1/images/edits", canvas_only.dump(), "application/json");
+  const auto canvas_res = cli_http.Post("/v1/images/edits", auth, canvas_only.dump(), "application/json");
   require(canvas_res && canvas_res->status == 200, "POST /v1/images/edits accepts canvas + inpaint_mask without refs");
 
   const nlohmann::json structured_images = {
@@ -1173,8 +1185,32 @@ void test_structured_refs_inpaint_and_refmods() {
       {"size", "512x512"},
       {"images", nlohmann::json::array({{{"data", png_b64}, {"size", "max"}}})},
   };
-  const auto simg_res = cli_http.Post("/v1/images/edits", structured_images.dump(), "application/json");
+  const auto simg_res = cli_http.Post("/v1/images/edits", auth, structured_images.dump(), "application/json");
   require(simg_res && simg_res->status == 200, "POST /v1/images/edits accepts structured objects in images[]");
+
+  const nlohmann::json vid_body = {
+      {"prompt", "video mask test"},
+      {"size", "512x512"},
+      {"frames", 5},
+      {"canvas", png_b64},
+      {"refs", nlohmann::json::array({{{"data", png_b64}, {"size", "1mp"}, {"window", "0..1"}}})},
+      {"inpaint_mask", rgba_png_b64},
+      {"mask_invert", true},
+      {"mask_grow", 4},
+      {"mask_feather", 2},
+  };
+  const auto vid_res = cli_http.Post("/v1/videos", auth, vid_body.dump(), "application/json");
+  require(vid_res && (vid_res->status == 200 || vid_res->status == 202),
+          "POST /v1/videos accepts structured refs + inpaint_mask + modifiers: " + (vid_res ? vid_res->body : "null"));
+
+  const nlohmann::json vid_conflict = {
+      {"prompt", "video mask conflict"},
+      {"frames", 5},
+      {"mask", png_b64},
+      {"inpaint_mask", png_b64},
+  };
+  const auto vid_bad = cli_http.Post("/v1/videos", auth, vid_conflict.dump(), "application/json");
+  require(vid_bad && vid_bad->status == 400, "POST /v1/videos rejects both mask and inpaint_mask");
 
   for (const nlohmann::json& bad : std::vector<nlohmann::json>{
            {{"prompt", "bad size"}, {"refs", nlohmann::json::array({{{"data", png_b64}, {"size", "1mp:prompt"}}})}},
@@ -1184,7 +1220,7 @@ void test_structured_refs_inpaint_and_refmods() {
            {{"prompt", "both masks"}, {"canvas", png_b64}, {"mask", png_b64}, {"inpaint_mask", png_b64}},
            {{"prompt", "orphan mod"}, {"canvas", png_b64}, {"mask_invert", true}},
        }) {
-    const auto bad_res = cli_http.Post("/v1/images/edits", bad.dump(), "application/json");
+    const auto bad_res = cli_http.Post("/v1/images/edits", auth, bad.dump(), "application/json");
     require(bad_res && bad_res->status == 400, "invalid edit payload must return 400: " + bad.dump());
   }
   server.stop();

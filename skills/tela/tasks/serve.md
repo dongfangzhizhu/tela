@@ -70,7 +70,7 @@ curl -fsS -X POST http://127.0.0.1:8765/v1/images/generations \
 Accepts `multipart/form-data` (`image`, `image[]`, `ref`, `ref[]`, `mask`) or JSON (`image`/`ref`/`images`/`refs` as file paths, base64, or `data:` URIs).
 - **Without `mask`:** reference-conditioned edit.
 - **With plain `mask`:** auto-promotes `image` to `canvas=` and sets `mask=` for localized inpainting.
-- **With mask modifiers (`:invert`, `:grow=N`, `:feather=N`), `denoise`, or `refmod`:** Top-level `"mask"` does not parse modifiers — pass `"canvas=..."`, `"mask=...:feather=12"`, `"denoise=0.8"`, or `"refmod=..."` inside `"options"` (works on both `/v1/images/edits` and `/v1/images/generations`).
+- **With mask modifiers (`:invert`, `:grow=N`, `:feather=N`), `denoise`, or `refmod`:** In JSON requests, pass `"mask"` (or `"inpaint_mask"`) together with `"mask_invert": true`, `"mask_grow": N`, and `"mask_feather": N` (0–256), or pass `"canvas=..."`, `"mask=...:feather=12"`, `"denoise=0.8"`, or `"refmod=..."` inside `"options"` (works on `/v1/images/edits`, `/v1/images/generations`, and `/v1/videos`). Also supports `GET /v1/refmods` and structured ref objects `{"data": "...", "size": "736x1312", "window": "0..1", "prompt_only": true}` in `"refs"` / `"images"` / `"videos"` / `"audios"`.
 
 ```bash
 curl -fsS -X POST http://127.0.0.1:8765/v1/images/edits \

@@ -270,6 +270,8 @@ def _apply_common_bundles(payload, refs=None, inpaint=None, advanced=None):
     if refs:
         if refs.get("refs"):
             payload.setdefault("refs", []).extend(refs["refs"])
+        if refs.get("videos"):
+            payload.setdefault("videos", []).extend(refs["videos"])
         if refs.get("audios"):
             payload.setdefault("audios", []).extend(refs["audios"])
         if refs.get("refmod"):
@@ -378,6 +380,7 @@ class TelaRefs:
     ):
         out = {
             "refs": list(prev_refs.get("refs", [])) if prev_refs else [],
+            "videos": list(prev_refs.get("videos", [])) if prev_refs else [],
             "audios": list(prev_refs.get("audios", [])) if prev_refs else [],
             "refmod": list(prev_refs.get("refmod", [])) if prev_refs else [],
         }
@@ -399,7 +402,7 @@ class TelaRefs:
                 item["prompt_only"] = True
             if window.strip():
                 item["window"] = window.strip()
-            out["refs"].append(item)
+            out["videos"].append(item)
         if audio is not None:
             out["audios"].append(_audio_to_data_uri(audio))
         if refmod.strip():
@@ -435,7 +438,7 @@ class TelaAdvancedOptions:
                 "shift": ("STRING", {"default": ""}),
                 "knots": ("STRING", {"default": ""}),
                 "spark": (["", "on", "off"], {"default": ""}),
-                "spark_topk": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 1.0, "step": 0.05}),
+                "spark_topk": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 0.95, "step": 0.05}),
                 "step_cache": (["", "off", "reuse", "tea", "taylor", "reuse+tea", "reuse+taylor"], {"default": ""}),
                 "ref_tokens": (["", "full", "codec", "pcrg"], {"default": ""}),
                 "ref_cache": (["", "auto", "off", "dna"], {"default": ""}),
