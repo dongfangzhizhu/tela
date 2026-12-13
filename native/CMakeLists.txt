@@ -403,6 +403,7 @@ add_library(tela_realita STATIC
   src/models/realita/streaming_plan.cpp
   src/models/realita/scheduler.cpp
   src/models/realita/kv_cache.cpp
+  src/models/realita/kernels/rope_kv.cu
 )
 target_link_libraries(tela_realita PUBLIC tela_h3_dit tela_h3_video_vae tela_h3_audio_vae tela_qwen3vl tela_engine_util)
 target_include_directories(tela_realita SYSTEM PRIVATE third_party)
@@ -717,6 +718,7 @@ if(TELA_TESTS)
   tela_add_test(l0 kernels_philox tests/l0/kernels_philox.cu tela_kernels)
   tela_add_test(l0 kernels_w4a8_moe tests/l0/kernels_w4a8_moe.cu tela_gpu)
   tela_add_test(l0 h3_latent_upscaler tests/l0/latent_upscaler_gpu.cu tela_h3_latent_upscaler)
+  tela_add_test(l0 realita_kernels tests/l0/realita_kernels.cpp tela_realita)
 
   tela_add_test(l1 audio_vae_decode tests/l1/audio_vae_decode.cpp tela_h3_audio_vae)
   tela_add_test(l1 audio_vae_encode tests/l1/audio_vae_encode.cpp tela_h3_audio_vae)
