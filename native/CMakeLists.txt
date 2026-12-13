@@ -399,6 +399,16 @@ if(_tela_cg_dir)
 endif()
 tela_apply_warnings(tela_h3_pipeline)
 
+add_library(tela_realita STATIC
+  src/models/realita/streaming_plan.cpp
+  src/models/realita/scheduler.cpp
+  src/models/realita/kv_cache.cpp
+)
+target_link_libraries(tela_realita PUBLIC tela_h3_dit tela_h3_video_vae tela_h3_audio_vae tela_qwen3vl tela_engine_util)
+target_include_directories(tela_realita SYSTEM PRIVATE third_party)
+target_compile_definitions(tela_realita PRIVATE TELA_STATIC TELA_ASSETS_DIR="${PROJECT_SOURCE_DIR}/assets")
+tela_apply_warnings(tela_realita)
+
 add_library(tela_engine_core_obj OBJECT
   src/engine/engine.cpp
 )
@@ -649,6 +659,7 @@ if(TELA_TESTS)
   tela_add_test(cpu health_residency tests/cpu/health_residency.cpp tela_cli_support)
   tela_add_test(cpu latent_upscaler_cpu tests/cpu/latent_upscaler_cpu.cpp tela_cli_support)
   tela_add_test(cpu ideogram4_cpu tests/cpu/ideogram4_cpu.cpp tela_ideogram4)
+  tela_add_test(cpu realita_streaming_plan tests/cpu/realita_streaming_plan.cpp tela_realita)
 
   tela_add_test(l0 basis_head tests/l0/basis_head.cu tela_h3_dit)
   tela_add_test(l0 seedvr2_ops tests/l0/seedvr2_ops.cpp tela_seedvr2)
