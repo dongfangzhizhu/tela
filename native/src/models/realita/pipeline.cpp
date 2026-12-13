@@ -35,21 +35,21 @@ constexpr int k_default_height = 544;
 constexpr int k_default_width = 960;
 constexpr int k_default_frames = k_frames_per_chunk + k_latents_per_chunk;
 
-fs::path resolve_sibling_asset(const fs::path& explicit_path, const fs::path& ckpt_root, const char* subdir,
+fs::path resolve_sibling_asset(const fs::path& explicit_path, const fs::path& ckpt_dir, const char* subdir,
                                const char* fallback_file = nullptr) {
   if (!explicit_path.empty()) return explicit_path;
-  const fs::path cand = ckpt_root / subdir;
-  if (fs::exists(cand)) {
-    if (fallback_file && fs::exists(cand / fallback_file)) return cand / fallback_file;
-    return cand;
+  for (const fs::path& base : {ckpt_dir, ckpt_dir.parent_path()}) {
+    const fs::path cand = base / subdir;
+    if (fs::exists(cand)) {
+      if (fallback_file && fs::exists(cand / fallback_file)) return cand / fallback_file;
+      return cand;
+    }
   }
   return {};
 }
 
 fs::path root_from_checkpoint(const fs::path& ckpt) {
-  fs::path p = ckpt;
-  if (fs::is_regular_file(p)) p = p.parent_path();
-  return p.parent_path();
+  return fs::is_regular_file(ckpt) ? ckpt.parent_path() : ckpt;
 }
 
 void patchify_video_latent(std::span<const float> latent, int t, int lh, int lw, std::vector<float>& rows_out) {
