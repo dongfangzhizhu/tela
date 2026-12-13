@@ -468,6 +468,7 @@ add_library(tela_cli_support STATIC
   apps/tela/serve/routes.cpp
   apps/tela/serve/http.cpp
   apps/tela/preview.cpp
+  apps/tela/pull.cpp
 )
 target_include_directories(tela_cli_support PUBLIC ${PROJECT_SOURCE_DIR}/apps/tela)
 target_include_directories(tela_cli_support SYSTEM PUBLIC ${PROJECT_SOURCE_DIR}/third_party)
@@ -479,7 +480,6 @@ add_executable(tela-cli
   apps/tela/render.cpp
   apps/tela/quantize.cpp
   apps/tela/refmod.cpp
-  apps/tela/pull.cpp
 )
 set_target_properties(tela-cli PROPERTIES OUTPUT_NAME tela)
 target_link_libraries(tela-cli PRIVATE tela_cli_support)
@@ -602,8 +602,7 @@ if(TELA_TESTS)
   tela_add_test(cpu engine_options tests/cpu/engine_options.cpp tela_cli_support)
   add_dependencies(test_engine_options tela-cli)
   tela_add_test(cpu engine_output_name tests/cpu/engine_output_name.cpp tela_cli_support)
-  tela_add_test(cpu cli_pull tests/cpu/cli_pull.cpp tela_core)
-  target_sources(test_cli_pull PRIVATE apps/tela/pull.cpp)
+  tela_add_test(cpu cli_pull tests/cpu/cli_pull.cpp tela_cli_support)
   tela_add_test(cpu engine_pack tests/cpu/engine_pack.cpp tela_engine)
   tela_add_test(cpu engine_preview tests/cpu/engine_preview.cpp tela_cli_support)
   tela_add_test(cpu engine_registry tests/cpu/engine_registry.cpp tela_engine)
