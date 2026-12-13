@@ -76,7 +76,7 @@ void write_clip(const tela_outputs& outputs, const std::filesystem::path& mp4,
                 const VideoEncodeOptions& encode = {}, double fps = 24.0,
                 std::string_view metadata_comment = {});
 void remux_video_with_audio(const std::filesystem::path& src_video, const float* pcm, int samples, int rate,
-                            const std::filesystem::path& out_path);
+                            const std::filesystem::path& out_path, std::string_view metadata_comment = {});
 void write_image(const tela_outputs& outputs, const std::filesystem::path& image,
                  std::string_view metadata_json = {});
 void concat_clips(std::span<const std::filesystem::path> inputs, const std::filesystem::path& mp4,

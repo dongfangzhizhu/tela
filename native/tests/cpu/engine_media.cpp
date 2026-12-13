@@ -478,7 +478,7 @@ int main() {
       tela_outputs src_out{};
       src_out.frames = rgb.data(), src_out.frame_count = frames, src_out.width = w, src_out.height = h;
       const fs::path src_mp4 = dir / "v2a_src.mp4";
-      engine::write_clip(src_out, src_mp4);
+      engine::write_clip(src_out, src_mp4, {}, 24.0, R"({"prompt":"stale source tag"})");
 
       std::vector<float> sine(std::size_t(samples) * 2);
       for (int i = 0; i < samples; ++i) {
@@ -488,7 +488,16 @@ int main() {
       }
 
       const fs::path remuxed_mp4 = dir / "v2a_remux.mp4";
-      engine::remux_video_with_audio(src_mp4, sine.data(), samples, rate, remuxed_mp4);
+      const std::string v2a_meta = R"({"prompt":"new v2a foley","v2a":"v2a_src.mp4"})";
+      engine::remux_video_with_audio(src_mp4, sine.data(), samples, rate, remuxed_mp4, v2a_meta);
+      const std::optional<std::string> got_meta = engine::read_media_comment(remuxed_mp4);
+      check::require(got_meta.has_value() && *got_meta == v2a_meta,
+                     "remuxed mp4 embeds new V2A metadata comment instead of stale source tag");
+      const fs::path remuxed_clean = dir / "v2a_remux_clean.mp4";
+      engine::remux_video_with_audio(src_mp4, sine.data(), samples, rate, remuxed_clean);
+      const std::optional<std::string> cleared_meta = engine::read_media_comment(remuxed_clean);
+      check::require(!cleared_meta.has_value() || cleared_meta->empty(),
+                     "remuxed mp4 with empty metadata clears inherited source comment");
       for (const auto& entry : fs::directory_iterator(dir)) {
         const std::string name = entry.path().filename().string();
         check::require(name.find(".f32") == std::string::npos, "remux left behind temp file: " + name);

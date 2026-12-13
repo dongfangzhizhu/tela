@@ -716,7 +716,7 @@ void write_clip(const tela_outputs& out, const fs::path& mp4, const VideoEncodeO
 }
 
 void remux_video_with_audio(const fs::path& src_video, const float* pcm, int samples, int rate,
-                            const fs::path& out_path) {
+                            const fs::path& out_path, std::string_view metadata_comment) {
   if (!pcm || samples <= 0 || rate <= 0) fail("remux_video_with_audio: missing stereo audio PCM");
   if (!out_path.parent_path().empty()) fs::create_directories(out_path.parent_path());
 
@@ -760,6 +760,8 @@ void remux_video_with_audio(const fs::path& src_video, const float* pcm, int sam
             std::to_string(rate), "-ac", "2", "-i", parse::utf8_from_path(sound), "-map", "0:v:0", "-map", "1:a:0",
             "-c:v", "copy", "-c:a", is_webm ? "libopus" : "aac", "-b:a", "192k", "-shortest"};
     if (ext == ".mp4" || ext == ".mov" || ext == ".m4v") args.insert(args.end(), {"-movflags", "+faststart"});
+    if (!metadata_comment.empty()) args.insert(args.end(), {"-metadata", "comment=" + std::string(metadata_comment)});
+    else args.insert(args.end(), {"-metadata", "comment="});
     args.push_back(parse::utf8_from_path(tmp_out));
   }
 

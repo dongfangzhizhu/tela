@@ -513,7 +513,8 @@ void write_output_media(const tela_outputs& outputs, const fs::path& path, const
   if (!outputs.frames && outputs.audio && outputs.audio_samples > 0) {
     if (is_image_output_ext(path))
       throw std::runtime_error("v2a: cannot write audio-only output to image path " + parse::utf8_from_path(path));
-    engine::remux_video_with_audio(remux_video, outputs.audio, outputs.audio_samples, outputs.audio_rate, path);
+    engine::remux_video_with_audio(remux_video, outputs.audio, outputs.audio_samples, outputs.audio_rate, path,
+                                   metadata_json);
   } else if (is_image_output_ext(path)) {
     engine::write_image(outputs, path, metadata_json);
   } else {
@@ -808,7 +809,14 @@ void apply_spec_field(RenderSpec& spec, std::string_view raw_key, std::string_vi
     if (!find_known_option("lock-video", family) || !find_known_option("canvas", family))
       throw BadRequest("unknown option 'v2a'", param, 400, "unknown_parameter");
     if (value.empty()) throw BadRequest("'v2a' must not be empty", param);
-    if (has_option_key(spec.options, "canvas"))
+    bool active_canvas = false;
+    for (const std::string& opt : spec.options) {
+      const auto [ok, ov, has_eq] = parse::split_pair(opt, true);
+      if (ok != "canvas") continue;
+      const std::string low_v = ascii_lower(ov);
+      active_canvas = !low_v.empty() && low_v != "off" && low_v != "none";
+    }
+    if (active_canvas)
       throw BadRequest("--v2a cannot be combined with explicit --canvas", param);
     const std::string resolved =
         (policy == SpecPolicy::http_upload && !trusted_upload_path && !(res.allow_local_paths && !value.starts_with("data:")))
@@ -914,6 +922,7 @@ void parse_spec_json(const nlohmann::json& j, RenderSpec& spec, SpecPolicy polic
     }
     const bool must_be_string =
         norm == "prompt" || norm == "prompt-neg" || norm == "model" || norm == "out" || norm == "pix-fmt" ||
+        norm == "v2a" ||
         (def && (def->kind == engine::OptionKind::media_input || def->kind == engine::OptionKind::model_asset ||
                  def->kind == engine::OptionKind::host_path));
     if (must_be_string && !val.is_string()) throw BadRequest("'" + raw_key + "' must be a string", raw_key);

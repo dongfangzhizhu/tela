@@ -201,7 +201,7 @@ RenderCli parse_args(const std::vector<std::string>& args) {
     cli.has_prompt = !cli.spec.prompt.empty();
     cli.refs = parse_refs(cli.spec.refs);
   }
-  bool cli_has_refs = false, cli_has_frames = false, cli_has_seconds = false, cli_has_model = false;
+  bool cli_has_refs = false, cli_has_frames = false, cli_has_seconds = false, cli_has_model = false, cli_has_canvas = false;
   auto begin_ref_override = [&] {
     if (!cli.from.empty() && !cli_has_refs) {
       cli.spec.refs.clear();
@@ -278,6 +278,13 @@ RenderCli parse_args(const std::vector<std::string>& args) {
         else if (norm == "seconds") { if (!cli_has_frames) cli.spec.frames = 0; cli_has_seconds = true; }
         else if (norm == "width" || norm == "height") { cli.spec.size.clear(); }
         else if (norm == "model") { cli_has_model = true; }
+        else if (norm == "v2a" && !cli.from.empty() && !cli_has_canvas) {
+          std::erase_if(cli.spec.options, [](const std::string& opt) {
+            const std::string k = parse::split_pair(opt, true).key;
+            return k == "canvas" || k == "lock-video";
+          });
+          cli.spec.has_v2a = false;
+        }
         apply_spec_field(cli.spec, norm, cur.need(key, eq), SpecPolicy::local_fs);
       } catch (const std::exception& e) {
         usage(e.what());
@@ -287,6 +294,7 @@ RenderCli parse_args(const std::vector<std::string>& args) {
       if (!def) usage("unknown option '" + norm + "'");
       const std::string val = (def->kind == engine::OptionKind::flag) ? cur.opt(eq) : cur.need(key, eq);
       try {
+        if (norm == "canvas") cli_has_canvas = true;
         apply_spec_field(cli.spec, norm, val, SpecPolicy::local_fs);
       } catch (const std::exception& e) {
         usage(e.what());
