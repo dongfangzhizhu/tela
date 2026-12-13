@@ -8,6 +8,7 @@
 #include "models/h3/audio_vae.h"
 #include "models/h3/video_vae.h"
 #include "models/qwen3vl/qwen3vl.h"
+#include "models/realita/dit_quantize.h"
 #include "models/realita/dit_streaming.h"
 #include "models/realita/streaming_vae.h"
 
@@ -157,7 +158,33 @@ int main() try {
   cache.finish_chunk(0, stream);
   gpu::sync_download(stream);
 
-  std::cout << "realita_dit_smoke: 50-block BF16 streaming forward OK, kv_cache="
+  const std::filesystem::path tmp_q =
+      std::filesystem::temp_directory_path() / "tela_realita_1block_int4.safetensors";
+  export_int4(dit_dir, tmp_q, stream, nullptr, nullptr, 1);
+  const auto q_probed = engine::probe_model(tmp_q);
+  require(q_probed.has_value() && std::string_view(q_probed->spec.family) == "realita",
+          "quantized realita checkpoint probed as realita");
+  auto q_dit = StreamingDit::load(tmp_q, profile, 0, stream, 1);
+  require(q_dit->is_quantized() && q_dit->num_blocks() == 1 && q_dit->resident_vram_bytes() > 0,
+          "quantized StreamingDit loaded 100% resident in VRAM");
+  KVCache q_cache(plan, 1, k_num_heads, k_head_dim, 0, KvDtype::fp8_e4m3);
+  q_dit->forward_condition(q_cache, plan.global_layout(), k_global_key, {},
+                           reinterpret_cast<const __nv_bfloat16*>(d_global_txt.at(0)), nullptr, nullptr, stream);
+  q_dit->forward_condition(q_cache, plan.reference_layout(), k_reference_key, std::vector<CacheKey>{k_global_key},
+                           nullptr, reinterpret_cast<const float*>(d_ref_vid.at(0)), nullptr, stream);
+  q_cache.finalize_condition();
+  q_dit->forward_condition(q_cache, plan.prompt_layout(0), prompt_key(0), plan.fixed_keys(),
+                           reinterpret_cast<const __nv_bfloat16*>(d_prompt_txt.at(0)), nullptr, nullptr, stream);
+  const ChunkVelocity q_vel = q_dit->forward_chunk(
+      q_cache, plan, 0, reinterpret_cast<const float*>(d_vid.at(0)), reinterpret_cast<const float*>(d_aud.at(0)), 1.0f,
+      1.0f, false, stream);
+  require(all_finite_and_nonzero(q_vel.video) && all_finite_and_nonzero(q_vel.audio),
+          "quantized W4A8 + FP8 KV forward finite and nonzero");
+  q_dit->release_vram();
+  std::error_code ec;
+  std::filesystem::remove(tmp_q, ec);
+
+  std::cout << "realita_dit_smoke: BF16 + W4A8-resident + FP8-KV OK, kv_cache="
             << (cache.allocated_bytes() / (1024 * 1024)) << " MiB\n";
   return 0;
 } catch (const std::exception& e) {

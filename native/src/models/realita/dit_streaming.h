@@ -5,6 +5,7 @@
 #include "core/safetensors.h"
 #include "gpu/profile.h"
 #include "kernels/attn/attn.h"
+#include "kernels/linear/linear.h"
 #include "models/realita/config.h"
 #include "models/realita/kv_cache.h"
 #include "models/realita/streaming_plan.h"
@@ -34,8 +35,10 @@ class StreamingDit {
   StreamingDit& operator=(const StreamingDit&) = delete;
 
   int num_blocks() const noexcept { return num_blocks_; }
+  bool is_quantized() const noexcept { return is_quantized_; }
   std::size_t static_vram_bytes() const noexcept { return static_arena_.capacity(); }
   std::size_t block_vram_bytes() const noexcept { return block_arena_.capacity(); }
+  std::size_t resident_vram_bytes() const noexcept { return resident_arena_.capacity(); }
 
   std::vector<__nv_bfloat16> compute_silu_temb(std::span<const float> timesteps) const;
 
@@ -69,10 +72,10 @@ class StreamingDit {
   };
 
   struct BlockPointers {
-    const __nv_bfloat16* qkv_w = nullptr;
-    const __nv_bfloat16* out_w = nullptr;
-    const __nv_bfloat16* fc1_w = nullptr;
-    const __nv_bfloat16* fc2_w = nullptr;
+    linear::Weight qkv{};
+    linear::Weight out{};
+    linear::Weight fc1{};
+    linear::Weight fc2{};
     const __nv_bfloat16* norm1_w = nullptr;
     const __nv_bfloat16* norm2_w = nullptr;
     const __nv_bfloat16* q_norm_w = nullptr;
@@ -82,10 +85,10 @@ class StreamingDit {
   };
 
   struct RefinerPointers {
-    const __nv_bfloat16* qkv_w = nullptr;
-    const __nv_bfloat16* out_w = nullptr;
-    const __nv_bfloat16* fc1_w = nullptr;
-    const __nv_bfloat16* fc2_w = nullptr;
+    linear::Weight qkv{};
+    linear::Weight out{};
+    linear::Weight fc1{};
+    linear::Weight fc2{};
     const __nv_bfloat16* norm1_w = nullptr;
     const __nv_bfloat16* norm2_w = nullptr;
     const __nv_bfloat16* q_norm_w = nullptr;
@@ -93,9 +96,10 @@ class StreamingDit {
   };
 
   StreamingDit(std::unique_ptr<Safetensors> st, std::string prefix, const gpu::Profile& profile, int device,
-               int num_blocks);
+               int num_blocks, bool is_quantized);
 
   void load_static_weights(cudaStream_t stream);
+  void load_quantized_resident(cudaStream_t stream);
   BlockPointers stage_block(int block_idx, cudaStream_t stream);
   RefinerPointers stage_refiner_block(int block_idx, cudaStream_t stream);
   void run_token_refiner(const __nv_bfloat16* raw_text, int rows, __nv_bfloat16* out_text, cudaStream_t stream);
@@ -109,16 +113,24 @@ class StreamingDit {
   gpu::Profile profile_;
   int device_ = 0;
   int num_blocks_ = k_num_blocks;
+  bool is_quantized_ = false;
+  int temb_dim_ = k_time_embed_dim;
+  int group_size_ = 64;
+  int lora_rank_ = 32;
 
   std::vector<float> time_w1_;
   std::vector<float> time_b1_;
   std::vector<float> time_w2_;
   std::vector<float> time_b2_;
+  std::vector<float> curve_table_;
 
   Arena static_arena_;
   Arena block_arena_;
+  Arena resident_arena_;
   Arena scratch_arena_;
   StaticWeights w_{};
+  std::vector<RefinerPointers> resident_refiners_;
+  std::vector<BlockPointers> resident_blocks_;
   std::unique_ptr<Pinned> pinned_stage_;
 };
 

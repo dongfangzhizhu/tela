@@ -143,7 +143,7 @@ class StreamPipeline final : public engine::Pipeline {
     if (tokenizer_path_.empty()) tokenizer_path_ = text_encoder_path_;
 
     dit_ = StreamingDit::load(checkpoint_, profile_, device_, stream);
-    quant_ = "bf16";
+    quant_ = dit_->is_quantized() ? "int4" : "bf16";
     configured_ = true;
   }
 
@@ -318,7 +318,8 @@ class StreamPipeline final : public engine::Pipeline {
     for (const MotionSegment& seg : manifest.segments) pin.segment_starts.push_back(seg.start_chunk);
 
     const StreamingPlan plan = StreamingPlan::build(pin);
-    KVCache cache(plan, dit_->num_blocks(), k_num_heads, k_head_dim, device_);
+    const KvDtype kv_dtype = profile_.facts.has_fp8 ? KvDtype::fp8_e4m3 : KvDtype::bf16;
+    KVCache cache(plan, dit_->num_blocks(), k_num_heads, k_head_dim, device_, kv_dtype);
     RenoiseScheduler sched(opts_.video_shift, opts_.audio_shift);
     sched.set_timesteps(opts_.steps);
 

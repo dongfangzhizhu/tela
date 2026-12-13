@@ -412,11 +412,16 @@ void export_int4(const std::filesystem::path& checkpoint, const std::filesystem:
 
     const auto raw = calibrator.calibrate_layer(reinterpret_cast<float*>(d_wf32.at(0)), nullptr, rows, cols,
                                                 layer_idx++, hw, stream);
-    writer.write_dev(raw.q_weight, std::size_t(rows) * (cols / 2), stream);
-    writer.write_dev(raw.w_scale_nk, std::size_t(cols / group_size) * rows * sizeof(__half), stream);
-    writer.write_dev(raw.lora_up, std::size_t(rows) * rank * sizeof(__nv_bfloat16), stream);
-    writer.write_dev(raw.lora_down_raw, std::size_t(rank) * cols * sizeof(__nv_bfloat16), stream);
-    writer.write_dev(raw.smooth_scale, std::size_t(cols) * sizeof(__nv_bfloat16), stream);
+    writer.write_dev(hw.codes, std::size_t(rows) * (cols / 2), stream);
+    writer.write_dev(hw.w_scale, std::size_t(cols / group_size) * rows * sizeof(__half), stream);
+    writer.write_dev(hw.lora_up, std::size_t(rows) * rank * sizeof(__nv_bfloat16), stream);
+    writer.write_dev(hw.lora_down, std::size_t(rank) * cols * sizeof(__nv_bfloat16), stream);
+    if (raw.smooth_scale) {
+      writer.write_dev(raw.smooth_scale, std::size_t(cols) * sizeof(__nv_bfloat16), stream);
+    } else {
+      const std::vector<__nv_bfloat16> ones(static_cast<std::size_t>(cols), __float2bfloat16(1.0f));
+      writer.write_host(ones.data(), ones.size() * sizeof(__nv_bfloat16));
+    }
   };
 
   auto write_block_linears = [&](const std::string& at) {

@@ -7,6 +7,7 @@
 #include "kernels/linear/linear.h"
 #include "kernels/norm/norm.h"
 #include "models/h3/kernels/dit_embed.h"
+#include "models/realita/dit_quantize.h"
 #include "models/realita/kernels/rope_kv.h"
 #include "nn/ctx.h"
 #include "nn/linear.h"
@@ -25,14 +26,16 @@ constexpr int k_adaln_outputs = k_modalities * 6 * k_hidden;
 constexpr int k_head_adaln_outputs = 2 * k_hidden;
 constexpr int k_rope_pairs = 48;
 
-std::string detect_prefix(const Safetensors& st) {
+std::string detect_prefix(const Safetensors& st, bool& is_quantized) {
+  is_quantized = st.has("curve_table") && st.has("transformer_blocks.0.qkv.qweight");
+  if (is_quantized) return "";
   for (const char* pfx : {"", "transformer.", "model.diffusion_model.", "diffusion_model."}) {
     const std::string p(pfx);
     if (st.has(p + "proj_in.weight") && st.has(p + "transformer_blocks.0.attn.to_q.weight")) {
       return p;
     }
   }
-  throw std::runtime_error("realita: checkpoint missing expected Diffusers MiniMaxH3 transformer keys");
+  throw std::runtime_error("realita: checkpoint missing expected MiniMaxH3 transformer keys");
 }
 
 std::vector<float> read_f32_tensor(const Safetensors& st, const std::string& name, std::size_t expected_elems) {
@@ -95,14 +98,31 @@ void copy_bf16_tensor_to_gpu(const Safetensors& st, const std::string& name, std
   gpu::sync_setup(stream);
 }
 
-nn::Linear make_bf16_linear(const __nv_bfloat16* w, int out_rows, int in_cols,
-                            const __nv_bfloat16* bias = nullptr) noexcept {
+linear::Weight make_bf16_weight(const __nv_bfloat16* w, int out_rows, int in_cols,
+                                  const __nv_bfloat16* bias = nullptr) noexcept {
   linear::Weight lw{};
   lw.rows = out_rows;
   lw.cols = in_cols;
   lw.codes = const_cast<__nv_bfloat16*>(w);
   lw.bias = bias;
-  return {.w = lw, .format = linear::Format::bf16, .path = linear::Path::base, .branch = {}, .chunk_rows = 0};
+  return lw;
+}
+
+nn::Linear make_bf16_linear(const __nv_bfloat16* w, int out_rows, int in_cols,
+                            const __nv_bfloat16* bias = nullptr) noexcept {
+  return {.w = make_bf16_weight(w, out_rows, in_cols, bias),
+          .format = linear::Format::bf16,
+          .path = linear::Path::base,
+          .branch = {},
+          .chunk_rows = 0};
+}
+
+nn::Linear make_layer_linear(const linear::Weight& lw, bool is_quantized, linear::Path quant_path) noexcept {
+  return {.w = lw,
+          .format = is_quantized ? linear::Format::int4 : linear::Format::bf16,
+          .path = is_quantized ? quant_path : linear::Path::base,
+          .branch = {},
+          .chunk_rows = 0};
 }
 
 float silu_f32(float x) noexcept {
@@ -112,12 +132,13 @@ float silu_f32(float x) noexcept {
 }
 
 StreamingDit::StreamingDit(std::unique_ptr<Safetensors> st, std::string prefix, const gpu::Profile& profile,
-                           int device, int num_blocks)
+                           int device, int num_blocks, bool is_quantized)
     : st_(std::move(st)),
       prefix_(std::move(prefix)),
       profile_(profile),
       device_(device),
-      num_blocks_(num_blocks) {}
+      num_blocks_(num_blocks),
+      is_quantized_(is_quantized) {}
 
 StreamingDit::~StreamingDit() { release_vram(); }
 
@@ -125,7 +146,10 @@ void StreamingDit::release_vram() noexcept {
   gpu::NothrowDeviceGuard guard(device_);
   static_arena_.release();
   block_arena_.release();
+  resident_arena_.release();
   scratch_arena_.release();
+  resident_refiners_.clear();
+  resident_blocks_.clear();
   w_ = {};
 }
 
@@ -136,9 +160,21 @@ std::unique_ptr<StreamingDit> StreamingDit::load(const std::filesystem::path& ch
   }
   const std::filesystem::path resolved = Safetensors::resolve_checkpoint_path(checkpoint);
   auto st = std::make_unique<Safetensors>(resolved);
-  std::string prefix = detect_prefix(*st);
-  std::unique_ptr<StreamingDit> dit(new StreamingDit(std::move(st), std::move(prefix), profile, device, max_blocks));
-  dit->load_static_weights(stream);
+  bool is_quantized = false;
+  std::string prefix = detect_prefix(*st, is_quantized);
+  int eff_blocks = max_blocks;
+  if (is_quantized) {
+    if (const auto it = st->metadata().find("tela_blocks"); it != st->metadata().end()) {
+      eff_blocks = std::min(eff_blocks, std::stoi(it->second));
+    }
+  }
+  std::unique_ptr<StreamingDit> dit(
+      new StreamingDit(std::move(st), std::move(prefix), profile, device, eff_blocks, is_quantized));
+  if (is_quantized) {
+    dit->load_quantized_resident(stream);
+  } else {
+    dit->load_static_weights(stream);
+  }
   return dit;
 }
 
@@ -238,7 +274,170 @@ void StreamingDit::load_static_weights(cudaStream_t stream) {
   gpu::sync_setup(stream);
 }
 
+void StreamingDit::load_quantized_resident(cudaStream_t stream) {
+  gpu::DeviceGuard guard(device_);
+  const auto& meta = st_->metadata();
+  if (const auto it = meta.find("tela_curve_dim"); it != meta.end()) temb_dim_ = std::stoi(it->second);
+  else temb_dim_ = k_curve_dim;
+  if (const auto it = meta.find("tela_group_size"); it != meta.end()) group_size_ = std::stoi(it->second);
+  if (const auto it = meta.find("tela_rank"); it != meta.end()) lora_rank_ = std::stoi(it->second);
+
+  curve_table_ = read_f32_tensor(*st_, "curve_table", std::size_t(k_curve_rows) * temb_dim_);
+
+  auto carve_int4 = [&](Bump& b, int rows, int cols) {
+    linear::Weight lw{};
+    lw.rows = rows;
+    lw.cols = cols;
+    lw.group_size = group_size_;
+    lw.rank = lora_rank_;
+    lw.codes = b.alloc<std::uint8_t>(std::size_t(rows) * (cols / 2), 256);
+    lw.w_scale = b.alloc<__half>(std::size_t(cols / group_size_) * rows, 256);
+    lw.lora_up = b.alloc<__nv_bfloat16>(std::size_t(rows) * lora_rank_, 256);
+    lw.lora_down = b.alloc<__nv_bfloat16>(std::size_t(lora_rank_) * cols, 256);
+    lw.smooth_scale = b.alloc<__nv_bfloat16>(cols, 256);
+    return lw;
+  };
+
+  auto carve_all = [&](Bump& b, bool record) {
+    w_.proj_in_w = b.alloc<__nv_bfloat16>(std::size_t(k_hidden) * k_video_in, 256);
+    w_.proj_in_b = b.alloc<float>(k_hidden, 256);
+    w_.audio_proj_in_w = b.alloc<__nv_bfloat16>(std::size_t(k_hidden) * k_audio_in, 256);
+    w_.audio_proj_in_b = b.alloc<float>(k_hidden, 256);
+    w_.context_w = b.alloc<__nv_bfloat16>(std::size_t(k_hidden) * k_text_dim, 256);
+    w_.context_b = b.alloc<__nv_bfloat16>(k_hidden, 256);
+    w_.refiner_final_norm = b.alloc<__nv_bfloat16>(k_hidden, 256);
+    w_.norm_out_norm = b.alloc<__nv_bfloat16>(k_hidden, 256);
+    w_.norm_out_w = b.alloc<__nv_bfloat16>(std::size_t(k_head_adaln_outputs) * temb_dim_, 256);
+    w_.norm_out_b = b.alloc<__nv_bfloat16>(k_head_adaln_outputs, 256);
+    w_.proj_out_w = b.alloc<__nv_bfloat16>(std::size_t(k_video_in) * k_hidden, 256);
+    w_.proj_out_b = b.alloc<float>(k_video_in, 256);
+    w_.audio_proj_out_w = b.alloc<__nv_bfloat16>(std::size_t(k_audio_in) * k_hidden, 256);
+    w_.audio_proj_out_b = b.alloc<float>(k_audio_in, 256);
+    w_.inv_freq = b.alloc<float>(k_rope_freqs, 256);
+
+    if (record) {
+      resident_refiners_.resize(k_num_refiner_blocks);
+      resident_blocks_.resize(static_cast<std::size_t>(num_blocks_));
+    }
+    for (int i = 0; i < k_num_refiner_blocks; ++i) {
+      RefinerPointers rp{};
+      rp.norm1_w = b.alloc<__nv_bfloat16>(k_hidden, 256);
+      rp.norm2_w = b.alloc<__nv_bfloat16>(k_hidden, 256);
+      rp.q_norm_w = b.alloc<__nv_bfloat16>(k_head_dim, 256);
+      rp.k_norm_w = b.alloc<__nv_bfloat16>(k_head_dim, 256);
+      rp.qkv = carve_int4(b, 3 * k_attn_dim, k_hidden);
+      rp.out = carve_int4(b, k_hidden, k_attn_dim);
+      rp.fc1 = carve_int4(b, 2 * k_ffn, k_hidden);
+      rp.fc2 = carve_int4(b, k_hidden, k_ffn);
+      if (record) resident_refiners_[static_cast<std::size_t>(i)] = rp;
+    }
+    for (int i = 0; i < num_blocks_; ++i) {
+      BlockPointers bp{};
+      bp.norm1_w = b.alloc<__nv_bfloat16>(k_hidden, 256);
+      bp.norm2_w = b.alloc<__nv_bfloat16>(k_hidden, 256);
+      bp.q_norm_w = b.alloc<__nv_bfloat16>(k_head_dim, 256);
+      bp.k_norm_w = b.alloc<__nv_bfloat16>(k_head_dim, 256);
+      bp.adaln_w = b.alloc<__nv_bfloat16>(std::size_t(k_adaln_outputs) * temb_dim_, 256);
+      bp.adaln_b = b.alloc<__nv_bfloat16>(k_adaln_outputs, 256);
+      bp.qkv = carve_int4(b, 3 * k_attn_dim, k_hidden);
+      bp.out = carve_int4(b, k_hidden, k_attn_dim);
+      bp.fc1 = carve_int4(b, 2 * k_ffn, k_hidden);
+      bp.fc2 = carve_int4(b, k_hidden, k_ffn);
+      if (record) resident_blocks_[static_cast<std::size_t>(i)] = bp;
+    }
+  };
+
+  Bump m = Bump::measure();
+  carve_all(m, false);
+  resident_arena_.resize(m.bytes());
+  Bump live = Bump::over(resident_arena_.at(0), resident_arena_.capacity());
+  carve_all(live, true);
+
+  const std::size_t max_piece = std::size_t(2) * k_ffn * (k_hidden / 2);
+  const os::HostMemInfo mem = os::host_mem_info();
+  const std::size_t headroom = os::host_pin_headroom_bytes();
+  const std::size_t avail = std::min(mem.available_bytes, mem.commit_available_bytes);
+  std::unique_ptr<Pinned> pin = (avail >= max_piece + headroom) ? std::make_unique<Pinned>(max_piece, headroom)
+                                                                : Pinned::unpinned(max_piece);
+
+  auto upload_raw = [&](const std::string& name, const void* dst_dev) {
+    const TensorView& tv = st_->at(name);
+    const ByteSource src = st_->slice(tv);
+    src.file->read_cached(src.offset_bytes, pin->data(), tv.bytes);
+    CUDA_CHECK(cudaMemcpyAsync(const_cast<void*>(dst_dev), pin->data(), tv.bytes, cudaMemcpyHostToDevice, stream));
+    gpu::sync_setup(stream);
+  };
+  auto upload_int4 = [&](const std::string& stem, const linear::Weight& lw) {
+    upload_raw(stem + ".qweight", lw.codes);
+    upload_raw(stem + ".w_scale", lw.w_scale);
+    upload_raw(stem + ".lora_up", lw.lora_up);
+    upload_raw(stem + ".lora_down", lw.lora_down);
+    upload_raw(stem + ".smooth", lw.smooth_scale);
+  };
+
+  upload_raw("proj_in.weight", w_.proj_in_w);
+  upload_raw("proj_in.bias", w_.proj_in_b);
+  upload_raw("audio_proj_in.weight", w_.audio_proj_in_w);
+  upload_raw("audio_proj_in.bias", w_.audio_proj_in_b);
+  upload_raw("context_embedder.weight", w_.context_w);
+  upload_raw("context_embedder.bias", w_.context_b);
+  upload_raw("token_refiner.final_norm.weight", w_.refiner_final_norm);
+  upload_raw("norm_out.norm.weight", w_.norm_out_norm);
+  upload_raw("norm_out.adaln_folded", w_.norm_out_w);
+  upload_raw("norm_out.linear.bias", w_.norm_out_b);
+  upload_raw("proj_out.weight", w_.proj_out_w);
+  upload_raw("proj_out.bias", w_.proj_out_b);
+  upload_raw("audio_proj_out.weight", w_.audio_proj_out_w);
+  upload_raw("audio_proj_out.bias", w_.audio_proj_out_b);
+
+  std::vector<float> inv_freq(k_rope_freqs);
+  for (int i = 0; i < k_rope_freqs; ++i) {
+    inv_freq[static_cast<std::size_t>(i)] =
+        1.0f / std::pow(k_rope_theta, float(2 * i) / float(2 * k_rope_freqs));
+  }
+  CUDA_CHECK(cudaMemcpyAsync(const_cast<float*>(w_.inv_freq), inv_freq.data(), inv_freq.size() * sizeof(float),
+                             cudaMemcpyHostToDevice, stream));
+
+  for (int i = 0; i < k_num_refiner_blocks; ++i) {
+    const std::string at = "token_refiner.refiner_blocks." + std::to_string(i);
+    const RefinerPointers& rp = resident_refiners_[static_cast<std::size_t>(i)];
+    upload_raw(at + ".norm1.weight", rp.norm1_w);
+    upload_raw(at + ".norm2.weight", rp.norm2_w);
+    upload_raw(at + ".attn.norm_q.weight", rp.q_norm_w);
+    upload_raw(at + ".attn.norm_k.weight", rp.k_norm_w);
+    upload_int4(at + ".qkv", rp.qkv);
+    upload_int4(at + ".out", rp.out);
+    upload_int4(at + ".fc1", rp.fc1);
+    upload_int4(at + ".fc2", rp.fc2);
+  }
+  for (int i = 0; i < num_blocks_; ++i) {
+    const std::string at = "transformer_blocks." + std::to_string(i);
+    const BlockPointers& bp = resident_blocks_[static_cast<std::size_t>(i)];
+    upload_raw(at + ".norm1.weight", bp.norm1_w);
+    upload_raw(at + ".norm2.weight", bp.norm2_w);
+    upload_raw(at + ".attn.norm_q.weight", bp.q_norm_w);
+    upload_raw(at + ".attn.norm_k.weight", bp.k_norm_w);
+    upload_raw(at + ".adaln_folded", bp.adaln_w);
+    upload_raw(at + ".adaln_proj.linear.bias", bp.adaln_b);
+    upload_int4(at + ".qkv", bp.qkv);
+    upload_int4(at + ".out", bp.out);
+    upload_int4(at + ".fc1", bp.fc1);
+    upload_int4(at + ".fc2", bp.fc2);
+  }
+
+  st_->advise_dontneed();
+  os::trim_working_set(std::size_t(256) << 20);
+  st_.reset();
+  gpu::sync_setup(stream);
+}
+
 std::vector<__nv_bfloat16> StreamingDit::compute_silu_temb(std::span<const float> timesteps) const {
+  if (is_quantized_) {
+    const std::vector<float> sampled = sample_curve_table(curve_table_, k_curve_rows, temb_dim_, timesteps);
+    std::vector<__nv_bfloat16> out(sampled.size());
+    for (std::size_t i = 0; i < sampled.size(); ++i) out[i] = __float2bfloat16(sampled[i]);
+    return out;
+  }
   const int n = static_cast<int>(timesteps.size());
   std::vector<__nv_bfloat16> out(std::size_t(n) * k_time_embed_dim);
   constexpr int half = k_freq_dim / 2;
@@ -274,6 +473,7 @@ std::vector<__nv_bfloat16> StreamingDit::compute_silu_temb(std::span<const float
 }
 
 StreamingDit::BlockPointers StreamingDit::stage_block(int block_idx, cudaStream_t stream) {
+  if (is_quantized_) return resident_blocks_[static_cast<std::size_t>(block_idx)];
   Bump b = Bump::over(block_arena_.at(0), block_arena_.capacity());
   __nv_bfloat16* qkv = b.alloc<__nv_bfloat16>(std::size_t(3) * k_attn_dim * k_hidden, 256);
   __nv_bfloat16* out = b.alloc<__nv_bfloat16>(std::size_t(k_hidden) * k_attn_dim, 256);
@@ -304,10 +504,20 @@ StreamingDit::BlockPointers StreamingDit::stage_block(int block_idx, cudaStream_
                           adaln_w, *pinned_stage_, stream);
   copy_bf16_tensor_to_gpu(*st_, at + "adaln_proj.linear.bias", k_adaln_outputs, adaln_b, *pinned_stage_, stream);
 
-  return {qkv, out, fc1, fc2, norm1, norm2, qn, kn, adaln_w, adaln_b};
+  return {make_bf16_weight(qkv, 3 * k_attn_dim, k_hidden),
+          make_bf16_weight(out, k_hidden, k_attn_dim),
+          make_bf16_weight(fc1, 2 * k_ffn, k_hidden),
+          make_bf16_weight(fc2, k_hidden, k_ffn),
+          norm1,
+          norm2,
+          qn,
+          kn,
+          adaln_w,
+          adaln_b};
 }
 
 StreamingDit::RefinerPointers StreamingDit::stage_refiner_block(int block_idx, cudaStream_t stream) {
+  if (is_quantized_) return resident_refiners_[static_cast<std::size_t>(block_idx)];
   Bump b = Bump::over(block_arena_.at(0), block_arena_.capacity());
   __nv_bfloat16* qkv = b.alloc<__nv_bfloat16>(std::size_t(3) * k_attn_dim * k_hidden, 256);
   __nv_bfloat16* out = b.alloc<__nv_bfloat16>(std::size_t(k_hidden) * k_attn_dim, 256);
@@ -333,7 +543,14 @@ StreamingDit::RefinerPointers StreamingDit::stage_refiner_block(int block_idx, c
   copy_bf16_tensor_to_gpu(*st_, at + "attn.norm_q.weight", k_head_dim, qn, *pinned_stage_, stream);
   copy_bf16_tensor_to_gpu(*st_, at + "attn.norm_k.weight", k_head_dim, kn, *pinned_stage_, stream);
 
-  return {qkv, out, fc1, fc2, norm1, norm2, qn, kn};
+  return {make_bf16_weight(qkv, 3 * k_attn_dim, k_hidden),
+          make_bf16_weight(out, k_hidden, k_attn_dim),
+          make_bf16_weight(fc1, 2 * k_ffn, k_hidden),
+          make_bf16_weight(fc2, k_hidden, k_ffn),
+          norm1,
+          norm2,
+          qn,
+          kn};
 }
 
 void StreamingDit::run_token_refiner(const __nv_bfloat16* raw_text, int rows, __nv_bfloat16* out_text,
@@ -357,11 +574,27 @@ void StreamingDit::run_token_refiner(const __nv_bfloat16* raw_text, int rows, __
 
     for (int bi = 0; bi < k_num_refiner_blocks; ++bi) {
       RefinerPointers rp{};
-      if (run) rp = stage_refiner_block(bi, stream);
-      auto qkv_lin = make_bf16_linear(rp.qkv_w, 3 * k_attn_dim, k_hidden);
-      auto out_lin = make_bf16_linear(rp.out_w, k_hidden, k_attn_dim);
-      nn::Mlp mlp{make_bf16_linear(rp.fc1_w, 2 * k_ffn, k_hidden), make_bf16_linear(rp.fc2_w, k_hidden, k_ffn),
-                  nn::Activation::swiglu, 4096, 0, false};
+      if (run) {
+        rp = stage_refiner_block(bi, stream);
+      } else {
+        rp.qkv = make_bf16_weight(nullptr, 3 * k_attn_dim, k_hidden);
+        rp.out = make_bf16_weight(nullptr, k_hidden, k_attn_dim);
+        rp.fc1 = make_bf16_weight(nullptr, 2 * k_ffn, k_hidden);
+        rp.fc2 = make_bf16_weight(nullptr, k_hidden, k_ffn);
+        rp.qkv.rank = lora_rank_;
+        rp.out.rank = lora_rank_;
+        rp.fc1.rank = lora_rank_;
+        rp.fc2.rank = lora_rank_;
+        rp.qkv.group_size = group_size_;
+        rp.out.group_size = group_size_;
+        rp.fc1.group_size = group_size_;
+        rp.fc2.group_size = group_size_;
+      }
+      auto qkv_lin = make_layer_linear(rp.qkv, is_quantized_, profile_.precision.linear);
+      auto out_lin = make_layer_linear(rp.out, is_quantized_, profile_.precision.linear);
+      nn::Mlp mlp{make_layer_linear(rp.fc1, is_quantized_, profile_.precision.linear),
+                  make_layer_linear(rp.fc2, is_quantized_, profile_.precision.linear),
+                  nn::Activation::swiglu, 4096, 0, is_quantized_};
 
       if (run) norm::rms_norm(out_text, rp.norm1_w, rows, k_hidden, k_norm_eps, normed.data, stream);
       {
@@ -436,17 +669,33 @@ void StreamingDit::run_transformer_blocks(KVCache& cache, __nv_bfloat16* h, int 
     const int n_blocks = run ? num_blocks_ : 1;
     for (int bi = 0; bi < n_blocks; ++bi) {
       BlockPointers bp{};
-      if (run) bp = stage_block(bi, stream);
+      if (run) {
+        bp = stage_block(bi, stream);
+      } else {
+        bp.qkv = make_bf16_weight(nullptr, 3 * k_attn_dim, k_hidden);
+        bp.out = make_bf16_weight(nullptr, k_hidden, k_attn_dim);
+        bp.fc1 = make_bf16_weight(nullptr, 2 * k_ffn, k_hidden);
+        bp.fc2 = make_bf16_weight(nullptr, k_hidden, k_ffn);
+        bp.qkv.rank = lora_rank_;
+        bp.out.rank = lora_rank_;
+        bp.fc1.rank = lora_rank_;
+        bp.fc2.rank = lora_rank_;
+        bp.qkv.group_size = group_size_;
+        bp.out.group_size = group_size_;
+        bp.fc1.group_size = group_size_;
+        bp.fc2.group_size = group_size_;
+      }
 
-      auto adaln_lin = make_bf16_linear(bp.adaln_w, k_adaln_outputs, k_time_embed_dim);
-      auto qkv_lin = make_bf16_linear(bp.qkv_w, 3 * k_attn_dim, k_hidden);
-      auto out_lin = make_bf16_linear(bp.out_w, k_hidden, k_attn_dim);
-      nn::Mlp mlp{make_bf16_linear(bp.fc1_w, 2 * k_ffn, k_hidden), make_bf16_linear(bp.fc2_w, k_hidden, k_ffn),
-                  nn::Activation::swiglu, 4096, 0, false};
+      auto adaln_lin = make_bf16_linear(bp.adaln_w, k_adaln_outputs, temb_dim_);
+      auto qkv_lin = make_layer_linear(bp.qkv, is_quantized_, profile_.precision.linear);
+      auto out_lin = make_layer_linear(bp.out, is_quantized_, profile_.precision.linear);
+      nn::Mlp mlp{make_layer_linear(bp.fc1, is_quantized_, profile_.precision.linear),
+                  make_layer_linear(bp.fc2, is_quantized_, profile_.precision.linear),
+                  nn::Activation::swiglu, 4096, 0, is_quantized_};
 
       {
         auto s = c.scope();
-        adaln_lin.forward(c, {d_silu_temb, num_timesteps, k_time_embed_dim}, adaln_bf16);
+        adaln_lin.forward(c, {d_silu_temb, num_timesteps, temb_dim_}, adaln_bf16);
       }
       if (run) {
         kernels::bf16_to_f32_add_bias(adaln_bf16.data, bp.adaln_b, num_timesteps, k_adaln_outputs, adaln_f32.data,
@@ -666,9 +915,9 @@ ChunkVelocity StreamingDit::forward_chunk(KVCache& cache, const StreamingPlan& p
   if (clean) return vel;
 
   {
-    auto head_lin = make_bf16_linear(w_.norm_out_w, k_head_adaln_outputs, k_time_embed_dim);
+    auto head_lin = make_bf16_linear(w_.norm_out_w, k_head_adaln_outputs, temb_dim_);
     nn::Ctx hc = nn::Ctx::over(scratch_arena_.at(0), scratch_arena_.capacity(), stream);
-    head_lin.forward(hc, {d_temb, num_t, k_time_embed_dim}, {d_head_bf16, num_t, k_head_adaln_outputs});
+    head_lin.forward(hc, {d_temb, num_t, temb_dim_}, {d_head_bf16, num_t, k_head_adaln_outputs});
     kernels::bf16_to_f32_add_bias(d_head_bf16, w_.norm_out_b, num_t, k_head_adaln_outputs, d_head_f32, stream);
   }
 
