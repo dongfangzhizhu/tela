@@ -107,7 +107,7 @@
   function authHeaders() {
     const key = $("apiKey").value.trim();
     const id = clientId();
-    const headers = id ? { "X-Tela-Client-Id": id } : {};
+    const headers = id ? { "X-Tela-Client": id } : {};
     return key ? Object.assign(headers, { Authorization: "Bearer " + key }) : headers;
   }
 
@@ -540,7 +540,7 @@
     const endpoint = MODES[S.mode].endpoint;
     const fields = collectFields();
     if (S.mode === "edit" || (MODES[S.mode].video && hasMedia())) {
-      const lines = ["POST " + endpoint, "Content-Type: multipart/form-data", "X-Tela-Client-Id: " + clientId(), ""];
+      const lines = ["POST " + endpoint, "Content-Type: multipart/form-data", "X-Tela-Client: " + clientId(), ""];
       for (const [k, v] of Object.entries(fields)) lines.push(k + ": " + (Array.isArray(v) ? JSON.stringify(v) : v));
       S.files.forEach((file, index) => {
         const key = S.mode === "edit" ? "image" : (S.mode === "i2v" && index === 0 ? "input_reference" : "ref");
@@ -554,7 +554,7 @@
     }
     const body = Object.assign({}, fields);
     if (S.files.length) body.refs = S.files.map((file) => "<data-url " + file.name + ">");
-    return "POST " + endpoint + "\nContent-Type: application/json\nX-Tela-Client-Id: " + clientId() + "\n\n" + JSON.stringify(body, null, 2);
+    return "POST " + endpoint + "\nContent-Type: application/json\nX-Tela-Client: " + clientId() + "\n\n" + JSON.stringify(body, null, 2);
   }
 
   function setBusy(busy) {
