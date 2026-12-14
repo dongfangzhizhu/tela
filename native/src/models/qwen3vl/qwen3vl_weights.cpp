@@ -1954,6 +1954,18 @@ Host load_w4a8(const Safetensors& checkpoint, const Config& cfg, bool load_visio
   return std::move(alloc.host);
 }
 
+const TensorView* find_act_scale_row(const Safetensors& act, const std::string& base) {
+  if (act.has(base)) return &act.at(base);
+  static constexpr std::string_view k_model = "model.", k_lang = "model.language_model.";
+  std::string alt;
+  if (base.starts_with(k_lang))
+    alt = std::string(k_model) + base.substr(k_lang.size());
+  else if (base.starts_with(k_model))
+    alt = std::string(k_lang) + base.substr(k_model.size());
+  if (!alt.empty() && act.has(alt)) return &act.at(alt);
+  return nullptr;
+}
+
 void export_w4a8(const fs::path& checkpoint, const fs::path& out_path, cudaStream_t stream,
                  const W4A8ExportOptions& opts) {
   const auto t0 = std::chrono::steady_clock::now();
@@ -2083,6 +2095,9 @@ void export_w4a8(const fs::path& checkpoint, const fs::path& out_path, cudaStrea
     }
   });
 
+  std::vector<__nv_bfloat16> ones_bf16(static_cast<std::size_t>(max_cols), __float2bfloat16(1.0f));
+  int smooth_missing = 0;
+
   for (int layer = 0; layer < cfg.layers; ++layer) {
     const std::string p = lm + "layers." + std::to_string(layer) + ".";
     for (const char* norm_name : norm_sufs) write_host_view(writer, file, p + norm_name);
@@ -2094,8 +2109,17 @@ void export_w4a8(const fs::path& checkpoint, const fs::path& out_path, cudaStrea
 
       const __nv_bfloat16* x_rms_ptr = nullptr;
       if (has_smooth) {
-        const TensorView& av = expect_tensor(*act_file, base, Dtype::bf16, {sp.cols});
-        CUDA_CHECK(cudaMemcpyAsync(d_x_rms, av.data, av.bytes, cudaMemcpyHostToDevice, stream));
+        const TensorView* av = find_act_scale_row(*act_file, base);
+        const std::size_t row_bytes = std::size_t(sp.cols) * sizeof(__nv_bfloat16);
+        if (av) {
+          if (av->dtype != Dtype::bf16 || av->bytes != row_bytes)
+            throw std::runtime_error(act_file->path().string() + ": " + base + " must be BF16 [" +
+                                     std::to_string(sp.cols) + "]");
+          CUDA_CHECK(cudaMemcpyAsync(d_x_rms, av->data, av->bytes, cudaMemcpyHostToDevice, stream));
+        } else {
+          CUDA_CHECK(cudaMemcpyAsync(d_x_rms, ones_bf16.data(), row_bytes, cudaMemcpyHostToDevice, stream));
+          ++smooth_missing;
+        }
         x_rms_ptr = d_x_rms;
       }
 
@@ -2137,6 +2161,8 @@ void export_w4a8(const fs::path& checkpoint, const fs::path& out_path, cudaStrea
   gpu::sync_setup(stream);
   writer.finish();
   release_checkpoint_pages(file);
+  if (smooth_missing > 0)
+    log("text_w4a8", std::format("act_scales missing for {} projections; using unit rms", smooth_missing));
   const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   log("text_w4a8", std::format("exported ({:.2f} GB · g={} · r={} · smooth={} · hess={} · {:.2f} s · {})",
                                double(fs::file_size(out_path)) / 1e9, opts.group_size, opts.rank,
