@@ -9,8 +9,12 @@
 #include "core/os.h"
 #include "core/pinned_uploader.h"
 #include "core/safetensors.h"
+#include "gpu/profile.h"
+#include "kernels/attn/attn.h"
 #include "kernels/linear/calibrate_int4.h"
 #include "kernels/linear/linear.h"
+#include "kernels/norm/norm.h"
+#include "models/realita/kernels/rope_kv.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -18,6 +22,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -248,7 +253,7 @@ void export_int4(const std::filesystem::path& checkpoint, const std::filesystem:
   std::vector<float> sin_emb(k_freq_dim);
   std::vector<float> h1(k_time_embed_hidden);
   for (int ri = 0; ri < k_curve_rows; ++ri) {
-    const float t_scaled = (float(ri) / float(k_curve_rows - 1)) * 1000.0f;
+    const float t_scaled = float(ri) / float(k_curve_rows - 1);
     for (int i = 0; i < half; ++i) {
       const float ang = t_scaled * freqs[static_cast<std::size_t>(i)];
       sin_emb[static_cast<std::size_t>(i)] = std::cos(ang);
@@ -383,6 +388,10 @@ void export_int4(const std::filesystem::path& checkpoint, const std::filesystem:
   linear::int4::Calibrator calibrator(k_max_rows, k_max_cols, rank, cal_opts);
   Arena d_wf32;
   d_wf32.resize(std::size_t(k_max_rows) * k_hidden * sizeof(float));
+  Arena d_wbf16;
+  d_wbf16.resize(std::size_t(k_max_rows) * k_hidden * sizeof(__nv_bfloat16));
+  Arena d_xrms;
+  d_xrms.resize(std::size_t(k_max_cols) * sizeof(__nv_bfloat16));
   Arena d_out;
   Bump out_m = Bump::measure();
   (void)out_m.alloc<std::uint8_t>(std::size_t(k_max_rows) * (k_max_cols / 2), 256);
@@ -393,9 +402,82 @@ void export_int4(const std::filesystem::path& checkpoint, const std::filesystem:
   d_out.resize(out_m.bytes());
 
   std::vector<float> h_wf32(std::size_t(k_max_rows) * k_hidden);
+  std::vector<__nv_bfloat16> h_wbf16(std::size_t(k_max_rows) * k_hidden);
   int layer_idx = 0;
 
-  auto quantize_and_write = [&](int rows, int cols) {
+  constexpr int k_cal_vid = 32;
+  constexpr int k_cal_aud = 16;
+  constexpr int k_cal_txt = 16;
+  constexpr int k_cal_rows = k_cal_vid + k_cal_aud + k_cal_txt;
+  std::mt19937_64 cal_rng(20260401ULL);
+  std::normal_distribution<float> cal_norm(0.0f, 1.0f);
+  std::vector<__nv_bfloat16> h_cal_init(std::size_t(k_cal_rows) * k_hidden);
+  for (std::size_t i = 0; i < h_cal_init.size(); ++i) {
+    h_cal_init[i] = __float2bfloat16(cal_norm(cal_rng));
+  }
+  for (int c = 0; c < k_hidden; ++c) {
+    if (c % 256 == 0) h_cal_init[std::size_t(k_cal_vid + k_cal_aud) * k_hidden + c] = __float2bfloat16(25.0f);
+  }
+  Arena d_cal_h, d_cal_normed, d_cal_qkv, d_cal_q, d_cal_k, d_cal_v, d_cal_attn, d_cal_y, d_cal_fc1, d_cal_sw;
+  Arena d_cal_aux;
+  d_cal_h.resize(std::size_t(k_cal_rows) * k_hidden * 2);
+  d_cal_normed.resize(std::size_t(k_cal_rows) * k_hidden * 2);
+  d_cal_qkv.resize(std::size_t(k_cal_rows) * 3 * k_attn_dim * 2);
+  d_cal_q.resize(std::size_t(k_cal_rows) * k_attn_dim * 2);
+  d_cal_k.resize(std::size_t(k_cal_rows) * k_attn_dim * 2);
+  d_cal_v.resize(std::size_t(k_cal_rows) * k_attn_dim * 2);
+  d_cal_attn.resize(std::size_t(k_cal_rows) * k_attn_dim * 2);
+  d_cal_y.resize(std::size_t(k_cal_rows) * k_hidden * 2);
+  d_cal_fc1.resize(std::size_t(k_cal_rows) * 2 * k_ffn * 2);
+  d_cal_sw.resize(std::size_t(k_cal_rows) * k_ffn * 2);
+  const gpu::Facts facts = gpu::read(0);
+  const gpu::Profile profile = gpu::pick(facts, {});
+  const attn::Path cal_attn_path = profile.precision.dense;
+  const std::size_t cal_attn_ws_bytes = attn::workspace_bytes(cal_attn_path, k_cal_rows, k_num_heads, k_cal_rows);
+  Arena d_cal_attn_ws;
+  d_cal_attn_ws.resize(std::max<std::size_t>(cal_attn_ws_bytes, 1024));
+  d_cal_aux.resize(std::size_t(k_adaln_outputs) * sizeof(float) + std::size_t(k_hidden) * 8 +
+                   std::size_t(k_cal_rows) * sizeof(std::int32_t) + 4096);
+  CUDA_CHECK(cudaMemcpyAsync(d_cal_h.at(0), h_cal_init.data(), d_cal_h.capacity(), cudaMemcpyHostToDevice, stream));
+
+  std::vector<std::int32_t> h_cal_idx(k_cal_rows);
+  for (int r = 0; r < k_cal_rows; ++r) {
+    h_cal_idx[static_cast<std::size_t>(r)] = (r < k_cal_vid) ? 0 : (r < k_cal_vid + k_cal_aud ? 2 : 1);
+  }
+  Arena d_cal_idx;
+  d_cal_idx.resize(h_cal_idx.size() * sizeof(std::int32_t));
+  CUDA_CHECK(cudaMemcpyAsync(d_cal_idx.at(0), h_cal_idx.data(), d_cal_idx.capacity(), cudaMemcpyHostToDevice, stream));
+
+  auto upload_xrms_from_bf16 = [&](const __nv_bfloat16* d_act, int rows, int cols) {
+    std::vector<__nv_bfloat16> h_act(std::size_t(rows) * cols);
+    CUDA_CHECK(cudaMemcpyAsync(h_act.data(), d_act, h_act.size() * 2, cudaMemcpyDeviceToHost, stream));
+    gpu::sync_download(stream);
+    std::vector<__nv_bfloat16> h_rms(static_cast<std::size_t>(cols));
+    for (int c = 0; c < cols; ++c) {
+      double s2 = 0.0;
+      for (int r = 0; r < rows; ++r) {
+        const float v = __bfloat162float(h_act[std::size_t(r) * cols + c]);
+        if (std::isfinite(v)) s2 += double(v) * double(v);
+      }
+      const float rms = static_cast<float>(std::sqrt(s2 / double(rows)));
+      h_rms[static_cast<std::size_t>(c)] = __float2bfloat16(std::clamp(rms, 0.5f, 65000.0f));
+    }
+    CUDA_CHECK(cudaMemcpyAsync(d_xrms.at(0), h_rms.data(), h_rms.size() * 2, cudaMemcpyHostToDevice, stream));
+  };
+
+  auto run_bf16_gemm = [&](const __nv_bfloat16* d_x, int m, int n, int k, __nv_bfloat16* d_y) {
+    for (std::size_t i = 0; i < std::size_t(n) * k; ++i) h_wbf16[i] = __float2bfloat16(h_wf32[i]);
+    CUDA_CHECK(cudaMemcpyAsync(d_wbf16.at(0), h_wbf16.data(), std::size_t(n) * k * 2, cudaMemcpyHostToDevice, stream));
+    linear::Weight lw{};
+    lw.rows = n;
+    lw.cols = k;
+    lw.codes = d_wbf16.at(0);
+    const linear::Coded cx = linear::quantize(linear::Format::bf16, linear::Path::base, linear::Input::plain, d_x, m, k,
+                                              nullptr, stream);
+    linear::multiply(linear::Format::bf16, linear::Path::base, cx, lw, d_y, stream);
+  };
+
+  auto quantize_and_write = [&](int rows, int cols, bool use_xrms) {
     const std::size_t elems = std::size_t(rows) * cols;
     CUDA_CHECK(cudaMemcpyAsync(d_wf32.at(0), h_wf32.data(), elems * sizeof(float), cudaMemcpyHostToDevice, stream));
     Bump b = Bump::over(d_out.at(0), d_out.capacity());
@@ -410,7 +492,8 @@ void export_int4(const std::filesystem::path& checkpoint, const std::filesystem:
     hw.lora_down = b.alloc<__nv_bfloat16>(std::size_t(rank) * cols, 256);
     hw.smooth_scale = b.alloc<__nv_bfloat16>(cols, 256);
 
-    const auto raw = calibrator.calibrate_layer(reinterpret_cast<float*>(d_wf32.at(0)), nullptr, rows, cols,
+    const __nv_bfloat16* xrms_ptr = use_xrms ? reinterpret_cast<const __nv_bfloat16*>(d_xrms.at(0)) : nullptr;
+    const auto raw = calibrator.calibrate_layer(reinterpret_cast<float*>(d_wf32.at(0)), xrms_ptr, rows, cols,
                                                 layer_idx++, hw, stream);
     writer.write_dev(hw.codes, std::size_t(rows) * (cols / 2), stream);
     writer.write_dev(hw.w_scale, std::size_t(cols / group_size) * rows * sizeof(__half), stream);
@@ -424,42 +507,138 @@ void export_int4(const std::filesystem::path& checkpoint, const std::filesystem:
     }
   };
 
-  auto write_block_linears = [&](const std::string& at) {
+  auto write_block_linears = [&](const std::string& at, const std::vector<__nv_bfloat16>& h_n1,
+                                 const std::vector<__nv_bfloat16>& h_n2, const std::vector<__nv_bfloat16>& h_qn,
+                                 const std::vector<__nv_bfloat16>& h_kn, const std::vector<float>* h_adaln) {
+    Bump ab = Bump::over(d_cal_aux.at(0), d_cal_aux.capacity());
+    auto* d_n1 = ab.alloc<__nv_bfloat16>(k_hidden, 256);
+    auto* d_n2 = ab.alloc<__nv_bfloat16>(k_hidden, 256);
+    auto* d_qn = ab.alloc<__nv_bfloat16>(k_head_dim, 256);
+    auto* d_kn = ab.alloc<__nv_bfloat16>(k_head_dim, 256);
+    auto* d_ada = h_adaln ? ab.alloc<float>(k_adaln_outputs, 256) : nullptr;
+    CUDA_CHECK(cudaMemcpyAsync(d_n1, h_n1.data(), k_hidden * 2, cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(d_n2, h_n2.data(), k_hidden * 2, cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(d_qn, h_qn.data(), k_head_dim * 2, cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(d_kn, h_kn.data(), k_head_dim * 2, cudaMemcpyHostToDevice, stream));
+    if (h_adaln) CUDA_CHECK(cudaMemcpyAsync(d_ada, h_adaln->data(), k_adaln_outputs * 4, cudaMemcpyHostToDevice, stream));
+
+    auto* p_h = reinterpret_cast<__nv_bfloat16*>(d_cal_h.at(0));
+    auto* p_norm = reinterpret_cast<__nv_bfloat16*>(d_cal_normed.at(0));
+    auto* p_qkv = reinterpret_cast<__nv_bfloat16*>(d_cal_qkv.at(0));
+    auto* p_q = reinterpret_cast<__nv_bfloat16*>(d_cal_q.at(0));
+    auto* p_k = reinterpret_cast<__nv_bfloat16*>(d_cal_k.at(0));
+    auto* p_v = reinterpret_cast<__nv_bfloat16*>(d_cal_v.at(0));
+    auto* p_ao = reinterpret_cast<__nv_bfloat16*>(d_cal_attn.at(0));
+    auto* p_y = reinterpret_cast<__nv_bfloat16*>(d_cal_y.at(0));
+    auto* p_fc1 = reinterpret_cast<__nv_bfloat16*>(d_cal_fc1.at(0));
+    auto* p_sw = reinterpret_cast<__nv_bfloat16*>(d_cal_sw.at(0));
+    const auto* p_idx = reinterpret_cast<const std::int32_t*>(d_cal_idx.at(0));
+    constexpr int k_stride = 6 * k_hidden;
+
+    if (d_ada) {
+      norm::modulate_rows(p_h, d_n1, k_norm_eps, d_ada, d_ada + k_hidden, k_stride, p_idx, k_cal_rows, k_hidden, p_norm,
+                          stream);
+    } else {
+      norm::rms_norm(p_h, d_n1, k_cal_rows, k_hidden, k_norm_eps, p_norm, stream);
+    }
+    upload_xrms_from_bf16(p_norm, k_cal_rows, k_hidden);
     const std::size_t q_elems = std::size_t(k_attn_dim) * k_hidden;
     read_raw_f32(st, at + ".attn.to_q.weight", q_elems, h_wf32.data(), *pin);
     read_raw_f32(st, at + ".attn.to_k.weight", q_elems, h_wf32.data() + q_elems, *pin);
     read_raw_f32(st, at + ".attn.to_v.weight", q_elems, h_wf32.data() + 2 * q_elems, *pin);
-    quantize_and_write(3 * k_attn_dim, k_hidden);
+    run_bf16_gemm(p_norm, k_cal_rows, 3 * k_attn_dim, k_hidden, p_qkv);
+    quantize_and_write(3 * k_attn_dim, k_hidden, true);
 
+    kernels::qkv_qknorm_split(p_qkv, d_qn, d_kn, k_norm_eps, k_cal_rows, k_num_heads, p_q, p_k, p_v, stream);
+    attn::Args aargs;
+    aargs.q = p_q;
+    aargs.k = p_k;
+    aargs.v = p_v;
+    aargs.rows = k_cal_rows;
+    aargs.kv_rows = k_cal_rows;
+    aargs.heads = k_num_heads;
+    aargs.device = gpu::device(profile.facts);
+    aargs.path = cal_attn_path;
+    aargs.workspace = d_cal_attn_ws.at(0);
+    aargs.workspace_bytes = d_cal_attn_ws.capacity();
+    aargs.out = p_ao;
+    attn::Plan aplan;
+    aplan.keys = attn::Keys::all;
+    aplan.rows.active_rows = k_cal_rows;
+    attn::attend(aargs, aplan, stream);
+
+    upload_xrms_from_bf16(p_ao, k_cal_rows, k_attn_dim);
     read_raw_f32(st, at + ".attn.to_out.0.weight", std::size_t(k_hidden) * k_attn_dim, h_wf32.data(), *pin);
-    quantize_and_write(k_hidden, k_attn_dim);
+    run_bf16_gemm(p_ao, k_cal_rows, k_hidden, k_attn_dim, p_y);
+    quantize_and_write(k_hidden, k_attn_dim, true);
+    if (d_ada) {
+      norm::gate_rows(p_h, p_y, d_ada + 2 * k_hidden, k_stride, p_idx, k_cal_rows, k_hidden, stream);
+      norm::modulate_rows(p_h, d_n2, k_norm_eps, d_ada + 3 * k_hidden, d_ada + 4 * k_hidden, k_stride, p_idx,
+                          k_cal_rows, k_hidden, p_norm, stream);
+    } else {
+      norm::add_inplace(p_h, p_y, std::size_t(k_cal_rows) * k_hidden, stream);
+      norm::rms_norm(p_h, d_n2, k_cal_rows, k_hidden, k_norm_eps, p_norm, stream);
+    }
 
-    read_raw_f32(st, at + ".ff.net.0.proj.weight", std::size_t(2) * k_ffn * k_hidden, h_wf32.data(), *pin);
-    quantize_and_write(2 * k_ffn, k_hidden);
+    upload_xrms_from_bf16(p_norm, k_cal_rows, k_hidden);
+    const std::size_t fc1_half = std::size_t(k_ffn) * k_hidden;
+    read_raw_f32(st, at + ".ff.net.0.proj.weight", 2 * fc1_half, h_wf32.data(), *pin);
+    std::swap_ranges(h_wf32.begin(), h_wf32.begin() + static_cast<std::ptrdiff_t>(fc1_half),
+                     h_wf32.begin() + static_cast<std::ptrdiff_t>(fc1_half));
+    run_bf16_gemm(p_norm, k_cal_rows, 2 * k_ffn, k_hidden, p_fc1);
+    quantize_and_write(2 * k_ffn, k_hidden, true);
 
+    norm::swiglu_strip(p_fc1, 0, k_cal_rows, k_ffn, p_sw, stream);
+    upload_xrms_from_bf16(p_sw, k_cal_rows, k_ffn);
     read_raw_f32(st, at + ".ff.net.2.weight", std::size_t(k_hidden) * k_ffn, h_wf32.data(), *pin);
-    quantize_and_write(k_hidden, k_ffn);
+    run_bf16_gemm(p_sw, k_cal_rows, k_hidden, k_ffn, p_y);
+    quantize_and_write(k_hidden, k_ffn, true);
+    if (d_ada) {
+      norm::gate_rows(p_h, p_y, d_ada + 5 * k_hidden, k_stride, p_idx, k_cal_rows, k_hidden, stream);
+    } else {
+      norm::add_inplace(p_h, p_y, std::size_t(k_cal_rows) * k_hidden, stream);
+    }
   };
 
   for (int i = 0; i < k_num_refiner_blocks; ++i) {
     const std::string at = p + "token_refiner.refiner_blocks." + std::to_string(i);
-    write_bf16_vec(load_bf16(st, at + ".norm1.weight", k_hidden));
-    write_bf16_vec(load_bf16(st, at + ".norm2.weight", k_hidden));
-    write_bf16_vec(load_bf16(st, at + ".attn.norm_q.weight", k_head_dim));
-    write_bf16_vec(load_bf16(st, at + ".attn.norm_k.weight", k_head_dim));
-    write_block_linears(at);
+    const auto h_n1 = load_bf16(st, at + ".norm1.weight", k_hidden);
+    const auto h_n2 = load_bf16(st, at + ".norm2.weight", k_hidden);
+    const auto h_qn = load_bf16(st, at + ".attn.norm_q.weight", k_head_dim);
+    const auto h_kn = load_bf16(st, at + ".attn.norm_k.weight", k_head_dim);
+    write_bf16_vec(h_n1);
+    write_bf16_vec(h_n2);
+    write_bf16_vec(h_qn);
+    write_bf16_vec(h_kn);
+    write_block_linears(at, h_n1, h_n2, h_qn, h_kn, nullptr);
   }
+  CUDA_CHECK(cudaMemcpyAsync(d_cal_h.at(0), h_cal_init.data(), d_cal_h.capacity(), cudaMemcpyHostToDevice, stream));
 
   for (int b = 0; b < max_blocks; ++b) {
     const std::string at = p + "transformer_blocks." + std::to_string(b);
-    write_bf16_vec(load_bf16(st, at + ".norm1.weight", k_hidden));
-    write_bf16_vec(load_bf16(st, at + ".norm2.weight", k_hidden));
-    write_bf16_vec(load_bf16(st, at + ".attn.norm_q.weight", k_head_dim));
-    write_bf16_vec(load_bf16(st, at + ".attn.norm_k.weight", k_head_dim));
-    write_bf16_vec(fold_adaln_host(st, at + ".adaln_proj.linear.weight", k_adaln_outputs, k_time_embed_dim,
-                                   svd.basis_v, k_curve_dim, *pin));
-    write_bf16_vec(load_bf16(st, at + ".adaln_proj.linear.bias", k_adaln_outputs));
-    write_block_linears(at);
+    const auto h_n1 = load_bf16(st, at + ".norm1.weight", k_hidden);
+    const auto h_n2 = load_bf16(st, at + ".norm2.weight", k_hidden);
+    const auto h_qn = load_bf16(st, at + ".attn.norm_q.weight", k_head_dim);
+    const auto h_kn = load_bf16(st, at + ".attn.norm_k.weight", k_head_dim);
+    const auto h_af = fold_adaln_host(st, at + ".adaln_proj.linear.weight", k_adaln_outputs, k_time_embed_dim,
+                                      svd.basis_v, k_curve_dim, *pin);
+    const auto h_ab = load_bf16(st, at + ".adaln_proj.linear.bias", k_adaln_outputs);
+    write_bf16_vec(h_n1);
+    write_bf16_vec(h_n2);
+    write_bf16_vec(h_qn);
+    write_bf16_vec(h_kn);
+    write_bf16_vec(h_af);
+    write_bf16_vec(h_ab);
+
+    std::vector<float> h_adaln(k_adaln_outputs);
+    const float* ct_mid = svd.curve_table.data() + std::size_t(k_curve_rows / 2) * k_curve_dim;
+    for (int r = 0; r < k_adaln_outputs; ++r) {
+      float acc = __bfloat162float(h_ab[static_cast<std::size_t>(r)]);
+      const __nv_bfloat16* wrow = h_af.data() + std::size_t(r) * k_curve_dim;
+      for (int k = 0; k < k_curve_dim; ++k) acc += __bfloat162float(wrow[k]) * ct_mid[k];
+      h_adaln[static_cast<std::size_t>(r)] = acc;
+    }
+    write_block_linears(at, h_n1, h_n2, h_qn, h_kn, &h_adaln);
     if ((b + 1) % 5 == 0 || b + 1 == max_blocks) {
       tela::log("realita_quantize", "block=" + std::to_string(b + 1) + "/" + std::to_string(max_blocks));
     }

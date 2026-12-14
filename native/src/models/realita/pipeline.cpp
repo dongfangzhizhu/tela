@@ -230,12 +230,32 @@ class StreamPipeline final : public engine::Pipeline {
       text_encoder::Picture pic{ref_rgb.data(), height, width, {}, 1};
       text_encoder::Grid grid{gh * tcfg.spatial_merge, gw * tcfg.spatial_merge};
       std::pair<int, int> span{vis_begin + 1, vis_end - 1};
+      const int g_rows = static_cast<int>(global_ids.size());
+      std::vector<float> g_pos(std::size_t(3) * g_rows, 0.0f);
+      auto pos_at = [&](int axis, int r) -> float& { return g_pos[std::size_t(axis) * g_rows + r]; };
+      for (int r = 0; r < span.first; ++r) pos_at(0, r) = pos_at(1, r) = pos_at(2, r) = float(r);
+      const float p0 = float(span.first);
+      for (int r = 0; r < gh; ++r) {
+        for (int c = 0; c < gw; ++c) {
+          const int idx = span.first + r * gw + c;
+          pos_at(0, idx) = p0;
+          pos_at(1, idx) = p0 + float(r);
+          pos_at(2, idx) = p0 + float(c);
+        }
+      }
+      const float p_after = p0 + float(std::max({1, gh, gw}));
+      for (int r = span.second; r < g_rows; ++r) {
+        const float p = p_after + float(r - span.second);
+        pos_at(0, r) = pos_at(1, r) = pos_at(2, r) = p;
+      }
       text_encoder::TokenBatch gbatch;
       gbatch.ids = global_ids;
+      gbatch.positions = g_pos;
       gbatch.pictures = std::span<const text_encoder::Picture>(&pic, 1);
       gbatch.grids = std::span<const text_encoder::Grid>(&grid, 1);
       gbatch.vision_spans = std::span<const std::pair<int, int>>(&span, 1);
       gbatch.apply_final_norm = false;
+      gbatch.layer_limit = 50;
 
       text_embeds.push_back(text_encoder::encode(*enc, gbatch, stream));
       text_tags.push_back(std::move(global_tag_vec));
@@ -245,6 +265,7 @@ class StreamPipeline final : public engine::Pipeline {
         text_encoder::TokenBatch pbatch;
         pbatch.ids = seg_ids;
         pbatch.apply_final_norm = false;
+        pbatch.layer_limit = 50;
         text_embeds.push_back(text_encoder::encode(*enc, pbatch, stream));
         text_tags.emplace_back(seg_ids.size(), k_text_tag);
       }
@@ -324,6 +345,12 @@ class StreamPipeline final : public engine::Pipeline {
     sched.set_timesteps(opts_.steps);
 
     std::mt19937_64 rng(in.seed != 0 ? in.seed : 42ULL);
+    {
+      const std::vector<float> ref_noise = sample_gaussian(ref_video_rows.size(), rng);
+      for (std::size_t i = 0; i < ref_video_rows.size(); ++i) {
+        ref_video_rows[i] = k_ref_noise_aug * ref_video_rows[i] + (1.0f - k_ref_noise_aug) * ref_noise[i];
+      }
+    }
 
     auto upload_bf16 = [&](const std::vector<__nv_bfloat16>& h) {
       Arena d;

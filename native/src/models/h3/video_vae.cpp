@@ -986,27 +986,52 @@ struct Decoder::Impl {
         if (w4_conv) {
           throw std::runtime_error("vae::Decoder::load: Diffusers float VAE requires int8 decode precision");
         }
-        auto load_float_lin = [&](const std::string& key, const nn::Linear& lin) {
+        auto load_float_lin = [&](const std::string& key, const nn::Linear& lin, bool swap_halves = false) {
           const linear::Weight& w = lin.w;
-          queue_or_convert(st, key + ".bias", {w.rows}, const_cast<__nv_bfloat16*>(w.bias), batch);
+          if (swap_halves) {
+            std::vector<float> btmp(static_cast<std::size_t>(w.rows));
+            read_into(st, key + ".bias", btmp.data(), btmp.size());
+            const int half = w.rows / 2;
+            std::swap_ranges(btmp.begin(), btmp.begin() + half, btmp.begin() + half);
+            auto* bdst = const_cast<__nv_bfloat16*>(w.bias);
+            for (int r = 0; r < w.rows; ++r) bdst[r] = __float2bfloat16(btmp[static_cast<std::size_t>(r)]);
+          } else {
+            queue_or_convert(st, key + ".bias", {w.rows}, const_cast<__nv_bfloat16*>(w.bias), batch);
+          }
           std::vector<float> tmp(std::size_t(w.rows) * w.cols);
           read_into(st, key + ".weight", tmp.data(), tmp.size());
+          if (swap_halves) {
+            const std::size_t half_elems = std::size_t(w.rows / 2) * w.cols;
+            std::swap_ranges(tmp.begin(), tmp.begin() + static_cast<std::ptrdiff_t>(half_elems),
+                             tmp.begin() + static_cast<std::ptrdiff_t>(half_elems));
+          }
           quantize_rows_i8(tmp.data(), w.rows, w.cols, static_cast<std::int8_t*>(w.codes), w.scale);
         };
         const linear::Weight& qw = lw.qkv.w;
         const int part_rows = qw.rows / 3;
         std::vector<float> qkv_tmp(std::size_t(qw.rows) * qw.cols);
+        std::vector<float> qkv_part(std::size_t(part_rows) * qw.cols);
+        std::vector<float> bias_part(static_cast<std::size_t>(part_rows));
+        auto* qkv_bdst = const_cast<__nv_bfloat16*>(qw.bias);
         const char* qkv_names[3] = {".attn.to_q", ".attn.to_k", ".attn.to_v"};
         for (int idx = 0; idx < 3; ++idx) {
           const std::string k = p + qkv_names[idx];
-          queue_or_convert(st, k + ".bias", {part_rows},
-                           const_cast<__nv_bfloat16*>(qw.bias) + std::size_t(idx) * part_rows, batch);
-          read_into(st, k + ".weight", qkv_tmp.data() + std::size_t(idx) * part_rows * qw.cols,
-                    std::size_t(part_rows) * qw.cols);
+          read_into(st, k + ".bias", bias_part.data(), bias_part.size());
+          read_into(st, k + ".weight", qkv_part.data(), qkv_part.size());
+          for (int h = 0; h < k_dec_heads; ++h) {
+            const int dst_row0 = (h * 3 + idx) * k_dec_head_dim;
+            const int src_row0 = h * k_dec_head_dim;
+            for (int d = 0; d < k_dec_head_dim; ++d) {
+              qkv_bdst[dst_row0 + d] = __float2bfloat16(bias_part[static_cast<std::size_t>(src_row0 + d)]);
+            }
+            std::memcpy(qkv_tmp.data() + std::size_t(dst_row0) * qw.cols,
+                        qkv_part.data() + std::size_t(src_row0) * qw.cols,
+                        std::size_t(k_dec_head_dim) * qw.cols * sizeof(float));
+          }
         }
         quantize_rows_i8(qkv_tmp.data(), qw.rows, qw.cols, static_cast<std::int8_t*>(qw.codes), qw.scale);
         load_float_lin(p + ".attn.to_out.0", lw.out);
-        load_float_lin(p + ".ff.net.0.proj", lw.w1);
+        load_float_lin(p + ".ff.net.0.proj", lw.w1, true);
         load_float_lin(p + ".ff.net.2", lw.w2);
       } else {
         load_lin(".attn.to_qkv", lw.qkv);

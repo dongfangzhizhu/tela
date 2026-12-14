@@ -320,6 +320,7 @@ struct TokenBatch {
   std::span<const Grid> grids = {};
   std::span<const std::pair<int, int>> vision_spans = {};
   bool apply_final_norm = true;
+  int layer_limit = 0;
 };
 
 struct TapBatch {

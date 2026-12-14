@@ -78,7 +78,8 @@ std::vector<__nv_bfloat16> read_bf16_tensor(const Safetensors& st, const std::st
 }
 
 void copy_bf16_tensor_to_gpu(const Safetensors& st, const std::string& name, std::size_t elems,
-                             __nv_bfloat16* dst, Pinned& pinned_stage, cudaStream_t stream) {
+                             __nv_bfloat16* dst, Pinned& pinned_stage, cudaStream_t stream,
+                             bool swap_halves = false) {
   const TensorView& tv = st.at(name);
   const std::size_t bytes = elems * sizeof(__nv_bfloat16);
   if (bytes > pinned_stage.size()) {
@@ -88,12 +89,15 @@ void copy_bf16_tensor_to_gpu(const Safetensors& st, const std::string& name, std
     if (tv.bytes != bytes) throw std::runtime_error("realita: byte size mismatch for " + name);
     const ByteSource src = st.slice(tv);
     src.file->read_cached(src.offset_bytes, pinned_stage.data(), bytes);
-    CUDA_CHECK(cudaMemcpyAsync(dst, pinned_stage.data(), bytes, cudaMemcpyHostToDevice, stream));
-    gpu::sync_setup(stream);
-    return;
+  } else {
+    const std::vector<__nv_bfloat16> conv = read_bf16_tensor(st, name, elems);
+    std::memcpy(pinned_stage.data(), conv.data(), bytes);
   }
-  const std::vector<__nv_bfloat16> conv = read_bf16_tensor(st, name, elems);
-  std::memcpy(pinned_stage.data(), conv.data(), bytes);
+  if (swap_halves) {
+    auto* bf = reinterpret_cast<__nv_bfloat16*>(pinned_stage.data());
+    const std::size_t half = elems / 2;
+    std::swap_ranges(bf, bf + half, bf + half);
+  }
   CUDA_CHECK(cudaMemcpyAsync(dst, pinned_stage.data(), bytes, cudaMemcpyHostToDevice, stream));
   gpu::sync_setup(stream);
 }
@@ -117,10 +121,10 @@ nn::Linear make_bf16_linear(const __nv_bfloat16* w, int out_rows, int in_cols,
           .chunk_rows = 0};
 }
 
-nn::Linear make_layer_linear(const linear::Weight& lw, bool is_quantized, linear::Path quant_path) noexcept {
+nn::Linear make_layer_linear(const linear::Weight& lw, bool is_quantized) noexcept {
   return {.w = lw,
           .format = is_quantized ? linear::Format::int4 : linear::Format::bf16,
-          .path = is_quantized ? quant_path : linear::Path::base,
+          .path = is_quantized ? linear::Path::w4a8 : linear::Path::base,
           .branch = {},
           .chunk_rows = 0};
 }
@@ -450,7 +454,7 @@ std::vector<__nv_bfloat16> StreamingDit::compute_silu_temb(std::span<const float
   std::vector<float> sin_emb(k_freq_dim);
   std::vector<float> h1(k_time_embed_hidden);
   for (int t_idx = 0; t_idx < n; ++t_idx) {
-    const float t_scaled = timesteps[static_cast<std::size_t>(t_idx)] * 1000.0f;
+    const float t_scaled = timesteps[static_cast<std::size_t>(t_idx)];
     for (int i = 0; i < half; ++i) {
       const float ang = t_scaled * freqs[static_cast<std::size_t>(i)];
       sin_emb[static_cast<std::size_t>(i)] = std::cos(ang);
@@ -494,7 +498,7 @@ StreamingDit::BlockPointers StreamingDit::stage_block(int block_idx, cudaStream_
   copy_bf16_tensor_to_gpu(*st_, at + "attn.to_out.0.weight", std::size_t(k_hidden) * k_attn_dim, out, *pinned_stage_,
                           stream);
   copy_bf16_tensor_to_gpu(*st_, at + "ff.net.0.proj.weight", std::size_t(2) * k_ffn * k_hidden, fc1, *pinned_stage_,
-                          stream);
+                          stream, true);
   copy_bf16_tensor_to_gpu(*st_, at + "ff.net.2.weight", std::size_t(k_hidden) * k_ffn, fc2, *pinned_stage_, stream);
   copy_bf16_tensor_to_gpu(*st_, at + "norm1.weight", k_hidden, norm1, *pinned_stage_, stream);
   copy_bf16_tensor_to_gpu(*st_, at + "norm2.weight", k_hidden, norm2, *pinned_stage_, stream);
@@ -536,7 +540,7 @@ StreamingDit::RefinerPointers StreamingDit::stage_refiner_block(int block_idx, c
   copy_bf16_tensor_to_gpu(*st_, at + "attn.to_out.0.weight", std::size_t(k_hidden) * k_attn_dim, out, *pinned_stage_,
                           stream);
   copy_bf16_tensor_to_gpu(*st_, at + "ff.net.0.proj.weight", std::size_t(2) * k_ffn * k_hidden, fc1, *pinned_stage_,
-                          stream);
+                          stream, true);
   copy_bf16_tensor_to_gpu(*st_, at + "ff.net.2.weight", std::size_t(k_hidden) * k_ffn, fc2, *pinned_stage_, stream);
   copy_bf16_tensor_to_gpu(*st_, at + "norm1.weight", k_hidden, norm1, *pinned_stage_, stream);
   copy_bf16_tensor_to_gpu(*st_, at + "norm2.weight", k_hidden, norm2, *pinned_stage_, stream);
@@ -589,12 +593,12 @@ void StreamingDit::run_token_refiner(const __nv_bfloat16* raw_text, int rows, __
         rp.out.group_size = group_size_;
         rp.fc1.group_size = group_size_;
         rp.fc2.group_size = group_size_;
+        rp.fc2.lora_down = is_quantized_ ? reinterpret_cast<const __nv_bfloat16*>(256) : nullptr;
       }
-      auto qkv_lin = make_layer_linear(rp.qkv, is_quantized_, profile_.precision.linear);
-      auto out_lin = make_layer_linear(rp.out, is_quantized_, profile_.precision.linear);
-      nn::Mlp mlp{make_layer_linear(rp.fc1, is_quantized_, profile_.precision.linear),
-                  make_layer_linear(rp.fc2, is_quantized_, profile_.precision.linear),
-                  nn::Activation::swiglu, 4096, 0, is_quantized_};
+      auto qkv_lin = make_layer_linear(rp.qkv, is_quantized_);
+      auto out_lin = make_layer_linear(rp.out, is_quantized_);
+      nn::Mlp mlp{make_layer_linear(rp.fc1, is_quantized_), make_layer_linear(rp.fc2, is_quantized_),
+                  nn::Activation::swiglu, 4096, 0, false};
 
       if (run) norm::rms_norm(out_text, rp.norm1_w, rows, k_hidden, k_norm_eps, normed.data, stream);
       {
@@ -684,14 +688,14 @@ void StreamingDit::run_transformer_blocks(KVCache& cache, __nv_bfloat16* h, int 
         bp.out.group_size = group_size_;
         bp.fc1.group_size = group_size_;
         bp.fc2.group_size = group_size_;
+        bp.fc2.lora_down = is_quantized_ ? reinterpret_cast<const __nv_bfloat16*>(256) : nullptr;
       }
 
       auto adaln_lin = make_bf16_linear(bp.adaln_w, k_adaln_outputs, temb_dim_);
-      auto qkv_lin = make_layer_linear(bp.qkv, is_quantized_, profile_.precision.linear);
-      auto out_lin = make_layer_linear(bp.out, is_quantized_, profile_.precision.linear);
-      nn::Mlp mlp{make_layer_linear(bp.fc1, is_quantized_, profile_.precision.linear),
-                  make_layer_linear(bp.fc2, is_quantized_, profile_.precision.linear),
-                  nn::Activation::swiglu, 4096, 0, is_quantized_};
+      auto qkv_lin = make_layer_linear(bp.qkv, is_quantized_);
+      auto out_lin = make_layer_linear(bp.out, is_quantized_);
+      nn::Mlp mlp{make_layer_linear(bp.fc1, is_quantized_), make_layer_linear(bp.fc2, is_quantized_),
+                  nn::Activation::swiglu, 4096, 0, false};
 
       {
         auto s = c.scope();

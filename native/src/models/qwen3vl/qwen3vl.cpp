@@ -1260,7 +1260,8 @@ PassOut readback_pass_outputs(const Encoder& e, Arena& arena, const Layout& l, c
 }
 
 PassOut run_pass(const Encoder& e, Arena& arena, const Stack& s, int cached_rows,
-                 std::vector<__nv_bfloat16>& prefix_kv, bool need_kv, bool apply_final_norm, cudaStream_t stream) {
+                 std::vector<__nv_bfloat16>& prefix_kv, bool need_kv, bool apply_final_norm, cudaStream_t stream,
+                 int layer_limit = 0) {
   const Config& cfg = e.cfg;
   if (!s.spans.empty() && e.host.vision_piece_count == 0)
     throw std::runtime_error("text encoder: vision inputs provided but vision tower is not loaded");
@@ -1344,8 +1345,9 @@ PassOut run_pass(const Encoder& e, Arena& arena, const Stack& s, int cached_rows
   if (!s.vision.empty())
     scatter(Scatter::copy, h_ptr, vout.merged, vision, int(s.vision.size()), cfg.hidden, stream);
 
+  const int eff_layers = (layer_limit > 0 && layer_limit < cfg.layers) ? layer_limit : cfg.layers;
   run_lm_layers(e, arena, l, s, cached_rows, plan, vout, segments, vision, s.capture_saliency ? &cap : nullptr,
-                ds1_host, ds2_host, pinned_ring, lm_piece_offset, cfg.layers, stream, [](int) {});
+                ds1_host, ds2_host, pinned_ring, lm_piece_offset, eff_layers, stream, [](int) {});
   return readback_pass_outputs(e, arena, l, s, cached_rows, cap, prefix_kv, need_kv, apply_final_norm, stream);
 }
 
@@ -1744,7 +1746,7 @@ std::vector<__nv_bfloat16> encode(Encoder& e, const TokenBatch& batch, cudaStrea
   s.rope = rope(pos_span, rows, cfg);
 
   std::vector<__nv_bfloat16> empty_kv;
-  PassOut pass = run_pass(e, e.arena, s, 0, empty_kv, false, batch.apply_final_norm, stream);
+  PassOut pass = run_pass(e, e.arena, s, 0, empty_kv, false, batch.apply_final_norm, stream, batch.layer_limit);
   if (e.plato_key) {
     std::vector<std::uint8_t> tags(std::size_t(rows), 1);
     for (int r = 0; r < rows; ++r)

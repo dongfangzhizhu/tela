@@ -86,25 +86,26 @@ apply_rope_2x2_kernel(const __nv_bfloat16* __restrict__ x_in, const __nv_bfloat1
   const int pair = int(idx % k_half_head);
   const std::size_t rh = idx / k_half_head;
   const int row = int(rh / heads);
-  const std::size_t base = rh * k_head_dim + std::size_t(pair) * 2;
+  const std::size_t head_base = rh * k_head_dim;
 
-  const __nv_bfloat16 b0 = x_in[base];
-  const __nv_bfloat16 b1 = x_in[base + 1];
   if (pair >= k_rope_pairs) {
-    x_out[base] = b0;
-    x_out[base + 1] = b1;
+    const std::size_t pass_base = head_base + std::size_t(k_rope_pairs * 2) + std::size_t(pair - k_rope_pairs) * 2;
+    x_out[pass_base] = x_in[pass_base];
+    x_out[pass_base + 1] = x_in[pass_base + 1];
     return;
   }
 
+  const std::size_t i0 = head_base + std::size_t(pair);
+  const std::size_t i1 = head_base + std::size_t(pair + k_rope_pairs);
   const __nv_bfloat16* m = rope + (std::size_t(row) * k_rope_pairs + pair) * 4;
-  const float x0 = __bfloat162float(b0);
-  const float x1 = __bfloat162float(b1);
+  const float x0 = __bfloat162float(x_in[i0]);
+  const float x1 = __bfloat162float(x_in[i1]);
   const float m0 = __bfloat162float(m[0]);
   const float m1 = __bfloat162float(m[1]);
   const float m2 = __bfloat162float(m[2]);
   const float m3 = __bfloat162float(m[3]);
-  x_out[base] = __float2bfloat16(fmaf(x0, m0, x1 * m1));
-  x_out[base + 1] = __float2bfloat16(fmaf(x0, m2, x1 * m3));
+  x_out[i0] = __float2bfloat16(fmaf(x0, m0, x1 * m1));
+  x_out[i1] = __float2bfloat16(fmaf(x0, m2, x1 * m3));
 }
 
 __global__ void __launch_bounds__(k_block)

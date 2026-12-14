@@ -124,13 +124,13 @@ void test_qkv_split_and_rope_oracle(cudaStream_t stream) {
         max_k_err = std::max(max_k_err, std::fabs(__bfloat162float(out_k[base_out + d]) - ref_k));
       }
       for (int p = 0; p < 48; ++p) {
-        const float x0 = __bfloat162float(out_k[base_out + 2 * p]);
-        const float x1 = __bfloat162float(out_k[base_out + 2 * p + 1]);
+        const float x0 = __bfloat162float(out_k[base_out + p]);
+        const float x1 = __bfloat162float(out_k[base_out + p + 48]);
         const std::size_t mbase = (std::size_t(r) * 48 + p) * 4;
         const float y0 = x0 * __bfloat162float(h_rope[mbase + 0]) + x1 * __bfloat162float(h_rope[mbase + 1]);
         const float y1 = x0 * __bfloat162float(h_rope[mbase + 2]) + x1 * __bfloat162float(h_rope[mbase + 3]);
-        max_rot_err = std::max(max_rot_err, std::fabs(__bfloat162float(out_k_rot[base_out + 2 * p]) - y0));
-        max_rot_err = std::max(max_rot_err, std::fabs(__bfloat162float(out_k_rot[base_out + 2 * p + 1]) - y1));
+        max_rot_err = std::max(max_rot_err, std::fabs(__bfloat162float(out_k_rot[base_out + p]) - y0));
+        max_rot_err = std::max(max_rot_err, std::fabs(__bfloat162float(out_k_rot[base_out + p + 48]) - y1));
       }
       for (int d = 96; d < k_dim; ++d) {
         require(__bfloat162float(out_k_rot[base_out + d]) == __bfloat162float(out_k[base_out + d]),
