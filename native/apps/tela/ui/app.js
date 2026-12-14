@@ -8,6 +8,8 @@
     ["1024x1024", "1024×1024"],
     ["1280x736", "1280×736（≈16:9）"],
     ["736x1280", "736×1280（≈9:16）"],
+    ["960x544", "960×544（544p 16:9）"],
+    ["544x960", "544×960（544p 9:16）"],
     ["832x1216", "832×1216"],
     ["1216x832", "1216×832"],
     ["1536x1024", "1536×1024"]
@@ -17,7 +19,8 @@
     t2i: { video: false, imageOut: true, refs: "optional", size: "1024x1024", endpoint: "/v1/images/generations" },
     edit: { video: false, imageOut: true, refs: "required", size: "1024x1024", endpoint: "/v1/images/edits" },
     t2v: { video: true, imageOut: false, refs: "optional", size: "auto", endpoint: "/v1/videos" },
-    i2v: { video: true, imageOut: false, refs: "required", size: "auto", endpoint: "/v1/videos" }
+    i2v: { video: true, imageOut: false, refs: "required", size: "auto", endpoint: "/v1/videos" },
+    realita: { video: true, imageOut: false, refs: "required", size: "960x544", endpoint: "/v1/videos", realita: true, defaultFrames: 39 }
   };
 
   const API_ROWS = [
@@ -27,6 +30,7 @@
     ["POST", "/v1/images/generations", "api.r.t2i"],
     ["POST", "/v1/images/edits", "api.r.edit"],
     ["GET, POST", "/v1/videos", "api.r.t2v"],
+    ["POST", "/v1/videos", "api.r.realita"],
     ["GET, DELETE", "/v1/videos/{id}", "api.r.job"],
     ["POST", "/free", "api.r.free"]
   ];
@@ -35,7 +39,9 @@
     "prompt", "negative", "seed", "steps", "cfg", "megapixels", "width", "height",
     "frames", "seconds", "crf", "keyframeUntil", "pins", "refCache",
     "windowFrames", "windowOverlap", "audio", "pixFmt", "remake",
-    "windowRope", "windowBlend", "outputFormat", "responseFormat", "sampler", "options", "model"
+    "windowRope", "windowBlend", "outputFormat", "responseFormat", "sampler", "options", "model",
+    "realitaTask", "realitaSteps", "realitaVideoShift", "realitaAudioShift",
+    "realitaSinkChunks", "realitaLatestChunks", "realitaAudioChunks", "realitaMaxRopeOffset"
   ];
 
   const S = {
@@ -45,6 +51,8 @@
     files: [],
     guide: { first: null, last: null, refMask: null },
     mask: null,
+    audioFile: null,
+    segments: [{ prompt: "", chunks: 1 }],
     config: null,
     models: [],
     health: null,
@@ -172,11 +180,14 @@
     S.files = [];
     S.mask = null;
     S.guide = { first: null, last: null, refMask: null };
+    S.audioFile = null;
+    S.segments = [{ prompt: "", chunks: 1 }];
     $("refFiles").value = "";
     $("maskFile").value = "";
     $("firstFrame").value = "";
     $("lastFrame").value = "";
     $("refMask").value = "";
+    if ($("realitaAudio")) $("realitaAudio").value = "";
     renderThumbs();
     renderMode();
     loadForm();
@@ -242,22 +253,117 @@
 
   function renderMode() {
     const mode = MODES[S.mode];
+    const isRealita = !!mode.realita;
     $("genTitle").textContent = t("mode." + S.mode + ".title");
     $("genSub").textContent = t("mode." + S.mode + ".sub");
     $("refsTitle").textContent = t("mode." + S.mode + ".refs");
     $("videoCard").hidden = !mode.video;
     $("imageCard").hidden = !mode.imageOut;
-    $("guideRow").hidden = !mode.video;
+    $("guideRow").hidden = !mode.video || isRealita;
     $("maskRow").hidden = S.mode !== "edit";
     $("sizeRow").hidden = $("sizePreset").value !== "custom";
+    $("realitaCard").hidden = !isRealita;
+    $("negativeField").hidden = isRealita;
+    $("negativeHint").hidden = isRealita;
+    $("codecCard").hidden = isRealita;
+    $("samplerField").hidden = isRealita;
+    $("stepsField").hidden = isRealita;
+    $("cfgField").hidden = isRealita;
+    $("audioField").hidden = isRealita;
+    $("keyframeField").hidden = isRealita;
+    $("h3Row3").hidden = isRealita;
+    $("windowDetails").hidden = isRealita;
+    $("megapixelsField").hidden = isRealita;
+    $("refFiles").accept = isRealita ? "image/*" : "image/*,video/*";
     renderSizeHint();
     renderNegativeHint();
-    $("refsHint").textContent = mode.refs === "required" ? t("gen.requiredRef") : "";
+    $("refsHint").textContent = isRealita ? t("realita.refHint") : (mode.refs === "required" ? t("gen.requiredRef") : "");
     $("codecDrop").disabled = !codecAvailable();
     renderCodec();
     renderFramesHint();
     renderModelHint();
     updateCodecWarn();
+    renderRealita();
+    renderSegments();
+  }
+
+  function realitaTask() {
+    const el = $("realitaTask");
+    return (el && el.value) || "ref2va";
+  }
+
+  function realitaNeedsAudio() {
+    const task = realitaTask();
+    return task === "refa2v" || task === "refa2va";
+  }
+
+  function renderRealita() {
+    if (!MODES[S.mode].realita) return;
+    const task = realitaTask();
+    $("realitaTag").textContent = task;
+    $("realitaAudioField").hidden = task === "ref2va";
+    $("realitaAudioLabel").textContent = t(task === "refa2v" ? "realita.audioDriving" : "realita.audioRef");
+    $("realitaHint").textContent = t("realita.hint." + task);
+  }
+
+  function renderSegments() {
+    const box = $("segmentsBox");
+    if (!box) return;
+    if (!S.segments.length) S.segments = [{ prompt: "", chunks: 1 }];
+    box.innerHTML = "";
+    S.segments.forEach((seg, index) => {
+      const row = document.createElement("div");
+      row.className = "row";
+      const p = document.createElement("label");
+      p.className = "field";
+      p.style.flex = "1 1 320px";
+      const ps = document.createElement("span");
+      ps.textContent = t("realita.segmentPrompt", { n: index + 1 });
+      const input = document.createElement("input");
+      input.type = "text";
+      input.value = seg.prompt || "";
+      input.placeholder = t("realita.segmentPromptPh");
+      input.oninput = () => { seg.prompt = input.value; };
+      p.append(ps, input);
+      const c = document.createElement("label");
+      c.className = "field";
+      c.style.flex = "0 1 120px";
+      const cs = document.createElement("span");
+      cs.textContent = t("realita.segmentChunks");
+      const num = document.createElement("input");
+      num.type = "number";
+      num.min = "1";
+      num.step = "1";
+      num.value = String(seg.chunks || 1);
+      num.oninput = () => { seg.chunks = Math.max(1, Math.round(Number(num.value) || 1)); };
+      c.append(cs, num);
+      const del = document.createElement("button");
+      del.type = "button";
+      del.className = "ghost";
+      del.style.marginBottom = "16px";
+      del.textContent = "×";
+      del.title = t("gen.remove");
+      del.disabled = S.segments.length <= 1;
+      del.onclick = () => {
+        if (S.segments.length <= 1) return;
+        S.segments.splice(index, 1);
+        renderSegments();
+        saveForm();
+      };
+      row.append(p, c, del);
+      box.appendChild(row);
+    });
+  }
+
+  function collectSegments() {
+    const out = [];
+    for (const seg of S.segments) {
+      const prompt = String(seg.prompt || "").trim();
+      if (!prompt) continue;
+      const chunks = Math.max(1, Math.round(Number(seg.chunks) || 1));
+      out.push({ prompt: prompt, num_chunks: chunks });
+    }
+    return out;
   }
 
   function codecAvailable() {
@@ -410,7 +516,7 @@
 
   function buildOptions() {
     const opts = [];
-    if (codecEnabled() && S.files.length) {
+    if (!MODES[S.mode].realita && codecEnabled() && S.files.length) {
       opts.push("ref-tokens=codec:" + Number($("codecDrop").value).toFixed(2));
       opts.push("ref-vlm-drop=" + ($("codecVlm").checked ? "on" : "off"));
     }
@@ -437,14 +543,20 @@
   function collectFields() {
     const target = {};
     const mode = MODES[S.mode];
+    const isRealita = !!mode.realita;
 
     putText(target, "prompt", $("prompt").value);
-    putText(target, "prompt-neg", $("negative").value);
+    if (!isRealita) putText(target, "prompt-neg", $("negative").value);
 
     const size = $("sizePreset").value;
     if (size === "auto") {
-      const megapixels = Number($("megapixels").value);
-      target.megapixels = Number.isFinite(megapixels) && megapixels > 0 ? megapixels : k_auto_video_megapixels;
+      if (isRealita) {
+        target.width = 960;
+        target.height = 544;
+      } else {
+        const megapixels = Number($("megapixels").value);
+        target.megapixels = Number.isFinite(megapixels) && megapixels > 0 ? megapixels : k_auto_video_megapixels;
+      }
     } else {
       if (size === "custom") {
         const width = snapSize($("width").value);
@@ -454,31 +566,46 @@
           target.height = height;
         }
       } else if (size) target.size = size;
-      putNumber(target, "megapixels", $("megapixels").value);
+      if (!isRealita) putNumber(target, "megapixels", $("megapixels").value);
     }
 
     putText(target, "model", $("model").value);
-    putText(target, "sampler", $("sampler").value);
+    if (!isRealita) putText(target, "sampler", $("sampler").value);
     putNumber(target, "seed", $("seed").value, true);
-    putNumber(target, "steps", $("steps").value, true);
-    if ($("negative").value.trim() && !$("cfg").value.trim()) target.cfg = k_negative_cfg;
-    else putNumber(target, "cfg", $("cfg").value);
+    if (!isRealita) {
+      putNumber(target, "steps", $("steps").value, true);
+      if ($("negative").value.trim() && !$("cfg").value.trim()) target.cfg = k_negative_cfg;
+      else putNumber(target, "cfg", $("cfg").value);
+    }
 
     if (mode.video) {
       const frames = snapFrames($("frames").value);
       if (frames) target.frames = frames;
-      putText(target, "audio", $("audio").value);
+      if (isRealita) {
+        target["realita-task"] = realitaTask();
+        const segs = collectSegments();
+        if (segs.length) target["realita-segments"] = JSON.stringify(segs);
+        putNumber(target, "realita-steps", $("realitaSteps").value, true);
+        putNumber(target, "realita-video-shift", $("realitaVideoShift").value);
+        putNumber(target, "realita-audio-shift", $("realitaAudioShift").value);
+        putNumber(target, "realita-sink-chunks", $("realitaSinkChunks").value, true);
+        putNumber(target, "realita-latest-chunks", $("realitaLatestChunks").value, true);
+        putNumber(target, "realita-audio-chunks", $("realitaAudioChunks").value, true);
+        putNumber(target, "realita-max-rope-offset", $("realitaMaxRopeOffset").value, true);
+      } else {
+        putText(target, "audio", $("audio").value);
+        putNumber(target, "keyframe-until", $("keyframeUntil").value);
+        putText(target, "pins", $("pins").value);
+        putText(target, "remake", $("remake").value);
+        putText(target, "ref-cache", $("refCache").value);
+        putNumber(target, "window-frames", $("windowFrames").value, true);
+        if (target.cfg > 1 && !$("windowFrames").value.trim()) target["window-frames"] = 1000;
+        putNumber(target, "window-overlap", $("windowOverlap").value, true);
+        putText(target, "window-rope", $("windowRope").value);
+        putText(target, "window-blend", $("windowBlend").value);
+      }
       putNumber(target, "crf", $("crf").value, true);
       putText(target, "pix-fmt", $("pixFmt").value);
-      putNumber(target, "keyframe-until", $("keyframeUntil").value);
-      putText(target, "pins", $("pins").value);
-      putText(target, "remake", $("remake").value);
-      putText(target, "ref-cache", $("refCache").value);
-      putNumber(target, "window-frames", $("windowFrames").value, true);
-      if (target.cfg > 1 && !$("windowFrames").value.trim()) target["window-frames"] = 1000;
-      putNumber(target, "window-overlap", $("windowOverlap").value, true);
-      putText(target, "window-rope", $("windowRope").value);
-      putText(target, "window-blend", $("windowBlend").value);
     } else {
       putText(target, "output_format", $("outputFormat").value);
       putText(target, "response_format", $("responseFormat").value);
@@ -522,6 +649,11 @@
     if (S.mode === "edit") {
       for (const file of S.files) body.append("image", file, file.name);
       if (S.mask) body.append("mask", S.mask, S.mask.name);
+    } else if (MODES[S.mode].realita) {
+      S.files.forEach((file, index) => {
+        body.append(index === 0 ? "input_reference" : "ref", file, file.name);
+      });
+      if (S.audioFile) body.append("audio", S.audioFile, S.audioFile.name);
     } else {
       S.files.forEach((file, index) => {
         const key = S.mode === "i2v" && index === 0 ? "input_reference" : "ref";
@@ -533,7 +665,7 @@
   }
 
   function hasMedia() {
-    return S.files.length > 0 || !!(S.guide.first || S.guide.last || S.guide.refMask);
+    return S.files.length > 0 || !!S.audioFile || !!(S.guide.first || S.guide.last || S.guide.refMask);
   }
 
   function previewRequest() {
@@ -542,10 +674,15 @@
     if (S.mode === "edit" || (MODES[S.mode].video && hasMedia())) {
       const lines = ["POST " + endpoint, "Content-Type: multipart/form-data", "X-Tela-Client: " + clientId(), ""];
       for (const [k, v] of Object.entries(fields)) lines.push(k + ": " + (Array.isArray(v) ? JSON.stringify(v) : v));
-      S.files.forEach((file, index) => {
-        const key = S.mode === "edit" ? "image" : (S.mode === "i2v" && index === 0 ? "input_reference" : "ref");
-        lines.push(key + ": " + file.name);
-      });
+      if (MODES[S.mode].realita) {
+        S.files.forEach((file, index) => lines.push((index === 0 ? "input_reference" : "ref") + ": " + file.name));
+        if (S.audioFile) lines.push("audio: " + S.audioFile.name);
+      } else {
+        S.files.forEach((file, index) => {
+          const key = S.mode === "edit" ? "image" : (S.mode === "i2v" && index === 0 ? "input_reference" : "ref");
+          lines.push(key + ": " + file.name);
+        });
+      }
       if (S.mode === "edit" && S.mask) lines.push("mask: " + S.mask.name);
       if (S.guide.first) lines.push("first-frame: " + S.guide.first.name);
       if (S.guide.last) lines.push("last-frame: " + S.guide.last.name);
@@ -572,7 +709,14 @@
     if (S.busy) return;
     const mode = MODES[S.mode];
     if (!$("prompt").value.trim()) { setGenMsg(t("gen.requiredPrompt"), "bad"); return; }
-    if (mode.refs === "required" && !S.files.length) { setGenMsg(t("gen.requiredRef"), "bad"); return; }
+    if (mode.refs === "required" && !S.files.length) {
+      setGenMsg(mode.realita ? t("realita.requiredRef") : t("gen.requiredRef"), "bad");
+      return;
+    }
+    if (mode.realita && realitaNeedsAudio() && !S.audioFile) {
+      setGenMsg(t("realita.requiredAudio"), "bad");
+      return;
+    }
     setBusy(true);
     setGenMsg(t("gen.running"));
     $("resultCard").hidden = true;
@@ -748,6 +892,7 @@
       renderApiTable();
       renderApiSnippet();
       renderNegSnippet();
+      renderRealitaSnippet();
     } catch (err) {
       S.config = null;
     }
@@ -931,14 +1076,32 @@
     ].join("\n");
   }
 
+  function renderRealitaSnippet() {
+    const el = $("realitaCurl");
+    if (!el) return;
+    const base = location.origin;
+    el.textContent = [
+      "curl -sS " + base + "/v1/videos \\",
+      '  -F prompt="A friendly presenter talks to the camera" \\',
+      "  -F input_reference=@portrait.png \\",
+      "  -F realita-task=ref2va \\",
+      "  -F 'realita-segments=[{\"prompt\":\"she smiles and nods\",\"num_chunks\":1}]' \\",
+      "  -F size=960x544 -F frames=39 -F seed=42 -F realita-steps=4",
+      "",
+      "# refa2v: add -F audio=@speech.wav (driving audio, lip-sync)",
+      "# refa2va: add -F audio=@voice.wav (reference voice)"
+    ].join("\n");
+  }
+
   function storageKey() {
     return "tela.form." + S.mode;
   }
 
   function saveForm() {
     const data = {};
-    for (const id of TEXT_FIELDS) data[id] = $(id).value;
+    for (const id of TEXT_FIELDS) if ($(id)) data[id] = $(id).value;
     data.size = $("sizePreset").value;
+    if (MODES[S.mode].realita) data.segments = JSON.stringify(S.segments);
     localStorage.setItem(storageKey(), JSON.stringify(data));
     localStorage.setItem("tela.codec", JSON.stringify({ on: $("codecOn").checked, drop: $("codecDrop").value, vlm: $("codecVlm").checked }));
   }
@@ -946,16 +1109,25 @@
   function loadForm() {
     let data = {};
     try { data = JSON.parse(localStorage.getItem(storageKey()) || "{}"); } catch (err) { data = {}; }
-    for (const id of TEXT_FIELDS) if (data[id] != null) $(id).value = data[id];
+    for (const id of TEXT_FIELDS) if (data[id] != null && $(id)) $(id).value = data[id];
     $("prompt").value = data.prompt || "";
     $("negative").value = data.negative || "";
     $("seed").value = data.seed != null && data.seed !== "" ? data.seed : "-1";
     $("sizePreset").value = data.size || MODES[S.mode].size;
     $("responseFormat").value = data.responseFormat || "b64_json";
-    if (MODES[S.mode].video && !$("frames").value) $("frames").value = 73;
+    if (MODES[S.mode].video && !$("frames").value) $("frames").value = MODES[S.mode].defaultFrames || 73;
     if (MODES[S.mode].video && !$("crf").value) $("crf").value = "12";
     if (MODES[S.mode].video && !$("seconds").value && $("frames").value) {
       $("seconds").value = (snapFrames($("frames").value) / videoFps()).toFixed(2);
+    }
+    if (MODES[S.mode].realita) {
+      let segs = null;
+      try { segs = data.segments ? JSON.parse(data.segments) : null; } catch (err) { segs = null; }
+      S.segments = Array.isArray(segs) && segs.length
+        ? segs.map((seg) => ({ prompt: String(seg.prompt || ""), chunks: Math.max(1, Math.round(Number(seg.chunks) || 1)) }))
+        : [{ prompt: "", chunks: 1 }];
+      renderSegments();
+      renderRealita();
     }
     $("sizeRow").hidden = $("sizePreset").value !== "custom";
     applyCustomSize();
@@ -1003,6 +1175,7 @@
         renderApiTable();
         renderApiSnippet();
         renderNegSnippet();
+        renderRealitaSnippet();
         renderThumbs();
         renderFramesHint();
         if (S.health) renderHealth();
@@ -1015,6 +1188,9 @@
       updateCodecWarn();
     };
     $("maskFile").onchange = (event) => { S.mask = (event.target.files || [])[0] || null; };
+    $("realitaTask").onchange = () => { renderRealita(); saveForm(); };
+    $("realitaAudio").onchange = (event) => { S.audioFile = (event.target.files || [])[0] || null; saveForm(); };
+    $("btnAddSegment").onclick = () => { S.segments.push({ prompt: "", chunks: 1 }); renderSegments(); saveForm(); };
     $("firstFrame").onchange = (event) => { S.guide.first = (event.target.files || [])[0] || null; };
     $("lastFrame").onchange = (event) => { S.guide.last = (event.target.files || [])[0] || null; };
     $("refMask").onchange = (event) => { S.guide.refMask = (event.target.files || [])[0] || null; };

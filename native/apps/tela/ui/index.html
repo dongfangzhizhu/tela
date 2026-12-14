@@ -28,6 +28,7 @@
       <button data-page="generate" data-mode="edit" data-i18n="nav.edit">图生图 / 编辑</button>
       <button data-page="generate" data-mode="t2v" data-i18n="nav.t2v">文生视频</button>
       <button data-page="generate" data-mode="i2v" data-i18n="nav.i2v">图生视频</button>
+      <button data-page="generate" data-mode="realita" data-i18n="nav.realita">数字人</button>
       <button data-page="jobs" data-i18n="nav.jobs">任务列表</button>
       <button data-page="api" data-i18n="nav.api">接口速查</button>
     </nav>
@@ -107,7 +108,7 @@
           <span data-i18n="gen.prompt">提示词</span>
           <textarea id="prompt" rows="4" data-i18n-ph="gen.promptPh" placeholder="描述画面、镜头与声音…"></textarea>
         </label>
-        <label class="field">
+        <label class="field" id="negativeField">
           <span data-i18n="gen.negative">负向提示词</span>
           <textarea id="negative" rows="2" data-i18n-ph="gen.negativePh" placeholder="要避免的内容，留空即不启用"></textarea>
         </label>
@@ -136,7 +137,7 @@
           <h2 data-i18n="gen.size">尺寸</h2>
           <div class="row">
             <label class="field"><span data-i18n="gen.preset">预设</span><select id="sizePreset"></select></label>
-            <label class="field"><span data-i18n="gen.megapixels">百万像素</span><input id="megapixels" type="number" min="0" step="0.05" data-i18n-ph="gen.auto" placeholder="自动" /></label>
+            <label class="field" id="megapixelsField"><span data-i18n="gen.megapixels">百万像素</span><input id="megapixels" type="number" min="0" step="0.05" data-i18n-ph="gen.auto" placeholder="自动" /></label>
           </div>
           <div class="row" id="sizeRow">
             <label class="field"><span data-i18n="gen.width">宽</span><input id="width" type="number" min="64" step="32" /></label>
@@ -149,7 +150,7 @@
           <h2 data-i18n="gen.sampling">采样</h2>
           <div class="row">
             <label class="field"><span data-i18n="gen.model">模型</span><select id="model"></select></label>
-            <label class="field"><span data-i18n="gen.sampler">采样器</span>
+            <label class="field" id="samplerField"><span data-i18n="gen.sampler">采样器</span>
               <select id="sampler">
                 <option value="">—</option>
                 <option value="lcm">lcm</option>
@@ -163,11 +164,61 @@
           </div>
           <div class="row">
             <label class="field"><span data-i18n="gen.seed">种子</span><input id="seed" type="number" value="-1" /></label>
-            <label class="field"><span data-i18n="gen.steps">步数</span><input id="steps" type="number" min="1" max="200" data-i18n-ph="gen.auto" placeholder="自动" /></label>
-            <label class="field"><span data-i18n="gen.cfg">CFG</span><input id="cfg" type="number" min="0" step="0.1" data-i18n-ph="gen.auto" placeholder="自动" /></label>
+            <label class="field" id="stepsField"><span data-i18n="gen.steps">步数</span><input id="steps" type="number" min="1" max="200" data-i18n-ph="gen.auto" placeholder="自动" /></label>
+            <label class="field" id="cfgField"><span data-i18n="gen.cfg">CFG</span><input id="cfg" type="number" min="0" step="0.1" data-i18n-ph="gen.auto" placeholder="自动" /></label>
           </div>
           <p class="hint" id="modelHint"></p>
         </div>
+      </div>
+
+      <div class="card" id="realitaCard" hidden>
+        <div class="card-head">
+          <div>
+            <h2 data-i18n="realita.title">数字人（Realita）</h2>
+            <p class="hint" data-i18n="realita.sub">因果流式 4 步音视频数字人：参考图 + 提示词（+ 可选音频）生成带口型与声音的视频。</p>
+          </div>
+          <span class="tag" id="realitaTag">ref2va</span>
+        </div>
+        <div class="row">
+          <label class="field">
+            <span data-i18n="realita.task">任务模式</span>
+            <select id="realitaTask">
+              <option value="ref2va">ref2va — 参考图 → 音视频</option>
+              <option value="refa2v">refa2v — 参考图 + 驱动音频 → 视频</option>
+              <option value="refa2va">refa2va — 参考图 + 参考音频 → 音视频</option>
+            </select>
+          </label>
+          <label class="field" id="realitaAudioField">
+            <span id="realitaAudioLabel" data-i18n="realita.audio">音频文件</span>
+            <input type="file" id="realitaAudio" accept="audio/*" />
+          </label>
+          <label class="field">
+            <span data-i18n="realita.steps">采样步数</span>
+            <input id="realitaSteps" type="number" min="1" max="16" placeholder="4" />
+          </label>
+        </div>
+        <p class="hint" id="realitaHint"></p>
+        <div class="card-head" style="margin-top:12px">
+          <h2 data-i18n="realita.segments">分段动作提示词</h2>
+          <button class="ghost" type="button" id="btnAddSegment" data-i18n="realita.addSegment">添加分段</button>
+        </div>
+        <p class="hint" data-i18n="realita.segmentsHint">每个分段按顺序占用若干 chunk（1 chunk ≈ 17 帧）；全部留空时使用上面的全局提示词。</p>
+        <div id="segmentsBox"></div>
+        <details class="more" id="realitaAdvanced">
+          <summary data-i18n="realita.advanced">高级参数（Realita）</summary>
+          <div class="body">
+            <div class="row">
+              <label class="field"><span>video-shift</span><input id="realitaVideoShift" type="number" step="0.1" placeholder="5" /></label>
+              <label class="field"><span>audio-shift</span><input id="realitaAudioShift" type="number" step="0.1" placeholder="3" /></label>
+              <label class="field"><span>sink-chunks</span><input id="realitaSinkChunks" type="number" min="0" placeholder="1" /></label>
+            </div>
+            <div class="row">
+              <label class="field"><span>latest-chunks</span><input id="realitaLatestChunks" type="number" min="1" placeholder="2" /></label>
+              <label class="field"><span>audio-chunks</span><input id="realitaAudioChunks" type="number" min="1" placeholder="7" /></label>
+              <label class="field"><span>max-rope-offset</span><input id="realitaMaxRopeOffset" type="number" min="1" placeholder="7" /></label>
+            </div>
+          </div>
+        </details>
       </div>
 
       <div class="card" id="videoCard">
@@ -181,7 +232,7 @@
         <div class="row">
           <label class="field"><span data-i18n="gen.seconds">时长（秒）</span><input id="seconds" type="number" min="0.1" max="120" step="0.5" /></label>
           <label class="field"><span data-i18n="gen.frames">帧数</span><input id="frames" type="number" min="1" step="1" /></label>
-          <label class="field"><span data-i18n="gen.audio">音频</span>
+          <label class="field" id="audioField"><span data-i18n="gen.audio">音频</span>
             <select id="audio">
               <option value="">—</option>
               <option value="generate">generate</option>
@@ -199,9 +250,9 @@
               <option value="yuv444p">yuv444p</option>
             </select>
           </label>
-          <label class="field"><span data-i18n="gen.keyframeUntil">关键帧区间</span><input id="keyframeUntil" type="number" min="0" max="1" step="0.05" placeholder="0–1" /></label>
+          <label class="field" id="keyframeField"><span data-i18n="gen.keyframeUntil">关键帧区间</span><input id="keyframeUntil" type="number" min="0" max="1" step="0.05" placeholder="0–1" /></label>
         </div>
-        <div class="row">
+        <div class="row" id="h3Row3">
           <label class="field"><span data-i18n="gen.pins">pins</span><input id="pins" placeholder="0,45" /></label>
           <label class="field"><span data-i18n="gen.remake">remake</span>
             <select id="remake">
@@ -360,6 +411,11 @@
         <h2 data-i18n="api.negative">负向提示词</h2>
         <p class="hint" data-i18n="api.negativeHint">顶层字段用 prompt-neg（negative-prompt 为等价别名），不要用 negative_prompt。</p>
         <pre class="code" id="negCurl"></pre>
+      </div>
+      <div class="card">
+        <h2 data-i18n="api.realita">数字人（Realita）</h2>
+        <p class="hint" data-i18n="api.realitaHint">POST /v1/videos 传 realita-task（ref2va / refa2v / refa2va）、realita-segments（JSON 数组）、audio（参考或驱动音频文件）与 realita-steps 等选项；参考图用 input_reference 上传。</p>
+        <pre class="code" id="realitaCurl"></pre>
       </div>
     </section>
   </main>
