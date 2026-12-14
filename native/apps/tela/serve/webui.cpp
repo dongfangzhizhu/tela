@@ -102,10 +102,16 @@ std::string asset_name(std::string_view url_path) {
 nlohmann::json capabilities(const serve_detail::ServerCore& core) {
   const bool gazer = engine::codec_gazer_available();
   const std::string& lora = core.backend.codec_lora_loaded;
+  std::string family;
+  if (core.backend.resolve_spec) {
+    if (const auto sp = core.backend.resolve_spec(core.current_default_model()); sp && sp->family) family = sp->family;
+  }
+  const bool realita = family == "realita";
   return {{"version", TELA_VERSION},
           {"abi_version", tela_abi_version()},
           {"gpu", core.backend.gpu_name},
           {"model", core.current_default_model()},
+          {"family", family},
           {"preload_codecs", core.backend.preload_codecs},
           {"max_body_mb", core.backend.max_body_mb},
           {"api_key_required", !core.backend.api_key.empty()},
@@ -113,7 +119,10 @@ nlohmann::json capabilities(const serve_detail::ServerCore& core) {
                      {"lora_loaded", lora},
                      {"lora_files", core.backend.codec_lora_files},
                      {"available", gazer && !lora.empty()},
-                     {"default_drop", 0.70}}}};
+                     {"default_drop", 0.70}}},
+          {"realita", {{"available", realita},
+                       {"tasks", nlohmann::json::array({"ref2va", "refa2v", "refa2va"})},
+                       {"default_task", "ref2va"}}}};
 }
 
 }

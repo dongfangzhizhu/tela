@@ -303,6 +303,19 @@ int serve(const ServeConfig& cfg) {
     return (model.empty() || low == "default" || low == "tela" || model == def_m) ? std::optional<engine::ModelSpec>(def_s)
                                                                                   : probe_model_in_roots(model, st.model_roots);
   };
+  backend.resolve_family = [&](std::string_view model) -> const engine::Family* {
+    std::string def_m; engine::ModelSpec def_s{};
+    { std::lock_guard<std::mutex> lk(meta_mu); def_m = active_model; def_s = startup_spec; }
+    const std::string low = ascii_lower(model);
+    if (model.empty() || low == "default" || low == "tela" || model == def_m) {
+      if (def_s.family && *def_s.family) {
+        for (const engine::Family& f : engine::families())
+          if (f.name == def_s.family) return &f;
+      }
+      return probe_family_in_roots(def_m, st.model_roots);
+    }
+    return probe_family_in_roots(model, st.model_roots);
+  };
   backend.vram_mb = [&] { return query_vram_mb(st.device); };
   const bool want_preload = backend.preload_codecs;
   backend.residency_status = [&st, want_preload]() -> engine::ResidencyStatus {

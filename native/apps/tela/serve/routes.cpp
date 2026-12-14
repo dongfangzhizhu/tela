@@ -385,8 +385,32 @@ void handle_metrics(serve_detail::ServerCore& s, httplib::Response& res) {
                   "text/plain; version=0.0.4; charset=utf-8");
 }
 
+void annotate_default_model(const serve_detail::ServerCore& s, nlohmann::json& list) {
+  if (!list.is_object() || !list.contains("data") || !list["data"].is_array()) return;
+  const std::string def = s.current_default_model();
+  if (def.empty()) return;
+  std::optional<engine::ModelSpec> sp;
+  if (s.backend.resolve_spec) sp = s.backend.resolve_spec(def);
+  const engine::Family* fam = resolve_family_for(s, def);
+  for (auto& entry : list["data"]) {
+    if (!entry.is_object() || entry.value("id", std::string()) != def) continue;
+    if (sp) {
+      if (sp->family && *sp->family) entry["family"] = sp->family;
+      else if (fam) entry["family"] = fam->name;
+      entry["capabilities"] = {{"image", sp->supports_image}, {"video", sp->supports_video},
+                               {"audio", sp->supports_audio}, {"controlnet", sp->supports_controlnet},
+                               {"dials", sp->supports_dials}};
+      entry["default_fps"] = sp->default_fps;
+      entry["upscaler"] = sp->is_upscaler;
+    } else if (fam && entry.value("family", std::string()).empty()) {
+      entry["family"] = fam->name;
+    }
+  }
+}
+
 void handle_models(const serve_detail::ServerCore& s, httplib::Response& res, std::string_view id_suffix) {
-  const nlohmann::json list = s.backend.list_models ? s.backend.list_models() : scan_diffusion_models(active_roots(s), s.current_default_model());
+  nlohmann::json list = s.backend.list_models ? s.backend.list_models() : scan_diffusion_models(active_roots(s), s.current_default_model());
+  annotate_default_model(s, list);
   if (id_suffix.empty()) { send_json(res, 200, list); return; }
   if (const auto hit = find_model_entry(list, id_suffix)) { send_json(res, 200, *hit); return; }
   send_json(res, 404, openai_error(404, "model not found: " + std::string(id_suffix), "model", "model_not_found"));
