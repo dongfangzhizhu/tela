@@ -619,6 +619,44 @@ tela render --checkpoint ideogram_4.6_int8_convrot.safetensors --lora adapter.sa
 
 ---
 
+## SenseNova-Realita Digital Human
+
+`--checkpoint <realita weights>` selects the `realita` family automatically (Ref2VA / RefA2V / RefA2VA).
+Pass `--vae`, `--text-encoder`, and `--audio-vae` to override the sibling assets.
+
+```bash
+# 17. Realita Ref2VA (image + prompt, 4-step audio-video digital human)
+tela render --checkpoint realita-v1.0-w4a8.safetensors \
+  --vae minimax_h3_video_vae_int8_convrot.safetensors \
+  --text-encoder qwen3vl_realita_w4a8.safetensors \
+  --realita-task ref2va --realita-steps 4 \
+  --ref boy.png --audio voice.wav --size 960x544 --frames 22 --seed 42 \
+  --prompt "A young man smiling and talking to the camera." \
+  -o realita.mp4
+
+# 17b. Multi-segment prompt (chunk-indexed, JSON array)
+tela render --checkpoint realita-v1.0-w4a8.safetensors \
+  --ref boy.png --size 960x544 --frames 39 --seed 42 \
+  --realita-segments '[{"prompt":"He waves hello.","num_chunks":1},{"prompt":"He laughs.","num_chunks":1}]' \
+  -o realita_segments.mp4
+
+# 17c. RefA2V / RefA2VA driving audio (also accepted as --audio for Ref2VA voice reference)
+tela render --checkpoint realita-v1.0-w4a8.safetensors \
+  --realita-task refa2va --ref boy.png --audio drive.wav --size 960x544 --frames 22 -o realita_drive.mp4
+```
+
+Family options: `--realita-task`, `--realita-segments` (HTTP/CLI JSON), `--realita-manifest` (host JSON, CLI only),
+`--realita-steps`, `--realita-video-shift`, `--realita-audio-shift`, `--realita-sink-chunks`,
+`--realita-latest-chunks`, `--realita-audio-chunks`, `--realita-max-rope-offset`, and `--audio <wav>`
+(HTTP: multipart field/file `audio`, upload-only).
+
+HTTP (`POST /v1/videos`, multipart): `input_reference=@ref.png`, `realita-task=ref2va`, `realita-segments=[...]`,
+`audio=@voice.wav`, `size=960x544`, `frames=22`, `realita-steps=4`. `GET /ui/api/config` exposes
+`family` and `realita.{available,tasks,default_task}`; `/v1/models` annotates the active entry with
+`family=realita`. The built-in WebUI has a dedicated **Realita / 数字人** page.
+
+---
+
 ## RefMod, Storyboards & Localized Inpainting
 
 ### Reusable Latent Modules (`tela refmod` & `--refmod`)
