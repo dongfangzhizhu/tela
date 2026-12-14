@@ -484,6 +484,7 @@ add_library(tela_cli_support STATIC
   apps/tela/render_spec.cpp
   apps/tela/serve/jobs.cpp
   apps/tela/serve/routes.cpp
+  apps/tela/serve/webui.cpp
   apps/tela/serve/http.cpp
   apps/tela/preview.cpp
 )
@@ -500,6 +501,10 @@ add_executable(tela-cli
 )
 set_target_properties(tela-cli PROPERTIES OUTPUT_NAME tela)
 target_link_libraries(tela-cli PRIVATE tela_cli_support)
+add_custom_command(TARGET tela-cli POST_BUILD
+  COMMAND ${CMAKE_COMMAND} -E copy_directory
+          "${CMAKE_CURRENT_SOURCE_DIR}/apps/tela/ui" "$<TARGET_FILE_DIR:tela-cli>/webui"
+  COMMENT "Staging tela webui assets next to the executable")
 if(MSVC)
   target_sources(tela-cli PRIVATE apps/tela/tela.manifest)
 endif()
@@ -546,6 +551,7 @@ install(TARGETS tela tela_w4a4
 install(DIRECTORY include/tela DESTINATION include)
 install(DIRECTORY assets/ DESTINATION assets)
 install(DIRECTORY presets/ DESTINATION presets)
+install(DIRECTORY apps/tela/ui/ DESTINATION share/tela/webui)
 
 if(TELA_ROOFLINE_BENCH)
   add_executable(test_kernels_roofline apps/bench/roofline.cu)
@@ -625,6 +631,7 @@ if(TELA_TESTS)
   tela_add_test(cpu engine_request tests/cpu/engine_request.cpp tela_engine)
   tela_add_test(cpu engine_serve tests/cpu/engine_serve.cpp tela_cli_support)
   tela_add_test(cpu serve_auth tests/cpu/serve_auth.cpp tela_cli_support)
+  tela_add_test(cpu serve_webui tests/cpu/serve_webui.cpp tela_cli_support)
   add_dependencies(test_serve_auth tela-cli)
   tela_add_test(cpu engine_switch_cpu tests/cpu/engine_switch_cpu.cpp tela_engine_util)
   tela_add_test(cpu gpu_pick tests/cpu/gpu_pick.cpp tela_gpu tela_engine)
