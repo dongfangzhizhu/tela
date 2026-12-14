@@ -156,14 +156,7 @@ std::vector<std::uint8_t> read_rgb(const fs::path& file, int width, int height, 
   return rgb;
 }
 
-struct ClipProbe {
-  int width = 0, height = 0;
-  double fps = 0;
-  bool has_audio = false;
-  int audio_rate = 0;
-};
-
-ClipProbe probe_clip(const fs::path& file) {
+ClipProbe probe_clip_stream(const fs::path& file) {
   if (!fs::exists(file)) fail("no such file " + file.string());
   const auto raw = capture({require_media_tool("ffprobe", "probing " + parse::utf8_from_path(file)), "-v", "error", "-show_entries",
                             "stream=codec_type,width,height,avg_frame_rate,r_frame_rate,sample_rate", "-of",
@@ -596,7 +589,7 @@ void check_file(const fs::path& file, const char* what) {
 
 Clip read_clip(const fs::path& video, int max_frames, double target_fps) {
   if (!std::isfinite(target_fps) || target_fps < 0.0) fail("target_fps must be finite and non-negative");
-  const ClipProbe info = probe_clip(video);
+  const ClipProbe info = probe_clip_stream(video);
   const bool keep_native_fps = (target_fps == 0.0);
   const double eff_fps = keep_native_fps ? info.fps : target_fps;
   Clip clip;
@@ -713,6 +706,68 @@ void write_clip(const tela_outputs& out, const fs::path& mp4, const VideoEncodeO
     throw;
   }
   if (is_sound) fs::remove(sound);
+}
+
+void remux_video_with_audio(const fs::path& src_video, const float* pcm, int samples, int rate,
+                            const fs::path& out_path, std::string_view metadata_comment) {
+  if (!pcm || samples <= 0 || rate <= 0) fail("remux_video_with_audio: missing stereo audio PCM");
+  if (!out_path.parent_path().empty()) fs::create_directories(out_path.parent_path());
+
+  const std::string ext = parse::ascii_lower(parse::utf8_from_path(out_path.extension()));
+  const bool audio_only =
+      (ext == ".wav" || ext == ".flac" || ext == ".mp3" || ext == ".aac" || ext == ".m4a" || ext == ".ogg");
+  if (!audio_only) check_file(src_video, "dub source video");
+
+  const std::string tag = ".tmp." + std::to_string(os::process_id());
+  fs::path sound = out_path;
+  sound.concat(tag + ".f32");
+  fs::path tmp_out = out_path.parent_path() / (out_path.stem().native() + parse::path_from_utf8(tag).native() +
+                                               out_path.extension().native());
+
+  struct TempCleanup {
+    fs::path p;
+    bool active = true;
+    ~TempCleanup() {
+      if (!active) return;
+      std::error_code ec;
+      fs::remove(p, ec);
+    }
+  };
+  TempCleanup clean_sound{sound, true};
+  TempCleanup clean_out{tmp_out, true};
+
+  const std::size_t audio_bytes = std::size_t(samples) * 2 * sizeof(float);
+  std::FILE* file = os::open_file_write(sound);
+  const bool ok = file != nullptr && std::fwrite(pcm, 1, audio_bytes, file) == audio_bytes;
+  const bool closed = file == nullptr || std::fclose(file) == 0;
+  if (!ok || !closed) fail("cannot write " + parse::utf8_from_path(sound));
+
+  const std::string ffmpeg = require_media_tool("ffmpeg", "remuxing " + parse::utf8_from_path(out_path));
+  Args args;
+  if (audio_only) {
+    args = {ffmpeg, "-nostdin", "-v", "error", "-y", "-f", "f32le", "-ar", std::to_string(rate), "-ac", "2", "-i",
+            parse::utf8_from_path(sound), parse::utf8_from_path(tmp_out)};
+  } else {
+    const bool is_webm = (ext == ".webm");
+    args = {ffmpeg, "-nostdin", "-v", "error", "-y", "-i", parse::utf8_from_path(src_video), "-f", "f32le", "-ar",
+            std::to_string(rate), "-ac", "2", "-i", parse::utf8_from_path(sound), "-map", "0:v:0", "-map", "1:a:0",
+            "-c:v", "copy", "-c:a", is_webm ? "libopus" : "aac", "-b:a", "192k"};
+    if (ext == ".mp4" || ext == ".mov" || ext == ".m4v") args.insert(args.end(), {"-movflags", "+faststart"});
+    if (!metadata_comment.empty()) args.insert(args.end(), {"-metadata", "comment=" + std::string(metadata_comment)});
+    else args.insert(args.end(), {"-metadata", "comment="});
+    args.push_back(parse::utf8_from_path(tmp_out));
+  }
+
+  os::Process proc(args, false, true, true);
+  const std::vector<std::uint8_t> raw = proc.read_all();
+  const int rc = proc.finish();
+  if (rc != 0) {
+    const std::string err = std::string(parse::trim(std::string_view(reinterpret_cast<const char*>(raw.data()),
+                                                                     raw.size())));
+    fail("ffmpeg remux failed (status " + std::to_string(rc) + ")" + (err.empty() ? "" : (": " + err)));
+  }
+  os::atomic_replace(tmp_out, out_path);
+  clean_out.active = false;
 }
 
 void write_image(const tela_outputs& out, const fs::path& image, std::string_view metadata_json) {
@@ -912,5 +967,7 @@ std::string require_media_tool(std::string_view name, std::string_view purpose) 
   if (env_name != nullptr) hint += std::string(", or set ") + env_name;
   fail(std::string(name) + " was not found (needed for " + std::string(purpose) + "): " + hint);
 }
+
+ClipProbe probe_clip(const fs::path& file) { return probe_clip_stream(file); }
 
 }

@@ -39,11 +39,11 @@ text_encoder::WeightPrecision parse_text_precision(std::string_view value) {
   const std::string low = ascii_lower(value);
   if (low == "auto" || low == "int8") return text_encoder::WeightPrecision::int8;
   if (low == "bf16") return text_encoder::WeightPrecision::bf16;
-  if (low == "int4") return text_encoder::WeightPrecision::int4;
-  if (low == "w4a8") return text_encoder::WeightPrecision::w4a8;
+  if (low == "int4" || low == "w4a8") return text_encoder::WeightPrecision::w4a8;
+  if (low == "w4a16") return text_encoder::WeightPrecision::int4;
   if (low == "nvfp4") return text_encoder::WeightPrecision::nvfp4;
   if (low == "nvfp4a8") return text_encoder::WeightPrecision::nvfp4a8;
-  fail("quant", value, "text must be one of auto int8 int4 w4a8 nvfp4 nvfp4a8 bf16");
+  fail("quant", value, "text must be one of auto int8 int4 w4a8 w4a16 nvfp4 nvfp4a8 bf16");
 }
 
 bool is_tokenizer_dir(const fs::path& dir) noexcept {
@@ -228,10 +228,8 @@ fs::path resolve_vae_path(const engine::Options& base, const Options& opts, bool
 
 fs::path resolve_text_encoder_path(const engine::Options& base, const Options& opts, bool emit_log) {
   const auto roots = parse::model_search_roots(base.has_explicit_models ? base.models : fs::path{});
-  if (!base.text_encoder.empty()) {
-    if (!parse::is_bare_filename(base.text_encoder)) return base.text_encoder;
+  if (!base.text_encoder.empty())
     return parse::resolve_model(base.text_encoder, "text_encoders", roots, "text-encoder", true, emit_log);
-  }
   std::vector<parse::ModelRoot> search = quant::vae_search_roots(roots, base.checkpoint);
   static constexpr std::string_view k_folders[] = {"text_encoders", "text_encoder", "."};
   if (opts.has_explicit_text_precision && opts.text_precision == text_encoder::WeightPrecision::bf16) {

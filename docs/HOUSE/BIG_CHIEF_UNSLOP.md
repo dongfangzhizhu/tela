@@ -44,3 +44,13 @@ Treat every item below as a **presumptive blocker** (`BUG` or `CUT`) unless clea
 5. **Micro-hygiene & test/silicon gates (`§4–8`):** Prose/stale comments, stuttering names, host test oracles in `native/src/`, toy test simulators, unchecked CUDA calls, or `> 0` hot spills.
 6. **Kernel End-to-End ROI & Clarity Gate (`§5`):** Every standalone specialized kernel (`> 100` LOC) must prove measurable **end-to-end** wall savings (drop `< 0.1%` end-to-end). Never merge distinct hot `__global__` kernels into unreadable `if constexpr` mega-templates — show the owner any line-count vs clarity trade-off.
 7. **Honest Benchmarks & Clean Packaging:** Strictly apples-to-apples benchmarks (identical cache state, GPU, quant, prompt, seed; separate inner GPU render from full CLI wall), senior-engineer prose (tables/plots, no stat dumps or em-dash chains), and clean `ldd` / startup checks on shipped binaries.
+8. **CLI & Flag UX Gate (Zero Flag Bloat & Zero Colon-Soup):** Treat redundant flags, internal engine jargon, scattered 4–7 flag families, stale flag names in error strings, or unreadable colon/`@`/`=` soup as a **`CUT` / `REDESIGN` blocker**.
+
+### CLI & Flag UX Examples (Bad vs. Good)
+
+| Pattern | Bad (Reject / Redesign) | Good (Ship This) |
+| :--- | :--- | :--- |
+| **Redundant / jargon flags** | `--lock-video` **and** `--v2a <video>` (two overlapping flags + cryptic acronym) | `--dub <video>` (one plain-English verb; skips video VAE & remuxes `-c:v copy` automatically) |
+| **Colon/`@`/`=` soup + engine jargon** | `--guide-clip clip.mp4:39@0:audio:mode=mask` (exposes internal `cond` vs `mask`, unreadable punctuation soup) | `--extend clip.mp4` (defaults to seamless video+audio continuation; short optional overrides only when needed) |
+| **Top-level flag explosion** | 7 separate flags: `--guidance`, `--tcfg`, `--cfg-norm`, `--slg-blocks`, `--slg-scale`, `--slg-range`, `--slg-rescale` | 2 composable flags: `--guidance zero-star,tcfg,norm=1.0` and `--slg 7,8,9:scale=2.5:range=0.1..0.5` |
+| **Unprefixed feature sub-knobs** | Scattering standalone `--dense-layers 0..5` or `--reblock-reuse off` without the feature prefix | Feature-scoped under one flag/prefix: `--spark on:dense=0..5:reblock-reuse=off` |

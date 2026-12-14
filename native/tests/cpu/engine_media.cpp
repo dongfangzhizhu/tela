@@ -28,6 +28,12 @@ double psnr(const std::uint8_t* a, const std::uint8_t* b, std::size_t n) {
   return 10 * std::log10(255.0 * 255.0 * double(n) / std::max(sum, 1e-9));
 }
 
+double rms(const float* a, std::size_t n) {
+  double sum = 0;
+  for (std::size_t i = 0; i < n; ++i) sum += double(a[i]) * double(a[i]);
+  return std::sqrt(sum / std::max<std::size_t>(n, 1));
+}
+
 std::string probe_pix_fmt(const fs::path& mp4) {
   os::Process proc({"ffprobe", "-v", "error", "-select_streams", "v:0",
                     "-show_entries", "stream=pix_fmt", "-of", "csv=p=0", mp4.string()},
@@ -455,6 +461,83 @@ int main() {
       odd_out.frames = odd_rgb.data(), odd_out.frame_count = sf, odd_out.width = 65, odd_out.height = sh;
       check::require(!check::error_of([&] { engine::write_clip(odd_out, dir / "odd.mp4"); }).empty(),
                      "an odd frame size was written as h264");
+    }
+
+    {
+      constexpr int w = 64, h = 64, frames = 13, rate = 32000;
+      const int samples = int(std::floor(double(frames) * rate / 24.0));
+      std::vector<std::uint8_t> rgb(std::size_t(frames) * w * h * 3);
+      for (int f = 0; f < frames; ++f)
+        for (int y = 0; y < h; ++y)
+          for (int x = 0; x < w; ++x) {
+            const std::size_t off = (std::size_t(f) * w * h + std::size_t(y) * w + x) * 3;
+            rgb[off] = static_cast<std::uint8_t>((x * 3 + f * 17) & 0xFF);
+            rgb[off + 1] = static_cast<std::uint8_t>((y * 3 + f * 9) & 0xFF);
+            rgb[off + 2] = static_cast<std::uint8_t>(((x + y) * 2) & 0xFF);
+          }
+      tela_outputs src_out{};
+      src_out.frames = rgb.data(), src_out.frame_count = frames, src_out.width = w, src_out.height = h;
+      const fs::path src_mp4 = dir / "dub_src.mp4";
+      engine::write_clip(src_out, src_mp4, {}, 24.0, R"({"prompt":"stale source tag"})");
+
+      std::vector<float> sine(std::size_t(samples) * 2);
+      for (int i = 0; i < samples; ++i) {
+        const float v = 0.25f * std::sin(2.f * 3.14159265f * 440.f * float(i) / float(rate));
+        sine[2 * std::size_t(i)] = v;
+        sine[2 * std::size_t(i) + 1] = -v;
+      }
+
+      const fs::path remuxed_mp4 = dir / "dub_remux.mp4";
+      const std::string dub_meta = R"({"prompt":"new dub foley","options":["dub=dub_src.mp4"]})";
+      engine::remux_video_with_audio(src_mp4, sine.data(), samples, rate, remuxed_mp4, dub_meta);
+      const std::optional<std::string> got_meta = engine::read_media_comment(remuxed_mp4);
+      check::require(got_meta.has_value() && *got_meta == dub_meta,
+                     "remuxed mp4 embeds new dub metadata comment instead of stale source tag");
+      const fs::path remuxed_clean = dir / "dub_remux_clean.mp4";
+      engine::remux_video_with_audio(src_mp4, sine.data(), samples, rate, remuxed_clean);
+      const std::optional<std::string> cleared_meta = engine::read_media_comment(remuxed_clean);
+      check::require(!cleared_meta.has_value() || cleared_meta->empty(),
+                     "remuxed mp4 with empty metadata clears inherited source comment");
+      for (const auto& entry : fs::directory_iterator(dir)) {
+        const std::string name = entry.path().filename().string();
+        check::require(name.find(".f32") == std::string::npos, "remux left behind temp file: " + name);
+      }
+      const engine::Clip orig = engine::read_clip(src_mp4);
+      const engine::Clip back = engine::read_clip(remuxed_mp4);
+      check::require(orig.count == frames, "source mp4 holds the full non-multiple-of-3 frame count");
+      check::require(back.count == orig.count && back.width == orig.width && back.height == orig.height,
+                     "remuxed mp4 preserves exact video dimensions and frame count");
+      check::require(back.frames == orig.frames, "lossless -c:v copy remux preserves identical decoded video frames");
+      check::require(back.audio_samples > 0 && rms(back.audio.data(), back.audio.size()) > 0.05,
+                     "remuxed mp4 carries non-silent generated audio track");
+
+      const fs::path audio_wav = dir / "dub_only.wav";
+      engine::remux_video_with_audio({}, sine.data(), samples, rate, audio_wav);
+      check::require(fs::exists(audio_wav) && fs::file_size(audio_wav) > 1024,
+                     "audio-only remux writes standalone wav without source video");
+      const engine::Pcm wav_back = engine::read_pcm(audio_wav);
+      check::require(wav_back.count > 0 && rms(wav_back.samples.data(), wav_back.samples.size()) > 0.05,
+                     "standalone wav reads back with matching non-silent audio");
+
+      const fs::path inplace_mp4 = dir / "dub_inplace.mp4";
+      fs::copy_file(src_mp4, inplace_mp4, fs::copy_options::overwrite_existing);
+      engine::remux_video_with_audio(inplace_mp4, sine.data(), samples, rate, inplace_mp4);
+      const engine::Clip inplace_back = engine::read_clip(inplace_mp4);
+      check::require(inplace_back.frames == orig.frames && inplace_back.audio_samples > 0 &&
+                         rms(inplace_back.audio.data(), inplace_back.audio.size()) > 0.05,
+                     "in-place remux atomically replaces source video without corruption");
+
+      const fs::path remuxed_webm = dir / "dub_remux.webm";
+      try {
+        engine::remux_video_with_audio(src_mp4, sine.data(), samples, rate, remuxed_webm);
+        const engine::Clip webm_back = engine::read_clip(remuxed_webm);
+        check::require(webm_back.count == orig.count && webm_back.audio_samples > 0,
+                       "webm remux preserves video and attaches opus audio");
+      } catch (const std::runtime_error& e) {
+        const std::string msg = e.what();
+        check::require(msg.find("ffmpeg remux failed") != std::string::npos && msg.size() > 30,
+                       "webm remux surfaces ffmpeg stderr diagnostics when codec/container rejects h264-in-webm");
+      }
     }
   });
 }

@@ -29,8 +29,8 @@ namespace detail {
 
 std::span<const Family> builtin_families() {
   static const Family k_families[] = {
-      models::realita::family(),
       models::h3::family(),
+      models::realita::family(),
       models::seedvr2::family(),
       models::relayvsr::family(),
       models::ideogram4::family(),

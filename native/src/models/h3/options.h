@@ -62,6 +62,7 @@ struct Options : engine::Options {
   std::vector<refmod::Spec> refmods;
   std::vector<float> dial_condition_bias;
   std::string dial_bias_key;
+  bool force_host_refiner = false;
   bool is_vae_encode_int8 = true;
   vae::DecodePrecision vae_decode_precision = vae::DecodePrecision::int8;
   text_encoder::WeightPrecision text_precision = text_encoder::WeightPrecision::int8;
@@ -75,12 +76,15 @@ struct Options : engine::Options {
   std::filesystem::path plato_key;
   std::filesystem::path first_frame;
   std::filesystem::path last_frame;
+  std::vector<engine::GuideClipSpec> guide_clips;
   std::filesystem::path canvas;
+  std::filesystem::path dub;
   engine::MaskSpec mask;
   bool has_explicit_audio_mode = false;
   bool has_explicit_knots = false;
   bool has_explicit_video_vae = false;
   bool has_explicit_video_vae_decode = false;
+  bool has_explicit_vae_decode_precision = false;
   bool has_explicit_image_vae = false;
   bool has_explicit_text_precision = false;
   plan::Settings attention;
@@ -103,6 +107,7 @@ inline std::filesystem::path find_default_text_encoder(const std::filesystem::pa
 }
 
 text_encoder::WeightPrecision resolve_text_precision(const Options& options, bool has_fp4);
+void resolve_text_encoder(Options& opts, std::span<const parse::ModelRoot> roots, bool has_fp4, bool emit_log = true);
 
 std::filesystem::path find_default_image_vae(std::span<const parse::ModelRoot> roots);
 inline std::filesystem::path find_default_image_vae(const std::filesystem::path& models_dir) {
@@ -117,6 +122,7 @@ Options parse(const engine::Options& common, bool dedupe_loras = true);
 Options parse(std::span<const std::string_view> pairs, Options options = {});
 
 const char* apply_head_defaults(Options& options, const StepHead& head, bool has_audio);
+std::string low_step_no_lora_warning(const Options& options, const StepHead& head);
 void resolve_vae_paths(Options& opts, std::span<const parse::ModelRoot> roots, bool include_image_vae,
                        bool emit_log = true);
 engine::CodecPaths make_codec_paths(const Options& opts, bool refmod_only = false);

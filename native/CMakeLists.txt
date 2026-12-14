@@ -75,6 +75,14 @@ list(REMOVE_DUPLICATES _tela_120a_archs)
 if(_tela_120a_archs AND CUDAToolkit_VERSION VERSION_GREATER_EQUAL "12.8")
   set(TELA_HAS_SM120A_ENABLED ON)
 endif()
+set(_tela_cuda_archs_list ${CMAKE_CUDA_ARCHITECTURES})
+if(CMAKE_CUDA_ARCHITECTURES STREQUAL "native" AND _tela_archs)
+  set(_tela_cuda_archs_list ${_tela_archs})
+endif()
+list(JOIN _tela_cuda_archs_list "," _tela_cuda_archs_str)
+file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/generated/tela_cuda_archs.h"
+     CONTENT "#pragma once\n#define TELA_CUDA_ARCHITECTURES_STR \"@_tela_cuda_archs_str@\"\n"
+     @ONLY)
 
 function(tela_apply_warnings target)
   get_target_property(_type ${target} TYPE)
@@ -119,6 +127,7 @@ set(_tela_os_sources
 add_library(tela_core STATIC
   src/core/arena.cpp
   src/core/check.cpp
+  src/core/fetch.cpp
   src/core/heap.cpp
   src/core/log.cpp
   ${_tela_os_sources}
@@ -145,6 +154,7 @@ list(FILTER _tela_kernel_sources EXCLUDE REGEX "_120a\\.cu$")
 list(FILTER _tela_kernel_120a_sources INCLUDE REGEX "_120a\\.cu$")
 add_library(tela_kernels STATIC ${_tela_kernel_sources})
 target_link_libraries(tela_kernels PUBLIC tela_core CUDA::cublasLt)
+target_include_directories(tela_kernels PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
 target_include_directories(tela_kernels SYSTEM PRIVATE third_party/cutlass/include)
 tela_apply_warnings(tela_kernels)
 if(_tela_kernel_120a_sources AND TELA_HAS_SM120A_ENABLED)
@@ -210,6 +220,7 @@ add_library(tela_common STATIC
   src/models/common/horizon_basis.cu
   src/models/common/plato_key.cpp
   src/models/common/sampler.cu
+  src/models/common/guidance.cu
   src/models/common/quantize.cpp
   src/models/common/hessian.cu
   src/models/common/tokenizer.cpp
@@ -235,6 +246,7 @@ target_compile_definitions(tela_engine_util PRIVATE TELA_STATIC TELA_ASSETS_DIR=
 tela_apply_warnings(tela_engine_util)
 
 add_library(tela_h3_dit STATIC
+  src/models/h3/adaln_prune.cpp
   src/models/h3/controlnet.cpp
   src/models/h3/layout.cpp
   src/models/h3/lora_policy.cpp
@@ -605,6 +617,8 @@ if(TELA_TESTS)
   tela_add_test(cpu concurrency tests/cpu/concurrency.cpp tela_cli_support)
   tela_add_test(cpu core_arena tests/cpu/core_arena.cpp tela_core)
   tela_add_test(cpu core_duty tests/cpu/core_duty.cpp tela_core)
+  tela_add_test(cpu core_fetch tests/cpu/core_fetch.cpp tela_core)
+  tela_add_test(cpu core_log tests/cpu/core_log.cpp tela_core)
   tela_add_test(cpu core_oom_report tests/cpu/core_oom_report.cpp tela_core)
   tela_add_test(cpu core_os tests/cpu/core_os.cpp tela_core)
   add_test(NAME os_cgroup_mem_info COMMAND test_core_os --cgroup-only)
@@ -650,6 +664,7 @@ if(TELA_TESTS)
   tela_add_test(cpu model_pih3_adapter tests/cpu/model_pih3_adapter.cpp tela_h3_dit tela_engine)
   tela_add_test(cpu model_refmod tests/cpu/model_refmod.cpp tela_h3_dit tela_engine)
   tela_add_test(cpu model_w4a4_checkpoint tests/cpu/model_w4a4_checkpoint.cpp tela_h3_dit)
+  tela_add_test(cpu h3_unpruned_adaln tests/cpu/h3_unpruned_adaln.cpp tela_h3_dit)
   tela_add_test(cpu plan_make tests/cpu/plan_make.cpp tela_plan tela_engine)
   tela_add_test(cpu plato_key tests/cpu/plato_key.cpp tela_common tela_qwen3vl tela_engine)
   tela_add_test(cpu text_encoder_nvfp4 tests/cpu/text_encoder_nvfp4.cpp tela_qwen3vl tela_engine)
@@ -727,6 +742,7 @@ if(TELA_TESTS)
   tela_add_test(l0 ring_dual_lease tests/l0/ring_dual_lease.cu tela_core)
   tela_add_test(l0 text_encoder_kernels tests/l0/text_encoder_kernels.cpp tela_qwen3vl)
   tela_add_test(l0 vae_dec_attn tests/l0/vae_dec_attn.cpp tela_h3_video_vae)
+  tela_add_test(l0 vae_dec_fp16 tests/l0/vae_dec_fp16.cpp tela_h3_video_vae)
   tela_add_test(l0 head_group_attn tests/l0/head_group_attn.cu tela_kernels tela_nn tela_lora tela_plan)
   tela_add_test(l0 heap_fold_spill_under_cgroup tests/l0/heap_fold_spill_under_cgroup.cu tela_core tela_vram)
   tela_add_test(l0 kernels_gqa_flash tests/l0/kernels_gqa_flash.cu tela_kernels)
@@ -735,6 +751,7 @@ if(TELA_TESTS)
   tela_add_test(l0 kernels_w4a8_moe tests/l0/kernels_w4a8_moe.cu tela_gpu)
   tela_add_test(l0 h3_latent_upscaler tests/l0/latent_upscaler_gpu.cu tela_h3_latent_upscaler)
   tela_add_test(l0 realita_kernels tests/l0/realita_kernels.cpp tela_realita)
+  tela_add_test(l0 guidance_kernels tests/l0/guidance_kernels.cpp tela_common)
 
   tela_add_test(l1 audio_vae_decode tests/l1/audio_vae_decode.cpp tela_h3_audio_vae)
   tela_add_test(l1 audio_vae_encode tests/l1/audio_vae_encode.cpp tela_h3_audio_vae)

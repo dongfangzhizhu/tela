@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -133,21 +134,6 @@ bool is_bare_asset_spec(std::string_view value, bool allow_colon_suffix) noexcep
   return true;
 }
 
-fs::path extract_media_option_path(std::string_view value) {
-  const std::string low = ascii_lower(value);
-  if (low.empty() || low == "off" || low == "none") return {};
-  std::string path_str(value);
-  const std::size_t sep = path_str.find_last_of("/\\");
-  while (true) {
-    const std::size_t colon = path_str.rfind(':');
-    if (colon == std::string::npos || (sep != std::string::npos && colon <= sep)) break;
-    const std::string sfx = ascii_lower(std::string_view(path_str).substr(colon + 1));
-    if (sfx == "invert" || sfx.starts_with("grow=") || sfx.starts_with("feather=")) path_str.erase(colon);
-    else break;
-  }
-  return parse::path_from_utf8(path_str);
-}
-
 std::optional<engine::ProbedModel> probe_in_roots(std::string_view model, std::span<const parse::ModelRoot> roots) {
   if (model.empty()) return std::nullopt;
   std::error_code ec;
@@ -186,6 +172,52 @@ void normalize_prompt_file_bytes(std::string& text, const fs::path& file) {
   text.resize(end == std::string::npos ? 0 : end + 1);
 }
 
+bool is_digits(std::string_view sv) {
+  if (sv.empty()) return false;
+  for (char ch : sv)
+    if (ch < '0' || ch > '9') return false;
+  return true;
+}
+
+bool is_signed_digits(std::string_view sv) {
+  if (sv.empty()) return false;
+  return is_digits(sv[0] == '-' ? sv.substr(1) : sv);
+}
+
+bool is_extend_modifier(std::string_view sfx) {
+  return sfx == "soft" || sfx == "audio" || sfx == "no-audio" || sfx == "no_audio" || is_digits(sfx) ||
+         (sfx.starts_with("at=") && is_signed_digits(sfx.substr(3)));
+}
+
+}
+
+std::pair<std::string_view, std::string_view> split_media_option_modifiers(std::string_view value,
+                                                                            std::string_view key) {
+  const bool extend = ascii_lower(key) == "extend";
+  std::size_t end = value.size();
+  const std::size_t sep = value.find_last_of("/\\");
+  const bool drive_relative =
+      value.size() > 1 && value[1] == ':' && std::isalpha(static_cast<unsigned char>(value[0])) != 0;
+  while (true) {
+    const std::size_t colon = value.substr(0, end).rfind(':');
+    if (colon == std::string_view::npos) break;
+    if (drive_relative && colon == 1) break;
+    if (sep != std::string_view::npos && colon <= sep) break;
+    const std::string sfx = ascii_lower(value.substr(colon + 1, end - colon - 1));
+    if (sfx == "invert" || sfx.starts_with("grow=") || sfx.starts_with("feather=") ||
+        (extend && is_extend_modifier(sfx))) {
+      end = colon;
+    } else {
+      break;
+    }
+  }
+  return {value.substr(0, end), value.substr(end)};
+}
+
+fs::path extract_media_option_path(std::string_view value, std::string_view key) {
+  const std::string low = ascii_lower(value);
+  if (low.empty() || low == "off" || low == "none") return {};
+  return parse::path_from_utf8(split_media_option_modifiers(value, key).first);
 }
 
 namespace base64 {
@@ -491,10 +523,34 @@ bool serves_preloaded_codecs(const std::vector<std::string>& engine_options) {
   return true;
 }
 
+std::filesystem::path dub_source_video(const std::vector<std::string>& options) {
+  std::string dub;
+  for (const std::string& opt : options) {
+    const auto [key, value, has_eq] = parse::split_pair(opt, true);
+    if (key == "reset") {
+      const std::string low = ascii_lower(value);
+      if (!has_eq || low.empty() || low == "on" || low == "1" || low == "true") dub.clear();
+    } else if (key == "dub" && has_eq) {
+      const std::string low = ascii_lower(value);
+      if (low.empty() || low == "off" || low == "none") dub.clear();
+      else dub = std::string(value);
+    }
+  }
+  return dub.empty() ? fs::path{} : parse::path_from_utf8(dub);
+}
+
 void write_output_media(const tela_outputs& outputs, const fs::path& path, const engine::VideoEncodeOptions& encode,
-                        double fps, std::string_view metadata_json) {
-  if (is_image_output_ext(path)) engine::write_image(outputs, path, metadata_json);
-  else engine::write_clip(outputs, path, encode, fps, metadata_json);
+                        double fps, std::string_view metadata_json, const fs::path& remux_video) {
+  if (!outputs.frames && outputs.audio && outputs.audio_samples > 0) {
+    if (is_image_output_ext(path))
+      throw std::runtime_error("dub: cannot write audio-only output to image path " + parse::utf8_from_path(path));
+    engine::remux_video_with_audio(remux_video, outputs.audio, outputs.audio_samples, outputs.audio_rate, path,
+                                   metadata_json);
+  } else if (is_image_output_ext(path)) {
+    engine::write_image(outputs, path, metadata_json);
+  } else {
+    engine::write_clip(outputs, path, encode, fps, metadata_json);
+  }
 }
 
 MetadataMode parse_metadata_mode(std::string_view raw) {
@@ -797,7 +853,8 @@ void apply_spec_field(RenderSpec& spec, std::string_view raw_key, std::string_vi
         !(res.allow_local_paths && !value.starts_with("data:"))) {
       const auto& field = key == "canvas" && value.starts_with("data:") ? key : param;
       try {
-        spec.options.push_back(key + "=" + res.resolve_media(field, value));
+        const auto [media_base, media_suffix] = split_media_option_modifiers(value, key);
+        spec.options.push_back(key + "=" + res.resolve_media(field, media_base) + std::string(media_suffix));
       } catch (BadRequest& e) {
         if (e.param) e.param = param;
         throw;
@@ -972,12 +1029,24 @@ void validate_spec_geometry(const RenderSpec& spec) {
 
 void validate_local_media_inputs(const RenderSpec& spec, const engine::Family* family) {
   check_refs_exist(parse_refs(spec.refs));
+  std::vector<std::pair<std::string, std::string>> active_media;
   for (const std::string& opt : spec.options) {
     const auto [k, v, has_eq] = parse::split_pair(opt, true);
+    if (k == "reset") {
+      const std::string low = ascii_lower(v);
+      if (!has_eq || low.empty() || low == "on" || low == "1" || low == "true") active_media.clear();
+      continue;
+    }
     if (!has_eq) continue;
     const engine::OptionDef* def = find_known_option(k, family);
     if (!def || def->kind != engine::OptionKind::media_input) continue;
-    const fs::path p = extract_media_option_path(v);
+    if (!def->repeatable) {
+      std::erase_if(active_media, [&](const auto& p) { return p.first == k; });
+    }
+    active_media.emplace_back(k, std::string(v));
+  }
+  for (const auto& [k, v] : active_media) {
+    const fs::path p = extract_media_option_path(v, k);
     if (!p.empty() && !fs::exists(p)) {
       std::string label = k;
       std::replace(label.begin(), label.end(), '-', ' ');

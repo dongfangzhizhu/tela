@@ -138,6 +138,10 @@ std::string encode(std::string_view input);
 std::string decode(std::string_view input);
 }
 
+std::pair<std::string_view, std::string_view> split_media_option_modifiers(std::string_view value,
+                                                                            std::string_view key = {});
+std::filesystem::path extract_media_option_path(std::string_view value, std::string_view key = {});
+
 template <class T>
 inline bool read_integer(std::string_view text, T& out) {
   if (text.empty()) return false;
@@ -175,9 +179,10 @@ inline bool output_needs_ffmpeg(const std::filesystem::path& path) {
   return ext != ".safetensors" && ext != ".png";
 }
 bool serves_preloaded_codecs(const std::vector<std::string>& engine_options);
+std::filesystem::path dub_source_video(const std::vector<std::string>& options);
 void write_output_media(const tela_outputs& outputs, const std::filesystem::path& path,
                         const engine::VideoEncodeOptions& encode = {}, double fps = 24.0,
-                        std::string_view metadata_json = {});
+                        std::string_view metadata_json = {}, const std::filesystem::path& remux_video = {});
 MetadataMode parse_metadata_mode(std::string_view raw);
 std::filesystem::path metadata_sidecar_path(const std::filesystem::path& output_path);
 void write_metadata_sidecar(const std::filesystem::path& output_path, const RenderSpec& spec);

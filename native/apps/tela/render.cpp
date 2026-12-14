@@ -1,4 +1,5 @@
 #include "cli.h"
+#include "core/fetch.h"
 #include "core/log.h"
 #include "core/safetensors.h"
 #include "engine/media.h"
@@ -270,6 +271,8 @@ RenderCli parse_args(const std::vector<std::string>& args) {
       catch (const std::exception& e) { usage(e.what()); }
     } else if (norm == "dry-run" || norm == "explain") {
       cli.dry_run = eq ? parse::toggle(key, *eq) : true;
+    } else if (norm == "offline") {
+      fetch::set_offline(eq ? parse::toggle(key, *eq) : true);
     } else if (norm == "cfg" || norm == "size" || norm == "seed" || norm == "width" || norm == "height" ||
                norm == "frames" || norm == "seconds" || norm == "crf" || norm == "pix-fmt" || norm == "model") {
       try {
@@ -388,6 +391,7 @@ struct ProbedCliTarget {
 };
 
 ProbedCliTarget probe_cli_target(const std::vector<std::string>& options) {
+  const fetch::ScopedOffline no_fetch;
   ProbedCliTarget out;
   std::vector<std::string_view> views;
   views.reserve(options.size());
@@ -423,6 +427,7 @@ ProbedCliTarget probe_cli_target(const std::vector<std::string>& options) {
 }
 
 void run_dry_run(const RenderCli& cli) {
+  const fetch::ScopedOffline no_fetch;
   const ProbedCliTarget target = probe_cli_target(cli.spec.options);
   const bool need_prompt = target.probed ? target.probed->spec.requires_prompt : !target.standalone_upscaler;
 
@@ -675,6 +680,8 @@ void run_clips(const RenderCli& cli) {
   const bool is_upscaler = pre_target.standalone_upscaler || (pre_probed && pre_probed->spec.is_upscaler);
   const bool image_only_model = pre_probed && !pre_probed->spec.supports_video;
   const bool upscaler_image_in = is_upscaler && cli.refs.guides.empty() && !is_batch && !cli.refs.sheets.empty();
+  if (is_image_out && !dub_source_video(cli.spec.options).empty())
+    throw std::runtime_error("dub: --dub cannot write to image output " + parse::utf8_from_path(cli.output));
   if (is_image_out && (!cli.refs.guides.empty() || is_batch))
     throw std::runtime_error("video --ref/--guide requires --frames >= 5 (image output " + cli.output.string() +
                              " is not allowed; use an .mp4 output)");
@@ -784,20 +791,21 @@ void run_clips(const RenderCli& cli) {
         reserved->commit();
         if (cli.metadata == MetadataMode::sidecar) write_metadata_sidecar(dst, resolved);
       } else {
-        if (!out.frames && out.latent)
+        if (!out.frames && !(out.audio && out.audio_samples > 0) && out.latent)
           throw std::runtime_error(
               "render produced latents without decoded frames; pass -o <path.safetensors> or remove --decode=off");
+        const fs::path remux_src = dub_source_video(cli.spec.options);
         if (i + 1 < run_count) {
           auto owned = std::make_shared<OwnedOutput>(copy_output(out));
           const engine::VideoEncodeOptions encode = cli.spec.video_encode;
           const MetadataMode meta_mode = cli.metadata;
-          pending_write = std::async(std::launch::async, [owned, reserved, encode, fps, embed_json, meta_mode, resolved] {
-            write_output_media(owned->view(), reserved->path(), encode, fps, embed_json);
+          pending_write = std::async(std::launch::async, [owned, reserved, encode, fps, embed_json, remux_src, meta_mode, resolved] {
+            write_output_media(owned->view(), reserved->path(), encode, fps, embed_json, remux_src);
             reserved->commit();
             if (meta_mode == MetadataMode::sidecar) write_metadata_sidecar(reserved->path(), resolved);
           });
         } else {
-          write_output_media(out, dst, cli.spec.video_encode, fps, embed_json);
+          write_output_media(out, dst, cli.spec.video_encode, fps, embed_json, remux_src);
           reserved->commit();
           if (cli.metadata == MetadataMode::sidecar) write_metadata_sidecar(dst, resolved);
         }
@@ -831,6 +839,8 @@ void run_shots(const RenderCli& cli) {
     throw std::runtime_error("--shots cannot be combined with --" + lkey);
   if (is_decode_disabled(cli.spec.options))
     throw std::runtime_error("--shots cannot be combined with --decode=off");
+  if (!dub_source_video(cli.spec.options).empty())
+    throw std::runtime_error("--shots cannot be combined with --dub");
   engine::require_media_tool("ffmpeg", "--shots");
   check_refs_exist(cli.refs);
   validate_local_media_inputs(cli.spec);
@@ -865,6 +875,8 @@ void run_shots(const RenderCli& cli) {
       check_opts.push_back(ff_key + "=" + (sf.chains_prev ? "chain" : sf.first));
     if (!lf_key.empty() && sf.last != "off") check_opts.push_back(lf_key + "=" + sf.last);
     if (eff_refs.has_prompt_refs()) check_opts.push_back("prompt-refs=" + prompt_refs_value(eff_refs));
+    if (!dub_source_video(check_opts).empty())
+      throw std::runtime_error(tag + "cannot use --dub in --shots");
     preflight_validate_options(check_opts);
   }
   validate_shot_media_upfront(shots);

@@ -72,6 +72,7 @@ struct RenderState {
   ProgressRelay relay;
   engine::Picture first_frame_pic, last_frame_pic;
   engine::KeyframeInputs keyframes;
+  std::vector<engine::Keyframe> guide_clip_keyframes;
   CanvasState canvas;
   std::vector<engine::RefModBlock> refmod_blocks;
   TwoStagePlan two_stage;
@@ -101,7 +102,7 @@ void encode_canvas(const model::Options& opts, model::Model& model, engine::Code
 void composite_canvas(const CanvasState& canvas, const engine::MaskSpec& mask, engine::Decoded& decoded);
 
 enum class WeightAction : std::uint8_t { keep, rebranch, reload_same_device, reload_new_device };
-enum class CodecAction : std::uint8_t { keep, reconfigure_preload, reset };
+enum class CodecAction : std::uint8_t { keep, reconfigure_retention, reset };
 
 struct ConfigurePlan {
   bool first_configure = false, had_prev_branches = false;
@@ -132,6 +133,8 @@ engine::WindowPlan plan_h3_windows(const model::Options& opts, const model::Mode
 void resolve_inputs(const model::Options& opts, const model::Model& model, RenderState& s);
 void run_conditioning_and_pack(const model::Options& opts, model::Model& model, engine::Codecs& codecs,
                                engine::Cache& cache, cudaStream_t stream, RenderState& s, engine::RenderResult& out);
+void encode_guide_clips(const model::Options& opts, model::Model& model, engine::Codecs& codecs, RenderState& s,
+                        cudaStream_t stream, engine::RenderResult& out);
 
 std::pair<int, int> resolve_upscale_target_size(const model::LatentUpscalerSpec& spec, int src_w, int src_h);
 void check_latent_upscaler_guards(const model::Options& parsed, const engine::Options& common);

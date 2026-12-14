@@ -24,6 +24,21 @@ Classify **strictly by touched paths — NEVER by PR label** ("bug fix" / "refac
 **Decide FIRST whether we even want this PR (roadmap fit, scope, real value) BEFORE building, GPU testing, or scoring — if No or uncertain, stop immediately and escalate/close rather than wasting compute on a full review. If Yes and the PR is Visual/Model/Audio/Kernel, immediately verify (or request from the contributor) canonical renders + Before/After proof per the Canonical Visual Gate before moving into deep review.**
 - **Worth Carrying?:** Auto-close (`REJECT / CLOSE`) obvious junk, one-off personal scripts, untestable legacy GPUs (e.g. Volta `sm_70`), GPL/LGPL violations, or duplicate knobs. Escalate borderline roadmap calls early to Francesco (Outcome 4).
 - **Model-Agnostic Placement:** Enforce **[CONTRIBUTING.md Step 1](../../CONTRIBUTING.md#step-1--scope--model-agnostic-placement)** verbatim.
+- **CLI & Flag UX Gate (Fail Early at Gate 0):** Reject redundant flags, cryptic jargon, colon/`@`/`=` alphabet soup, and scattered multi-flag families before running GPU proofs. Every public flag must be plain English, minimal, and scoped to its feature (see `## CLI & Flag UX Gate` below and `BIG_CHIEF_UNSLOP.md`).
+
+### CLI & Flag UX Gate (Zero Flag Bloat & Zero Colon-Soup)
+Every new CLI/HTTP flag is permanent public API — bounce sloppy flag design at Gate 0 before reviewing code or running renders:
+- **One intent = one plain-English flag:** Never ship two overlapping flags or internal engine jargon (`--lock-video` + `--v2a`, `mode=cond|mask`) when one user-facing verb expresses the intent.
+- **Collapse related knobs into one composable flag (never 4–7 top-level flags):** Sub-knobs belong as named modifiers on one feature flag, and every feature-specific flag MUST share its feature prefix (never leak unprefixed or stale flag names in error messages).
+- **No unreadable colon/`@`/`=` soup:** Default to the 99% use case cleanly (`--extend clip.mp4`), keeping optional overrides short and human-readable.
+- **Docs & skill parity:** Every PR adding a user-facing CLI flag MUST add a runnable example in `docs/cli.md` and update the relevant `skills/tela/` task doc before merge.
+
+| Pattern | Bad (Reject at Gate 0) | Good (Ship This) |
+| :--- | :--- | :--- |
+| **Redundant / jargon flags** | `--lock-video` **and** `--v2a <video>` (two overlapping flags + cryptic acronym) | `--dub <video>` (one plain-English verb; skips video VAE & remuxes `-c:v copy` automatically) |
+| **Colon/`@`/`=` soup + engine jargon** | `--guide-clip clip.mp4:39@0:audio:mode=mask` (exposes internal `cond` vs `mask`, unreadable punctuation soup) | `--extend clip.mp4` (defaults to seamless video+audio continuation; short optional overrides only when needed) |
+| **Top-level flag explosion** | 7 separate flags: `--guidance`, `--tcfg`, `--cfg-norm`, `--slg-blocks`, `--slg-scale`, `--slg-range`, `--slg-rescale` | 2 composable flags: `--guidance zero-star,tcfg,norm=1.0` and `--slg 7,8,9:scale=2.5:range=0.1..0.5` |
+| **Unprefixed feature sub-knobs** | Scattering standalone `--dense-layers 0..5` or `--reblock-reuse off` without the feature prefix | Feature-scoped under one flag/prefix: `--spark on:dense=0..5:reblock-reuse=off` |
 
 ### Gate 1 — Real Value, Roofline & Visual Proof
 Verify from first principles (code, roofline, memory math, real benchmarks):
@@ -35,7 +50,7 @@ Verify from first principles (code, roofline, memory math, real benchmarks):
 ### Gate 2 — Code, Correctness & `docs/CODING_STYLE.md` Audit
 Audit every changed file against **`docs/CODING_STYLE.md`** (§1–8) and `docs/PERF_ENGINEERING.md`:
 - **Structural Code Judo (`§1–2`):** Flag cascading `if/else` or flag matrices, unjustified `> 1,000`-line sprawl, hidden `this` state smuggling, non-atomic partial updates, thin wrappers, and layer-boundary leaks.
-- **Deduplication, Hygiene & Safety (`§1`, `§4–8`):** Flag copy-pasted CUDA/host helpers, zero-caller code, host test oracles in `native/src/`, prose/stale comments, stuttering names, unchecked CUDA calls, spill/race risks, `perf_lint` violations, and cross-arch (`86;89;120`, plus compile-only `75` legacy guard for `sm_75`-capable kernels — `sm_75` GPUs are unsupported per `README.md`) or Windows MSVC breakage.
+- **Deduplication, Hygiene & Safety (`§1`, `§4–8`):** Flag copy-pasted CUDA/host helpers, zero-caller code, host test oracles in `native/src/`, prose/stale comments, stuttering names, unchecked CUDA calls, spill/race risks, `perf_lint` violations, and cross-arch (`86;89;120`, plus `75` when editing `sm_75`-capable kernels — `sm_75` is supported for self-builds per `README.md`; release fatbins stay `86;89;120`) or Windows MSVC breakage.
 
 ### Gate 3 — Ruthless Score (`0.0–10.0`) & 4-Outcome Escalation Matrix
 Score five equal dimensions (`0–2` each): **(1)** Problem Validity & Proof, **(2)** Design & Maintainability, **(3)** Code Style & Hygiene, **(4)** Correctness & Edge Cases, **(5)** Verification & Tests.

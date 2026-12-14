@@ -66,7 +66,6 @@ struct Encoder {
   detail::ActObserver act_observer{};
   mutable std::unique_ptr<Pinned> d2h_stage;
   mutable std::unique_ptr<PinnedUploader> uploader;
-  mutable bool logged_d2h_fallback = false;
 
   Encoder(const std::filesystem::path& checkpoint, const std::filesystem::path& dir, const OpenOptions& opts,
           bool emulate = false, linear::Path proj_path = linear::Path::base,
@@ -80,6 +79,16 @@ struct Encoder {
         peer_host_need_bytes(opts.peer_host_need_bytes),
         allow_vram_cache(opts.allow_vram_cache),
         saliency_layers(opts.saliency_layers) {
+    if (opts.precision == WeightPrecision::w4a8) {
+      std::error_code ec;
+      if (!std::filesystem::exists(checkpoint, ec) || ec) {
+        throw std::runtime_error(
+            checkpoint.string() +
+            ": prebuilt W4A8 INT4 text encoder checkpoint not found (--quant text=int4/w4a8); install the prebuilt "
+            "INT4 text encoder, omit --quant text=... to auto-detect, or pass --quant text=w4a16 for on-the-fly CPU "
+            "W4A16 repacking");
+      }
+    }
     file.emplace(checkpoint);
     embed = detail::read_embed_meta(*file);
     cfg = Config::load(*file);
@@ -107,7 +116,6 @@ struct Encoder {
         const gpu::Facts facts = gpu::read(dev);
         if (!facts.has_fp4) {
           nvfp4_mode = Nvfp4Mode::bf16_dequant;
-          perf::state().note("text_nvfp4_bf16_fallback", "non_blackwell_bf16_dequant");
           log("[tela:perf]", "event=text_nvfp4_bf16_fallback reason=non_blackwell_sm_" +
                                  std::to_string(facts.cc) + " impact=dequant_nvfp4_to_bf16");
         }
@@ -120,8 +128,9 @@ struct Encoder {
       host = load_w4a8(*file, cfg, load_vis, opts.allow_pin, opts.peer_host_need_bytes);
     } else if (opts.precision == WeightPrecision::w4a8) {
       throw std::runtime_error(checkpoint.string() +
-                               ": --quant text=w4a8 requires a W4A8 INT4 text encoder checkpoint; export one via "
-                               "`tela quantize --format int4 --in <int8_ckpt> -o <out.safetensors>`");
+                               ": --quant text=int4/w4a8 requires a prebuilt W4A8 INT4 text encoder checkpoint; export "
+                               "one via `tela quantize --format int4 --in <int8_ckpt> -o <out.safetensors>` or pass "
+                               "`--quant text=w4a16` for on-the-fly CPU W4A16 repacking");
     } else if (opts.precision == WeightPrecision::bf16 ||
                (ckpt_is_bf16 && opts.precision == WeightPrecision::int8)) {
       host = load_bf16(*file, cfg, load_vis, opts.allow_pin, opts.peer_host_need_bytes);
@@ -1219,10 +1228,8 @@ PassOut readback_pass_outputs(const Encoder& e, Arena& arena, const Layout& l, c
     } catch (const std::exception&) {
       e.d2h_stage.reset();
     }
-    if (!e.d2h_stage && !e.logged_d2h_fallback) {
-      e.logged_d2h_fallback = true;
+    if (!e.d2h_stage) {
       perf::state().note("text_d2h_pageable", "pinned_alloc_failed");
-      log("[tela:perf]", "event=text_d2h_fallback reason=pinned_alloc_failed impact=pageable_d2h");
     }
   }
 
@@ -1694,6 +1701,9 @@ std::size_t estimate_vram_bytes(WeightPrecision precision, int rows, int vision_
 
 std::vector<__nv_bfloat16> encode(Encoder& e, const TokenBatch& batch, cudaStream_t stream) {
   if (batch.ids.empty()) return {};
+  if (e.nvfp4_mode == Nvfp4Mode::bf16_dequant)
+    perf::state().note("text_nvfp4_bf16_fallback", "non_blackwell_bf16_dequant");
+  if (e.host.unpinned_reason) perf::state().note("text_weights_unpinned", e.host.unpinned_reason);
   const Config& cfg = e.cfg;
   const int rows = int(batch.ids.size());
   if (batch.pictures.size() != batch.grids.size() || batch.pictures.size() != batch.vision_spans.size()) {
@@ -1777,6 +1787,9 @@ std::vector<__nv_bfloat16> encode_taps(Encoder& e, const TapBatch& batch, cudaSt
     throw std::invalid_argument("text_encoder::encode_taps: apply_final_norm_on_last requires tapping the last layer");
   }
   if (batch.ids.empty()) return {};
+  if (e.nvfp4_mode == Nvfp4Mode::bf16_dequant)
+    perf::state().note("text_nvfp4_bf16_fallback", "non_blackwell_bf16_dequant");
+  if (e.host.unpinned_reason) perf::state().note("text_weights_unpinned", e.host.unpinned_reason);
 
   const int rows = int(batch.ids.size());
   std::vector<float> default_positions;
@@ -1928,10 +1941,8 @@ std::vector<__nv_bfloat16> encode_taps(Encoder& e, const TapBatch& batch, cudaSt
     } catch (const std::exception&) {
       e.d2h_stage.reset();
     }
-    if (!e.d2h_stage && !e.logged_d2h_fallback) {
-      e.logged_d2h_fallback = true;
+    if (!e.d2h_stage) {
       perf::state().note("text_d2h_pageable", "pinned_alloc_failed");
-      log("[tela:perf]", "event=text_d2h_fallback reason=pinned_alloc_failed impact=pageable_d2h");
     }
   }
 
@@ -1988,6 +1999,9 @@ Batch encode(Encoder& e, const Tokens& head, std::span<const Picture> sheets,
   if (clips.empty()) throw std::invalid_argument("text_encoder::encode: clips must not be empty");
   if (clip_tokens.size() != clips.size())
     throw std::invalid_argument("text_encoder::encode: clip_tokens size != clips size");
+  if (e.nvfp4_mode == Nvfp4Mode::bf16_dequant)
+    perf::state().note("text_nvfp4_bf16_fallback", "non_blackwell_bf16_dequant");
+  if (e.host.unpinned_reason) perf::state().note("text_weights_unpinned", e.host.unpinned_reason);
 
   const Config& cfg = e.cfg;
   const std::int32_t vision_end_id = e.tokenizer.special_id("<|vision_end|>");
