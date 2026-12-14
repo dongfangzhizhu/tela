@@ -1,7 +1,9 @@
 #include "check.h"
+#include "core/safetensors.h"
 #include "models/h3/codecopsd.h"
 #include "models/h3/layout.h"
 #include "models/h3/options.h"
+#include "models/h3/ref_lora.h"
 #include "models/h3/stages.h"
 #include "plan/plan.h"
 
@@ -464,6 +466,27 @@ void test_pcrg_three_tier() {
           "ref_mask_from_rgb downsamples and broadcasts image mask cleanly");
 }
 
+// The CodecOPSD `:ref` LoRA declares the gaze mode it was distilled with. Applying it to unpruned
+// reference rows renders dense texture artifacts, so the pipeline must skip it unless the request
+// actually asks for codec reference-token pruning.
+void test_ref_lora_training_gate() {
+  require(!model::ref_lora_needs_codec_gaze(model::RefLoraTraining{}), "undeclared LoRA is not gated");
+  model::RefLoraTraining codec;
+  codec.gazer = "codec";
+  codec.vlm_drop = true;
+  require(model::ref_lora_needs_codec_gaze(codec), "gazer=codec LoRA is gated to codec pruning");
+
+  const fs::path tmp = fs::temp_directory_path() / "tela_ref_lora_training_gate.safetensors";
+  const std::pair<std::string, std::string> md[] = {{"gazer", "codec"}, {"vlm_drop", "true"}, {"lora_alpha", "128.0"}};
+  write_safetensors(tmp, {}, md);
+  const model::RefLoraTraining parsed = model::read_ref_lora_training(tmp);
+  std::error_code ec;
+  fs::remove(tmp, ec);
+  require(parsed.gazer == "codec", "LoRA metadata gazer round-trips");
+  require(parsed.vlm_drop.has_value() && *parsed.vlm_drop, "LoRA metadata vlm_drop round-trips");
+  require(model::ref_lora_needs_codec_gaze(parsed), "parsed codec LoRA is gated");
+}
+
 }  // namespace
 
 int main() {
@@ -472,6 +495,7 @@ int main() {
     test_sparse_pack_and_spark();
     test_vlm_drop_positions();
     test_pcrg_three_tier();
+    test_ref_lora_training_gate();
   });
   return core != 0 ? core : check::run("engine_codecopsd golden parity", [] { test_golden_parity(); });
 }

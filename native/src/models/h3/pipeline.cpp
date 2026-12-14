@@ -318,6 +318,18 @@ model::CalibrateProgress make_calibrate_cb(tela_progress_fn fn, void* ctx, int c
 std::unique_ptr<model::RefLora> open_ref_lora(const model::Options& options) {
   if (options.codec_opsd.lora.empty()) return nullptr;
   engine::check_file(options.codec_opsd.lora, "Ref LoRA");
+  // :ref LoRA is codec-only.
+  const model::RefLoraTraining training = model::read_ref_lora_training(options.codec_opsd.lora);
+  if (model::ref_lora_needs_codec_gaze(training) && options.codec_opsd.mode != engine::RefTokensMode::codec) {
+    log("codec_opsd", std::format("ref_lora={} skipped: distilled with gazer=codec but --ref-tokens is {}; "
+                                  "add --ref-tokens codec[:drop] to use it, or drop the :ref LoRA",
+                                  options.codec_opsd.lora.filename().string(),
+                                  options.codec_opsd.mode == engine::RefTokensMode::pcrg ? "pcrg" : "full"));
+    return nullptr;
+  }
+  if (training.vlm_drop && !options.codec_opsd.is_vlm_drop)
+    log("codec_opsd", "warning: ref_lora was distilled with vlm_drop=true but --ref-vlm-drop is off; "
+                      "reference vision tokens will not match training conditions");
   auto ref = model::RefLora::open(options.codec_opsd.lora,
                                   {model::block_count, model::hidden, model::ffn, model::heads, model::head_dim},
                                   options.codec_opsd.lora_strength);
@@ -1231,6 +1243,7 @@ ConfigurePlan plan_configure(const ConfigureSnapshot& cur, const model::Options&
     plan.codecs = CodecAction::reconfigure_preload;
   const bool ref_lora_changed =
       cur.configured && (normalized.codec_opsd.is_enabled != cur_opts.codec_opsd.is_enabled ||
+                         normalized.codec_opsd.mode != cur_opts.codec_opsd.mode ||
                          normalized.codec_opsd.lora != cur_opts.codec_opsd.lora ||
                          normalized.codec_opsd.lora_strength != cur_opts.codec_opsd.lora_strength);
   plan.reload_ref_lora = plan.reloads_weights() || ref_lora_changed;
