@@ -196,6 +196,33 @@ int main() {
                          std::string::npos,
                      "a control_latent that does not match the video latent is rejected");
 
+      {
+        engine::Encoded kf_enc = syn_enc;
+        engine::PackSettings kf_s = syn_s;
+        kf_s.keyframe_until = 0.5f;
+        engine::Keyframe kf{};
+        kf.frame_index = 0;
+        kf.t = engine::latent_frames(5);
+        kf.h = syn_g.height / 16;
+        kf.w = syn_g.width / 16;
+        kf.latent.assign(std::size_t(24) * kf.t * kf.h * kf.w, 0.2f);
+        kf.audio_t = 8;
+        kf.audio_latent.assign(std::size_t(64) * 8, 0.15f);
+        kf_enc.keyframes = {kf};
+        const model::Request kf_req = engine::pack(kf_enc, syn_in, kf_s);
+        check::require(kf_req.cond_audio_no_kf_rows == 16, "packed cond_audio_no_kf_rows == 2 * audio_t");
+        const fs::path kf_file = scratch.dir / "kf_audio_roundtrip.safetensors";
+        engine::request::write(kf_req, kf_file);
+        const model::Request kf_back = engine::request::read(kf_file);
+        check::require(kf_back.cond_audio_no_kf_rows == kf_req.cond_audio_no_kf_rows && same(kf_back, kf_req),
+                       "cond_audio_no_kf_rows round-trips cleanly");
+        model::Request bad_kf_a = kf_req;
+        bad_kf_a.cond_audio_no_kf_rows += 2;
+        check::require(check::error_of([&] { engine::request::write(bad_kf_a, kf_file); }).find("cond_audio_no_kf_rows") !=
+                           std::string::npos,
+                       "mismatched cond_audio_no_kf_rows is rejected");
+      }
+
       const Safetensors original(base_file);
       for (const std::string& name : original.names()) {
         if (name == "mask_video" || name == "mask_audio" || name == "guidance" || name == "guidance_slg_mask") continue;

@@ -160,6 +160,23 @@ const char* vae_dec_label(vae::DecodePrecision prec) {
   return "int8";
 }
 
+constexpr int k_audio_chunk_steps = 400;
+
+std::vector<float> encode_audio_chunks(audio_vae::HostModel& aud, const audio_vae::Wave& wave, int first_sample,
+                                       int steps, Arena& arena, cudaStream_t stream) {
+  ensure_arena(arena, audio_vae::scratch_bytes(aud, std::min(steps, k_audio_chunk_steps)));
+  const std::size_t rows = std::size_t(audio_vae::k_channels) * audio_vae::k_streams;
+  std::vector<float> out(rows * std::size_t(steps), 0.f);
+  for (int pos = 0; pos < steps; pos += k_audio_chunk_steps) {
+    const int n = std::min(k_audio_chunk_steps, steps - pos);
+    const audio_vae::Crop crop{first_sample + pos * audio_vae::k_step_samples, n};
+    const std::vector<float> piece = audio_vae::encode(aud, wave, crop, arena.at(0), stream);
+    for (std::size_t r = 0; r < rows; ++r)
+      std::copy_n(piece.data() + r * std::size_t(n), std::size_t(n), out.data() + r * std::size_t(steps) + pos);
+  }
+  return out;
+}
+
 }
 
 struct Codecs::Impl {
@@ -1037,21 +1054,20 @@ std::pair<std::vector<float>, int> Codecs::encode_audio_ref(const float* pcm, in
   const audio_vae::Crop full = audio_vae::reference_crop(wave.count);
   if (full.steps < 1) throw std::runtime_error("encode_audio_ref: audio is shorter than one 25 ms latent frame");
   impl_->release_text_scratch();
-  audio_vae::HostModel& aud = impl_->ensure_audio();
-  constexpr int k_chunk_steps = 400;
-  const int chunk_max = std::min(full.steps, k_chunk_steps);
-  ensure_arena(arena, audio_vae::scratch_bytes(aud, chunk_max));
-  const std::size_t rows = std::size_t(audio_vae::k_channels) * audio_vae::k_streams;
-  std::vector<float> out(rows * std::size_t(full.steps), 0.f);
-  for (int pos = 0; pos < full.steps; pos += k_chunk_steps) {
-    const int n = std::min(k_chunk_steps, full.steps - pos);
-    const audio_vae::Crop crop{full.first_sample + pos * audio_vae::k_step_samples, n};
-    const std::vector<float> piece = audio_vae::encode(aud, wave, crop, arena.at(0), stream);
-    for (std::size_t r = 0; r < rows; ++r)
-      std::copy_n(piece.data() + r * std::size_t(n), std::size_t(n), out.data() + r * std::size_t(full.steps) + pos);
-  }
+  std::vector<float> out = encode_audio_chunks(impl_->ensure_audio(), wave, full.first_sample, full.steps, arena, stream);
   impl_->release_transient_audio();
   return {std::move(out), full.steps};
+}
+
+std::vector<float> Codecs::encode_audio_ref_aligned(const float* pcm, int samples, int channels, int rate,
+                                                    int want_steps, Arena& arena, cudaStream_t stream) {
+  if (!pcm || samples <= 0 || channels < 1 || channels > 2 || rate <= 0 || want_steps <= 0)
+    throw std::runtime_error("encode_audio_ref_aligned: invalid PCM audio or step count");
+  const audio_vae::Wave wave = audio_vae::resample(pcm, samples, channels, rate);
+  impl_->release_text_scratch();
+  std::vector<float> out = encode_audio_chunks(impl_->ensure_audio(), wave, 0, want_steps, arena, stream);
+  impl_->release_transient_audio();
+  return out;
 }
 
 std::size_t Codecs::encode_scratch_bytes(const Geometry& g, bool need_prompt, bool need_sheet, bool need_guide,

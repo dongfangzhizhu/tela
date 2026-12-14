@@ -994,8 +994,9 @@ int main(int argc, char** argv) {
                 help.output.find("-o") != std::string::npos,
             "usage shows clean --ref/--prompt/--size syntax: " + help.output);
     require(help.output.find("--sheet") == std::string::npos && help.output.find("--guide") == std::string::npos &&
-                help.output.find("--sheet-megapixels") == std::string::npos && help.output.find("--guide-megapixels") == std::string::npos,
-            "usage omits legacy and internal flags: " + help.output);
+                help.output.find("--sheet-megapixels") == std::string::npos && help.output.find("--guide-megapixels") == std::string::npos &&
+                help.output.find("--extend") != std::string::npos,
+            "usage omits legacy and internal flags and shows --extend: " + help.output);
 
     expect_cli(h3_bin, {"render", "--ref", "notes.txt", "-o", "out.mp4"}, {"unsupported --ref extension", ".png", ".mp4", ".wav"});
     expect_cli(h3_bin, {"render", "--ref", "noext", "-o", "out.mp4"}, {"unsupported --ref extension"});
@@ -1242,6 +1243,11 @@ int main(int argc, char** argv) {
                     std::string::npos,
                 "preflight rejects --canvas combined with --dub");
 
+        const std::vector<std::string> dub_plus_ext = {"dub=" + dub_real.string(), "extend=" + dub_real.string()};
+        require(check::error_of([&] { cli::preflight_validate_options(dub_plus_ext); }).find("--extend") !=
+                    std::string::npos,
+                "preflight rejects --dub combined with --extend");
+
         const std::vector<std::string_view> g_zs = {
             "guidance=zero-star:zero-init,tcfg,norm=0.8:pre", "slg=7,8,9:scale=2.5:range=0.05..0.25:rescale=0.6"};
         const model::Options g_parsed = model::parse(g_zs);
@@ -1319,6 +1325,59 @@ int main(int argc, char** argv) {
         for (const char* bad_s : {"slg=", "slg=50", "slg=9..7", "slg=7,,8", "slg=off:scale=2", "slg=7:scale=1:scale=2",
                                   "slg=7:range=0.5..0.1", "slg=7:rescale=1.2", "slg=7:bogus=1", "slg=7:"})
           require_param_err(bad_s, "slg");
+
+        const std::vector<std::string_view> ext_default = {"extend=prev.mp4"};
+        const model::Options ext_def_parsed = model::parse(ext_default);
+        require(ext_def_parsed.guide_clips.size() == 1 && ext_def_parsed.guide_clips[0].path == "prev.mp4" &&
+                    ext_def_parsed.guide_clips[0].max_frames == 0 && ext_def_parsed.guide_clips[0].frame_index == 0 &&
+                    ext_def_parsed.guide_clips[0].include_audio &&
+                    ext_def_parsed.guide_clips[0].mode == engine::AnchorMode::mask,
+                "bare --extend defaults to locked video+audio continuation at frame 0");
+
+        const std::vector<std::string_view> ext_opts = {
+            "extend=clip_a.mp4:39:at=0:audio",
+            "extend=C:\\vid\\clip_b.mp4:22:at=-22:no-audio:soft",
+        };
+        const model::Options ext_parsed = model::parse(ext_opts);
+        require(ext_parsed.guide_clips.size() == 2, "two --extend specs parse");
+        require(ext_parsed.guide_clips[0].path == "clip_a.mp4" && ext_parsed.guide_clips[0].max_frames == 39 &&
+                    ext_parsed.guide_clips[0].frame_index == 0 && ext_parsed.guide_clips[0].include_audio &&
+                    ext_parsed.guide_clips[0].mode == engine::AnchorMode::mask,
+                "first --extend spec fields match");
+        require(ext_parsed.guide_clips[1].path == "C:\\vid\\clip_b.mp4" && ext_parsed.guide_clips[1].max_frames == 22 &&
+                    ext_parsed.guide_clips[1].frame_index == -22 && !ext_parsed.guide_clips[1].include_audio &&
+                    ext_parsed.guide_clips[1].mode == engine::AnchorMode::cond,
+                "second --extend spec preserves Windows drive colon, negative :at, :no-audio, and :soft");
+        const std::vector<std::string_view> ext_at_path = {
+            "extend=/home/user@work/clip.mp4:39:at=0",
+            "extend=/home/user@work/clip@v2.mp4",
+        };
+        const model::Options ext_at_parsed = model::parse(ext_at_path);
+        require(ext_at_parsed.guide_clips.size() == 2 &&
+                    ext_at_parsed.guide_clips[0].path == "/home/user@work/clip.mp4" &&
+                    ext_at_parsed.guide_clips[0].max_frames == 39 && ext_at_parsed.guide_clips[0].frame_index == 0 &&
+                    ext_at_parsed.guide_clips[1].path == "/home/user@work/clip@v2.mp4" &&
+                    ext_at_parsed.guide_clips[1].frame_index == 0,
+                "--extend preserves '@' in directory and file names");
+        const std::vector<std::string_view> ext_clear = {"extend=clip_a.mp4:5", "extend=off"};
+        require(model::parse(ext_clear).guide_clips.empty(), "extend=off clears specs");
+        const std::vector<std::string_view> ext_clear_none = {"extend=clip_a.mp4:5", "extend=none"};
+        require(model::parse(ext_clear_none).guide_clips.empty(), "extend=none clears specs");
+        const std::vector<std::string_view> ext_none = {"audio=none", "extend=clip_a.mp4:39"};
+        const model::Options ext_none_parsed = model::parse(ext_none);
+        require(ext_none_parsed.pack.audio_mode == engine::AudioMode::none &&
+                    ext_none_parsed.guide_clips.size() == 1 && ext_none_parsed.guide_clips[0].include_audio &&
+                    ext_none_parsed.guide_clips[0].mode == engine::AnchorMode::mask,
+                "--audio none keeps the --extend spec without forcing AudioVAE mode");
+        for (const char* bad_ext : {"extend=clip.mp4:0", "extend=clip.mp4:-5", "extend=clip.mp4:5:mode=mask",
+                                    "extend=clip.mp4:5:mode=cond", "extend=clip.mp4:39@0", "extend=clip.mp4:at=",
+                                    "extend=clip.mp4:at=abc", "extend=:", "extend=clip.mp4:audio:no-audio",
+                                    "extend=clip.mp4:soft:soft", "extend=clip.mp4:5:22",
+                                    "extend=clip.mp4:at=0:at=-39", "extend=clip.mp4:bogus"}) {
+          const std::vector<std::string_view> one = {bad_ext};
+          require(!check::error_of([&] { (void)model::parse(one); }).empty(),
+                  std::string("invalid --extend must throw: ") + bad_ext);
+        }
 
         cli::DoctorReport dr{};
         dr.cuda_ok = true;

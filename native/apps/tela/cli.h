@@ -19,7 +19,7 @@ namespace tela::cli {
 inline std::string usage_text() {
   return
       "usage: tela render [-i|--input <path>] [--ref <path>[:<size>|:match|:max][:w<range>][:prompt] ...] [--refmod <name|path>[:strength[:copies]] ...] [--shots <@storyboard.json>]\n"
-      "                   [--first-frame <path>] [--last-frame <path>] --prompt <text|@file> [--prompt-neg <text|@file>]\n"
+      "                   [--first-frame <path>] [--last-frame <path>] [--extend <path>[:<frames>][:at=<idx>][:no-audio][:soft] ...] --prompt <text|@file> [--prompt-neg <text|@file>]\n"
       "                   [--size <0.92mp|WxH> | --width <w> --height <h>] [--frames <n>] [--seed <n|-1>]\n"
       "                   [--sampler <lcm|euler|piflow|res_multistep|res_2s|er_sde|euler_ancestral|dpmpp_2m|dpmpp_2m_sde|dpmpp_3m_sde>] [--steps <n>] [--knots <csv>] [--cfg <float>] [--shift <vid/aud>]\n"
       "                   [--guidance off|linear|zero-star[:zero-init]|apg[:eta[:norm_thresh[:momentum]]]|tcfg|norm=<f>[:pre|:post],...] [--slg off|<blocks>[:scale=<f>][:range=<a..b>][:rescale=<0..1>]]\n"

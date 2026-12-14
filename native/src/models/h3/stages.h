@@ -71,10 +71,24 @@ struct Sound {
   std::vector<AudioTrack> standalone_refs;
   AudioTrack target;
 };
+enum class AnchorMode : std::uint8_t { cond, mask };
+
+struct GuideClipSpec {
+  std::filesystem::path path;
+  int max_frames = 0;
+  int frame_index = 0;
+  bool include_audio = true;
+  AnchorMode mode = AnchorMode::mask;
+  bool operator==(const GuideClipSpec&) const = default;
+};
+
 struct Keyframe {
   int frame_index = 0;
   std::vector<float> latent;
   int t = 1, h = 0, w = 0;
+  std::vector<float> audio_latent;
+  int audio_t = 0;
+  bool is_mask_bridge = false;
 };
 struct KeyframeInputs {
   tela_picture first{};
@@ -368,6 +382,8 @@ class Codecs {
   Sound encode_sound(const tela_inputs& inputs, const Geometry& geometry, Arena& arena, cudaStream_t stream);
   std::pair<std::vector<float>, int> encode_audio_ref(const float* pcm, int samples, int channels, int rate,
                                                       Arena& arena, cudaStream_t stream);
+  std::vector<float> encode_audio_ref_aligned(const float* pcm, int samples, int channels, int rate, int want_steps,
+                                              Arena& arena, cudaStream_t stream);
 
   std::size_t encode_scratch_bytes(const Geometry& geometry, bool need_prompt, bool need_sheet, bool need_guide,
                                    bool need_sound, bool need_keyframes = false) const;

@@ -409,7 +409,8 @@ void embed_layout_inputs(const Weights& w, const Buffers& b, const Request& requ
   embed::patchify(x_in, request.video_t, request.video_h, request.video_w, b.video_rows, stream);
   if (request.audio_t > 0) embed::pack_audio(x_audio, request.audio_t, carry, b.audio_rows, stream);
 
-  int cond_video = drop_kf ? request.cond_video_no_kf_rows : 0, cond_audio = 0;
+  int cond_video = drop_kf ? request.cond_video_no_kf_rows : 0;
+  int cond_audio = drop_kf ? request.cond_audio_no_kf_rows : 0;
   for (const layout::Segment& segment : layout.segments) {
     const int n = segment.end - segment.begin;
     __nv_bfloat16* to = b.h + std::size_t(layout.engine_row[segment.begin]) * hidden;
@@ -581,17 +582,23 @@ void capture_head_outputs(const Weights& w, const Buffers& b, const Request& req
   }
   const auto audio = std::find_if(layout.segments.begin(), layout.segments.end(),
                                   [](const layout::Segment& segment) { return segment.kind == layout::Kind::audio; });
-  const float* ashift = b.head_adaln + std::size_t(mod.audio_t) * 2 * hidden;
+  const int a_rows = audio->end - audio->begin;
+  const bool per_row_ahead = (b.audio_head_t != nullptr && b.audio_head_stride == a_rows);
+  const float* ashift = per_row_ahead ? b.head_adaln : (b.head_adaln + std::size_t(mod.audio_t) * 2 * hidden);
+  const std::int32_t* ahead_row_t = per_row_ahead ? (b.audio_head_t + std::size_t(eval_idx) * b.audio_head_stride) : nullptr;
   const float audio_shift_to = request.audio_scale == 1.f ? request.shift_video : request.shift_audio;
   const StepInterval a_iv{sigma, sigma_next, request.shift_video, audio_shift_to};
   const HeadView ah = select_head(w.head, true, a_iv, b.head_scratch, stream);
-  embed::run_head(b.h + std::size_t(layout.engine_row[audio->begin]) * hidden, audio->end - audio->begin, w.head_norm,
-                  eps, ashift, ashift + hidden, ah.weight, ah.bias, audio_in, b.head_rows, stream);
+  embed::run_head(b.h + std::size_t(layout.engine_row[audio->begin]) * hidden, a_rows, w.head_norm,
+                  eps, ashift, ashift + hidden, ah.weight, ah.bias, audio_in, b.head_rows, stream, ahead_row_t);
   const float sigma_v = std::max(sigma, 1e-6f);
   const float sigma_a =
       request.audio_scale == 1.f ? sigma_v : shift_sigma(sigma_v, request.shift_video, request.shift_audio);
+  const float* a_vel_mask = (b.latents.mask != nullptr && !request.mask_audio.empty())
+                                ? (b.latents.mask + b.latents.video_floats)
+                                : nullptr;
   embed::denoise_audio(b.head_rows, request.audio_t, x_audio, sigma, sigma_a, request.audio_scale,
-                       denoised + b.latents.video_floats, stream);
+                       denoised + b.latents.video_floats, stream, a_vel_mask);
 }
 
 }
@@ -910,7 +917,11 @@ Modulation assign_modulation(const Request& request, float sigma, float diff_thr
       }
       const int frames = int(audio_frames_t.size());
       const int streams = (frames > 0 && count % frames == 0) ? (count / frames) : 1;
-      for (int s = 0; s < streams; ++s) emit_frame_runs(first + s * frames, frames, audio_frames_t, tag_of(segment.kind));
+      mod.audio_head_t.resize(std::size_t(streams) * frames);
+      for (int s = 0; s < streams; ++s) {
+        emit_frame_runs(first + s * frames, frames, audio_frames_t, tag_of(segment.kind));
+        for (int f = 0; f < frames; ++f) mod.audio_head_t[std::size_t(s) * frames + f] = row_of(audio_frames_t[f]);
+      }
       continue;
     }
     const int base = row_of(timestep_of(segment.kind)) * modalities;

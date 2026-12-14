@@ -67,9 +67,10 @@ struct Request {
   layout::Layout layout_no_kf;
   layout::Layout layout_uncond_no_kf;
   int cond_video_no_kf_rows = 0;
+  int cond_audio_no_kf_rows = 0;
   bool diff_diffusion = false;
   int min_timesteps = 0, min_ranges = 0;
-  bool force_row_mod = false, force_video_head_t = false;
+  bool force_row_mod = false, force_video_head_t = false, force_audio_head_t = false;
   int stop_after_step = 0;
   std::vector<layout::Layout> extra_layouts;
   std::vector<float> control_latent;
@@ -214,6 +215,8 @@ struct Buffers {
   int row_mod_stride = 0;
   std::int32_t* video_head_t = nullptr;
   int video_head_stride = 0;
+  std::int32_t* audio_head_t = nullptr;
+  int audio_head_stride = 0;
   bool use_step_staging = false;
   bool video_locked = false;
   float* control_latent = nullptr;
@@ -327,6 +330,7 @@ struct Modulation {
   std::vector<norm::Range> ranges;
   std::vector<std::int32_t> row_mod;
   std::vector<std::int32_t> video_head_t;
+  std::vector<std::int32_t> audio_head_t;
   int video_t = 0, audio_t = 0;
   bool use_row_mod = false;
 };

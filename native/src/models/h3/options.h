@@ -75,6 +75,7 @@ struct Options : engine::Options {
   std::filesystem::path plato_key;
   std::filesystem::path first_frame;
   std::filesystem::path last_frame;
+  std::vector<engine::GuideClipSpec> guide_clips;
   std::filesystem::path canvas;
   std::filesystem::path dub;
   engine::MaskSpec mask;

@@ -1360,6 +1360,157 @@ int main() {
     }
 
     {
+      check::require(engine::snap_guide_frames(1) == 1 && engine::snap_guide_frames(4) == 1 &&
+                         engine::snap_guide_frames(5) == 5 && engine::snap_guide_frames(21) == 5 &&
+                         engine::snap_guide_frames(22) == 22 && engine::snap_guide_frames(39) == 39 &&
+                         engine::snap_guide_frames(45) == 39,
+                     "snap_guide_frames enforces 1 or 5 + 17k");
+      check::require(engine::resolve_guide_frame_index(0, 192, 39) == 0 &&
+                         engine::resolve_guide_frame_index(-39, 192, 39) == 153,
+                     "resolve_guide_frame_index handles positive and negative offsets");
+      check::require(!check::error_of([] { (void)engine::resolve_guide_frame_index(170, 192, 39); }).empty(),
+                     "out-of-bounds guide frame index throws");
+      engine::validate_mask_bridge_span(0, 39, 192, true);
+      engine::validate_mask_bridge_span(153, 39, 192, true);
+      check::require(!check::error_of([] { engine::validate_mask_bridge_span(0, 22, 192, true); }).empty(),
+                     "mask bridge with audio rejects non-(39+51k) length");
+      check::require(!check::error_of([] { engine::validate_mask_bridge_span(7, 22, 192, false); }).empty(),
+                     "mask bridge rejects phase-shifted video offset");
+
+      engine::PackSettings s;
+      s.megapixels = 0.25, s.audio_mode = engine::AudioMode::generate, s.knots = {1.f, 0.5f, 0.f};
+      s.keyframe_until = 0.7f;
+      tela_inputs in{};
+      in.width = 128, in.height = 128, in.frames = 192, in.seed = 11;
+      const engine::Geometry g = engine::geometry(in, s);
+      engine::Encoded e;
+      e.prompt.tags.assign(8, 1), e.prompt.states.resize(std::size_t(8) * model::text_dim, __nv_bfloat16(0.f));
+      const int vh = g.height / 16, vw = g.width / 16;
+      const int cond_t = engine::latent_frames(22);
+      const int cond_at = 36;
+      engine::Keyframe cond_kf{};
+      cond_kf.frame_index = -22, cond_kf.t = cond_t, cond_kf.h = vh, cond_kf.w = vw;
+      cond_kf.latent.assign(std::size_t(24) * cond_t * vh * vw, 0.2f);
+      cond_kf.audio_t = cond_at;
+      cond_kf.audio_latent.assign(std::size_t(64) * cond_at, 0.1f);
+      e.keyframes = {cond_kf};
+      const model::Request rc = engine::pack(e, in, s);
+      const bool has_cond_a = std::any_of(rc.layout.segments.begin(), rc.layout.segments.end(),
+                                          [](const layout::Segment& seg) { return seg.kind == layout::Kind::cond_audio; });
+      check::require(has_cond_a && rc.cond_audio_no_kf_rows == 2 * cond_at,
+                     "cond guide clip emits Kind::cond_audio and tracks cond_audio_no_kf_rows");
+
+      s.keyframe_until = 0.f;
+      const int br_t = engine::latent_frames(39);
+      const int br_at = 65;
+      engine::Keyframe start_kf{}, end_kf{};
+      start_kf.frame_index = 0, start_kf.t = br_t, start_kf.h = vh, start_kf.w = vw, start_kf.is_mask_bridge = true;
+      start_kf.latent.assign(std::size_t(24) * br_t * vh * vw, 0.4f);
+      start_kf.audio_t = br_at, start_kf.audio_latent.assign(std::size_t(64) * br_at, 0.3f);
+      end_kf = start_kf;
+      end_kf.frame_index = -39;
+      e.keyframes = {start_kf, end_kf};
+      const model::Request rm = engine::pack(e, in, s);
+      const bool has_v0 = std::any_of(rm.mask_video.begin(), rm.mask_video.end(), [](float m) { return m == 0.f; });
+      const bool has_v1 = std::any_of(rm.mask_video.begin(), rm.mask_video.end(), [](float m) { return m == 1.f; });
+      const bool has_a0 = std::any_of(rm.mask_audio.begin(), rm.mask_audio.end(), [](float m) { return m == 0.f; });
+      const bool has_a1 = std::any_of(rm.mask_audio.begin(), rm.mask_audio.end(), [](float m) { return m == 1.f; });
+      check::require(has_v0 && has_v1 && has_a0 && has_a1,
+                     "two-ended 39f+39f mask bridge locks start/end video+audio spans and leaves middle open");
+
+      check::require(check::error_of([&] { engine::validate_mask_bridge_span(17, 39, 141, true); }).find("51") !=
+                         std::string::npos,
+                     "locked --extend with audio rejects start offset not divisible by 51");
+      {
+        engine::Encoded bad_t = e;
+        bad_t.keyframes = {start_kf};
+        bad_t.keyframes[0].t = 6;
+        bad_t.keyframes[0].latent.assign(std::size_t(24) * 6 * vh * vw, 0.1f);
+        check::require(check::error_of([&] { (void)engine::pack(bad_t, in, s); }).find("5k + 2") != std::string::npos,
+                       "check_pieces rejects invalid keyframe latent length 6");
+
+        engine::Encoded bad_a = e;
+        bad_a.keyframes = {start_kf};
+        bad_a.keyframes[0].audio_latent.pop_back();
+        check::require(check::error_of([&] { (void)engine::pack(bad_a, in, s); }).find("audio latent shape") !=
+                           std::string::npos,
+                       "check_pieces rejects mismatched keyframe audio_latent size");
+
+        engine::Encoded ov = e;
+        engine::Keyframe ov2 = start_kf;
+        ov2.frame_index = 17;
+        ov2.audio_t = 0;
+        ov2.audio_latent.clear();
+        ov.keyframes = {start_kf, ov2};
+        check::require(check::error_of([&] { (void)engine::pack(ov, in, s); }).find("overlaps") != std::string::npos,
+                       "check_pieces rejects overlapping locked --extend spans");
+      }
+
+      {
+        engine::PackSettings none_ps = s;
+        none_ps.audio_mode = engine::AudioMode::none;
+        none_ps.denoise = 0.6f;
+        engine::Encoded none_e = e;
+        none_e.keyframes = {start_kf};
+        const model::Request rn = engine::pack(none_e, in, none_ps);
+        const bool has_v0 = std::any_of(rn.mask_video.begin(), rn.mask_video.end(), [](float m) { return m == 0.f; });
+        check::require(has_v0 && rn.mask_audio.empty() && rn.sigmas.front() < none_ps.knots.front(),
+                       "--audio none with locked --extend skips AudioVAE and denoise < 1 still stamps the bridge");
+
+        tela_inputs win_in = in;
+        win_in.frames = 192;
+        const engine::Geometry wg = engine::geometry(win_in, s);
+        const engine::WindowPlan wplan = engine::plan_windows(wg.video_t, wg.audio_t, 0, 90, 39);
+        check::require(wplan.is_windowed() && wplan.windows.size() >= 2, "windowed plan for --extend tests");
+        const engine::WindowPackContext wm = engine::pack_windows(e, win_in, s, wplan, false);
+        check::require(!wm.base_request.mask_video.empty() && !wm.base_request.mask_audio.empty() &&
+                           std::any_of(wm.base_request.mask_video.begin(), wm.base_request.mask_video.end(),
+                                       [](float m) { return m == 0.f; }),
+                       "pack_windows stamps locked --extend clips into base_request");
+
+        engine::PackSettings mask_until = s;
+        mask_until.keyframe_until = 0.7f;
+        const engine::WindowPackContext wm2 = engine::pack_windows(e, win_in, mask_until, wplan, false);
+        check::require(!wm2.base_request.mask_video.empty(),
+                       "pack_windows accepts locked --extend with --keyframe-until > 0");
+
+        engine::GuideClipSpec cond_gc{};
+        cond_gc.mode = engine::AnchorMode::cond;
+        const engine::RenderCompat kf_compat{.keyframe_until = 0.7f,
+                                             .guide_clips = std::span<const engine::GuideClipSpec>(&cond_gc, 1)};
+        check::require(!check::error_of([&] { engine::check_render_compat(wg, wplan, kf_compat); }).empty(),
+                       "check_render_compat rejects --keyframe-until > 0 with --extend ...:soft");
+
+        engine::Encoded ce = e;
+        engine::Keyframe cross_kf{};
+        cross_kf.frame_index = 34;
+        cross_kf.t = engine::latent_frames(39);
+        cross_kf.h = vh, cross_kf.w = vw;
+        cross_kf.latent.assign(std::size_t(24) * cross_kf.t * vh * vw, 0.2f);
+        cross_kf.audio_t = 65;
+        cross_kf.audio_latent.assign(std::size_t(64) * 65, 0.1f);
+        ce.keyframes = {cross_kf};
+        const engine::WindowPackContext wc = engine::pack_windows(ce, win_in, s, wplan, false);
+        const layout::Layout& lay1 = wc.windows[1].layout;
+        const auto ca_it = std::find_if(lay1.segments.begin(), lay1.segments.end(),
+                                        [](const layout::Segment& seg) { return seg.kind == Kind::cond_audio; });
+        const auto a_it = std::find_if(lay1.segments.begin(), lay1.segments.end(),
+                                       [](const layout::Segment& seg) { return seg.kind == Kind::audio; });
+        const auto cv_it = std::find_if(lay1.segments.begin(), lay1.segments.end(),
+                                        [](const layout::Segment& seg) { return seg.kind == Kind::cond; });
+        check::require(cv_it != lay1.segments.end() && ca_it != lay1.segments.end() && a_it != lay1.segments.end(),
+                       "pack_windows slices cond guide clip starting before window 1");
+        const double t_a0 = lay1.positions[std::size_t(lay1.engine_row[a_it->begin]) * 3];
+        const double t_ca0 = lay1.positions[std::size_t(lay1.engine_row[ca_it->begin]) * 3];
+        const double cond_a0 = (5.0 / 3.0) * 34.0;
+        const int j0 = std::max(0, int(std::ceil(double(wplan.windows[1].audio_begin) - cond_a0)));
+        const double want_t_ca0 = t_a0 + (cond_a0 + double(j0) - double(wplan.windows[1].audio_begin));
+        check::require(j0 > 0 && std::abs(t_ca0 - want_t_ca0) < 1e-6,
+                       "pack_windows places sliced j0 > 0 cond_audio at exact RoPE tick");
+      }
+    }
+
+    {
       engine::PackSettings ts;
       ts.megapixels = 0.5;
       ts.audio_mode = engine::AudioMode::none;
@@ -1471,6 +1622,16 @@ int main() {
       const engine::WindowTokenEstimate without = engine::estimate_window_tokens(g, {}, 22);
       check::require(with_ref.ref_video_tokens > without.ref_video_tokens && with_ref.media_tokens > without.media_tokens,
                      "estimate_window_tokens drops the :prompt guide's reference tokens");
+
+      engine::GuideClipSpec gc{};
+      gc.max_frames = 39;
+      gc.mode = engine::AnchorMode::cond;
+      gc.include_audio = true;
+      const engine::WindowTokenEstimate with_gc =
+          engine::estimate_window_tokens(g_plain, {}, 22, std::span<const engine::GuideClipSpec>(&gc, 1));
+      check::require(with_gc.ref_video_tokens > with_ref.ref_video_tokens &&
+                         with_gc.media_tokens > with_ref.media_tokens,
+                     "estimate_window_tokens counts --extend ...:soft video and audio rows");
     }
   });
 }

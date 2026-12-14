@@ -77,6 +77,7 @@ void init_render_tables(Model& model, const Request& request, const plan::Settin
   std::vector<norm::Range> ranges(std::size_t(eval_count) * b.range_count);
   std::vector<std::int32_t> row_mod(b.row_mod ? std::size_t(eval_count) * b.row_mod_stride : 0, 0);
   std::vector<std::int32_t> video_head_t(b.video_head_t ? std::size_t(eval_count) * b.video_head_stride : 0, 0);
+  std::vector<std::int32_t> audio_head_t(b.audio_head_t ? std::size_t(eval_count) * b.audio_head_stride : 0, 0);
   for (int idx = 0; idx < eval_count; ++idx) {
     const EvalPoint& ev = evals[std::size_t(idx)];
     const Modulation mod = assign_modulation(request, ev.sigma, diff_threshold_for_step(request, ev.step));
@@ -89,12 +90,18 @@ void init_render_tables(Model& model, const Request& request, const plan::Settin
       if (!mod.video_head_t.empty()) std::copy(mod.video_head_t.begin(), mod.video_head_t.end(), dst);
       else std::fill_n(dst, b.video_head_stride, mod.video_t);
     }
+    if (b.audio_head_t) {
+      auto dst = audio_head_t.begin() + std::size_t(idx) * b.audio_head_stride;
+      if (!mod.audio_head_t.empty()) std::copy(mod.audio_head_t.begin(), mod.audio_head_t.end(), dst);
+      else std::fill_n(dst, b.audio_head_stride, mod.audio_t);
+    }
   }
   upload(b.curve_t, t, stream);
   embed::sample_curve(model.weights.curve_table, b.curve_t, int(t.size()), b.curve, stream);
   upload(b.ranges, ranges, stream);
   if (b.row_mod) upload(b.row_mod, row_mod, stream);
   if (b.video_head_t) upload(b.video_head_t, video_head_t, stream);
+  if (b.audio_head_t) upload(b.audio_head_t, audio_head_t, stream);
   CUDA_CHECK(cudaMemsetAsync(b.zeros, 0, hidden * sizeof(float), stream));
   upload(b.ones, std::vector<float>(hidden, 1.f), stream);
   if (b.dial_shift) {
@@ -249,6 +256,12 @@ class Slots {
 int video_segment_rows(const layout::Layout& layout) {
   const auto it = std::find_if(layout.segments.begin(), layout.segments.end(),
                                [](const layout::Segment& s) { return s.kind == layout::Kind::video; });
+  return it != layout.segments.end() ? (it->end - it->begin) : 0;
+}
+
+int audio_segment_rows(const layout::Layout& layout) {
+  const auto it = std::find_if(layout.segments.begin(), layout.segments.end(),
+                               [](const layout::Segment& s) { return s.kind == layout::Kind::audio; });
   return it != layout.segments.end() ? (it->end - it->begin) : 0;
 }
 
@@ -599,7 +612,7 @@ void run_dwd_head(Model& model, const Request& request, const DwdCapture& captur
 
 struct DitShape {
   int rows = 0, text = 0, ref_rows = 0, max_sparse_rows = 0;
-  int steps = 1, timesteps = 4, range_count = 0, step_ranges_cap = 0, hist = 1, video_head_rows = 0;
+  int steps = 1, timesteps = 4, range_count = 0, step_ranges_cap = 0, hist = 1, video_head_rows = 0, audio_head_rows = 0;
   std::size_t floats = 0, video_floats = 0, audio_floats = 0, cond_video = 0, cond_audio = 0;
   bool has_mask = false, has_step_noise = false, has_dyn_layout = false, use_row_mod = false, has_cfg = false;
 };
@@ -716,12 +729,14 @@ DitShape make_dit_shape(const Request& request, std::span<const EvalPoint> evals
   s.range_count = request.min_ranges;
   s.use_row_mod = request.force_row_mod;
   bool has_video_head_t = request.force_video_head_t;
+  bool has_audio_head_t = request.force_audio_head_t;
   for (const EvalPoint& ev : evals) {
     const Modulation mod = assign_modulation(request, ev.sigma, diff_threshold_for_step(request, ev.step));
     s.timesteps = std::max(s.timesteps, int(mod.timesteps.size()));
     s.range_count = std::max(s.range_count, int(mod.ranges.size()));
     s.use_row_mod = s.use_row_mod || mod.use_row_mod;
     has_video_head_t = has_video_head_t || !mod.video_head_t.empty();
+    has_audio_head_t = has_audio_head_t || !mod.audio_head_t.empty();
   }
   s.step_ranges_cap = s.range_count;
   if (s.has_cfg) {
@@ -735,6 +750,7 @@ DitShape make_dit_shape(const Request& request, std::span<const EvalPoint> evals
     }
   }
   if (has_video_head_t) s.video_head_rows = video_segment_rows(request.layout);
+  if (has_audio_head_t) s.audio_head_rows = audio_segment_rows(request.layout);
   s.ref_rows = std::max(0, max_over_layouts(request, s.has_cfg, [](const layout::Layout& l) {
                           return l.ref_video_end - l.ref_video_begin;
                         }));
@@ -798,6 +814,10 @@ void layout_dit_slots(const Model& model, const DitShape& s, const Request* requ
   if (s.video_head_rows > 0) {
     b.video_head_stride = s.video_head_rows;
     slots.add(b.video_head_t, std::size_t(s.steps) * s.video_head_rows, setup, head);
+  }
+  if (s.audio_head_rows > 0) {
+    b.audio_head_stride = s.audio_head_rows;
+    slots.add(b.audio_head_t, std::size_t(s.steps) * s.audio_head_rows, setup, head);
   }
   if (request) {
     slots.add(b.plan_state,

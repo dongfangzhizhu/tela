@@ -138,6 +138,10 @@ std::string encode(std::string_view input);
 std::string decode(std::string_view input);
 }
 
+std::pair<std::string_view, std::string_view> split_media_option_modifiers(std::string_view value,
+                                                                            std::string_view key = {});
+std::filesystem::path extract_media_option_path(std::string_view value, std::string_view key = {});
+
 template <class T>
 inline bool read_integer(std::string_view text, T& out) {
   if (text.empty()) return false;

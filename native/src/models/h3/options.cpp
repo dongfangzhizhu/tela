@@ -442,6 +442,52 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
     set_opt_path(options.first_frame, key, value);
   } else if (key == "last-frame") {
     set_opt_path(options.last_frame, key, value);
+  } else if (key == "extend") {
+    const std::string low_full = ascii_lower(trim(value));
+    if (low_full == "none" || low_full == "off") {
+      options.guide_clips.clear();
+    } else {
+      const std::vector<std::string_view> tokens = parse::split_colon_modifiers(value);
+      if (tokens.empty() || tokens[0].empty())
+        fail(key, value, "wanted <path>[:<frames>][:at=<idx>][:no-audio][:soft]");
+      engine::GuideClipSpec spec;
+      spec.path = parse::path_from_utf8(tokens[0]);
+      bool seen_audio = false, seen_soft = false, seen_frames = false, seen_at = false;
+      for (std::size_t ti = 1; ti < tokens.size(); ++ti) {
+        const std::string_view tok = tokens[ti];
+        if (tok.empty()) fail(key, value, "empty modifier after ':'");
+        const std::string low_tok = ascii_lower(tok);
+        if (low_tok == "audio") {
+          if (seen_audio) fail(key, value, "duplicate audio modifier");
+          seen_audio = true;
+          spec.include_audio = true;
+        } else if (low_tok == "no-audio" || low_tok == "no_audio") {
+          if (seen_audio) fail(key, value, "duplicate audio modifier");
+          seen_audio = true;
+          spec.include_audio = false;
+        } else if (low_tok == "soft") {
+          if (seen_soft) fail(key, value, "duplicate :soft modifier");
+          seen_soft = true;
+          spec.mode = engine::AnchorMode::cond;
+        } else if (low_tok.starts_with("at=")) {
+          if (seen_at) fail(key, value, "duplicate :at=<idx> modifier");
+          seen_at = true;
+          spec.frame_index = number<int>(key, value, tok.substr(3));
+        } else {
+          int f = 0;
+          const char* end = tok.data() + tok.size();
+          const auto [stop, ec] = std::from_chars(tok.data(), end, f);
+          if (ec != std::errc{} || stop != end)
+            fail(key, value,
+                 "unknown modifier '" + std::string(tok) + "' (expected :<frames>, :at=<idx>, :no-audio, or :soft)");
+          if (seen_frames) fail(key, value, "duplicate frames modifier");
+          if (f <= 0) fail(key, value, "frames must be positive");
+          spec.max_frames = f;
+          seen_frames = true;
+        }
+      }
+      options.guide_clips.push_back(std::move(spec));
+    }
   } else if (key == "ref-vlm-drop") {
     options.codec_opsd.is_vlm_drop = toggle(key, value);
   } else if (key == "remake") {
@@ -601,6 +647,7 @@ std::span<const engine::OptionDef> option_defs() noexcept {
       {"ref-mask", K::media_input, H::upload_only},
       {"first-frame", K::media_input, H::upload_only, R::first_frame},
       {"last-frame", K::media_input, H::upload_only, R::last_frame},
+      {"extend", K::media_input, H::upload_only, R::none, nullptr, true},
       {"ref-vlm-drop", K::flag, H::allow},
       {"remake", K::flag, H::allow},
       {"pins", K::text, H::allow},

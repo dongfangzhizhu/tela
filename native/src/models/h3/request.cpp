@@ -63,6 +63,7 @@ void validate(const Request& r) {
   };
   check_layout(r.layout, "layout");
   if (r.cond_video_no_kf_rows < 0) fail("cond_video_no_kf_rows must be non-negative");
+  if (r.cond_audio_no_kf_rows < 0) fail("cond_audio_no_kf_rows must be non-negative");
   if (r.layout_no_kf.rows > 0) {
     check_layout(r.layout_no_kf, "layout_no_kf");
     if (r.layout_no_kf.rows > r.layout.rows) fail("layout_no_kf has more rows than layout");
@@ -72,6 +73,11 @@ void validate(const Request& r) {
     if (r.cond_video_no_kf_rows > total_cond || r.cond_video_no_kf_rows + no_kf_cond != total_cond)
       fail("cond_video_no_kf_rows " + std::to_string(r.cond_video_no_kf_rows) + " out of bounds for cond_video (" +
            std::to_string(total_cond) + " rows, layout_no_kf needs " + std::to_string(no_kf_cond) + ")");
+    const int total_cond_a = int(r.cond_audio.size() / model::audio_in);
+    const int no_kf_cond_a = rows_of(r.layout_no_kf, Kind::cond_audio, Kind::ref_audio);
+    if (r.cond_audio_no_kf_rows > total_cond_a || r.cond_audio_no_kf_rows + no_kf_cond_a != total_cond_a)
+      fail("cond_audio_no_kf_rows " + std::to_string(r.cond_audio_no_kf_rows) + " out of bounds for cond_audio (" +
+           std::to_string(total_cond_a) + " rows, layout_no_kf needs " + std::to_string(no_kf_cond_a) + ")");
   }
   if (r.layout_uncond_no_kf.rows > 0) {
     check_layout(r.layout_uncond_no_kf, "layout_uncond_no_kf");
@@ -265,6 +271,8 @@ model::Request read(const std::filesystem::path& file) {
   if (in.has("keyframe_until") && in.has("segments_no_kf") && in.has("positions_no_kf")) {
     r.keyframe_until = in.scalar<float>("keyframe_until", Dtype::f32);
     r.cond_video_no_kf_rows = in.scalar<std::int32_t>("cond_video_no_kf_rows", Dtype::i32);
+    if (in.has("cond_audio_no_kf_rows"))
+      r.cond_audio_no_kf_rows = in.scalar<std::int32_t>("cond_audio_no_kf_rows", Dtype::i32);
     r.layout_no_kf = layout::regroup(read_segments(in, "segments_no_kf"),
                                      in.take<double>("positions_no_kf", Dtype::f64, {k_any, 3}), tags);
   }
@@ -343,6 +351,7 @@ void write(const model::Request& r, const std::filesystem::path& file) {
   if (r.layout_no_kf.rows > 0) {
     tensors.emplace_back("keyframe_until", scalar_view(Dtype::f32, r.keyframe_until));
     tensors.emplace_back("cond_video_no_kf_rows", scalar_view(Dtype::i32, r.cond_video_no_kf_rows));
+    tensors.emplace_back("cond_audio_no_kf_rows", scalar_view(Dtype::i32, r.cond_audio_no_kf_rows));
     emit_layout(r.layout_no_kf, "_no_kf", false, no_kf_lay);
   }
   if (r.layout_uncond_no_kf.rows > 0) emit_layout(r.layout_uncond_no_kf, "_uncond_no_kf", true, uncond_no_kf_lay);

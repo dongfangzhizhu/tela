@@ -96,6 +96,8 @@ void check_canvas_options(const model::Options& opts) {
   if (opts.pack.is_lock_video || !opts.dub.empty()) {
     if (!opts.canvas.empty())
       throw engine::ValidationError("dub: --dub cannot be combined with --canvas", "dub");
+    if (!opts.guide_clips.empty())
+      throw engine::ValidationError("dub: --dub cannot be combined with --extend", "dub");
     if (opts.dub.empty())
       throw engine::ValidationError("dub: --dub requires a video file", "dub");
     if (engine::inpaint::is_image_path(opts.dub))
