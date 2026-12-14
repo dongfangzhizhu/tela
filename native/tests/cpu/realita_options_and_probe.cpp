@@ -93,6 +93,50 @@ void test_options_and_validation() {
   require(threw, "invalid max-rope-offset rejected");
 }
 
+void test_segments_and_audio_options() {
+  const auto segs = parse_segments_json(
+      R"(["Wave hello.", {"prompt": "Nod slowly.", "num_chunks": 2}, {"prompt": "Turn left.", "start_chunk": 5}])");
+  require(segs.size() == 3, "3 segments parsed");
+  require(segs[0].prompt == "Wave hello." && segs[0].start_chunk == 0, "string segment starts at 0");
+  require(segs[1].prompt == "Nod slowly." && segs[1].start_chunk == 1, "object segment advances by num_chunks");
+  require(segs[2].prompt == "Turn left." && segs[2].start_chunk == 5, "explicit start_chunk parsed");
+
+  for (const char* bad : {"[]", R"([{"prompt": "x", "start_chunk": 1}])",
+                          R"([{"prompt": "a", "start_chunk": 0}, {"prompt": "b", "start_chunk": 0}])",
+                          R"([{"num_chunks": 1}])"}) {
+    bool threw = false;
+    try {
+      (void)parse_segments_json(bad);
+    } catch (const std::exception&) {
+      threw = true;
+    }
+    require(threw, "invalid segments rejected");
+  }
+
+  tela::engine::Options base;
+  base.extra.push_back("realita-task=ref2va");
+  base.extra.push_back("realita-segments=[{\"prompt\":\"Smile\",\"num_chunks\":2}]");
+  base.extra.push_back("audio=voice.wav");
+  const Options parsed = parse(base);
+  require(!parsed.segments_json.empty(), "realita-segments parsed");
+  require(parsed.audio == fs::path("voice.wav"), "audio option parsed");
+  validate(base);
+
+  tela::engine::Options off = base;
+  off.extra.push_back("audio=off");
+  require(parse(off).audio.empty(), "audio=off clears audio");
+
+  tela::engine::Options both = base;
+  both.extra.push_back("realita-manifest=manifest.json");
+  bool threw = false;
+  try {
+    validate(both);
+  } catch (const std::exception&) {
+    threw = true;
+  }
+  require(threw, "manifest and segments are mutually exclusive");
+}
+
 void test_probe_and_registry() {
   const auto fams = tela::engine::families();
   int realita_idx = -1;
@@ -159,6 +203,7 @@ void test_curve_svd() {
 int main() {
   test_manifest_parsing();
   test_options_and_validation();
+  test_segments_and_audio_options();
   test_probe_and_registry();
   test_curve_svd();
   return 0;

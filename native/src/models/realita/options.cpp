@@ -56,6 +56,8 @@ std::span<const engine::OptionDef> option_defs() noexcept {
        "audio_vae"},
       {"realita-task", engine::OptionKind::text, engine::HttpPolicy::allow},
       {"realita-manifest", engine::OptionKind::host_path, engine::HttpPolicy::deny},
+      {"realita-segments", engine::OptionKind::text, engine::HttpPolicy::allow},
+      {"audio", engine::OptionKind::media_input, engine::HttpPolicy::upload_only},
       {"realita-video-shift", engine::OptionKind::number, engine::HttpPolicy::allow},
       {"realita-audio-shift", engine::OptionKind::number, engine::HttpPolicy::allow},
       {"realita-steps", engine::OptionKind::integer, engine::HttpPolicy::allow},
@@ -104,6 +106,45 @@ const char* task_name(TaskKind task) noexcept {
   return "ref2va";
 }
 
+namespace {
+
+std::vector<MotionSegment> parse_segments_array(const nlohmann::json& segs, const char* where) {
+  if (!segs.is_array() || segs.empty()) bad_opt(std::string("realita: ") + where + " must be a non-empty array");
+  std::vector<MotionSegment> out;
+  int cursor = 0;
+  for (const auto& item : segs) {
+    MotionSegment seg;
+    if (item.is_string()) {
+      seg.prompt = item.get<std::string>();
+      seg.start_chunk = cursor;
+      cursor += 1;
+    } else if (item.is_object() && item.contains("prompt")) {
+      seg.prompt = item.at("prompt").get<std::string>();
+      if (item.contains("start_chunk")) {
+        seg.start_chunk = item.at("start_chunk").get<int>();
+      } else {
+        seg.start_chunk = cursor;
+        const int chunks = item.value("num_chunks", 1);
+        if (chunks < 1) bad_opt("realita: segment num_chunks must be >= 1");
+        cursor += chunks;
+      }
+    } else {
+      bad_opt(std::string("realita: each ") + where + " entry must be a prompt string or an object with 'prompt'");
+    }
+    if (seg.prompt.empty()) bad_opt("realita: segment prompt cannot be empty");
+    out.push_back(std::move(seg));
+  }
+  if (out.front().start_chunk != 0) bad_opt("realita: first segment must start at chunk 0");
+  for (std::size_t i = 1; i < out.size(); ++i) {
+    if (out[i].start_chunk <= out[i - 1].start_chunk) {
+      bad_opt("realita: segment start_chunk values must be strictly increasing");
+    }
+  }
+  return out;
+}
+
+}
+
 Manifest parse_manifest_json(std::string_view json_text) {
   nlohmann::json doc;
   try {
@@ -130,38 +171,23 @@ Manifest parse_manifest_json(std::string_view json_text) {
   if (doc.contains("driving_audio")) out.driving_audio = doc.at("driving_audio").get<std::string>();
 
   if (doc.contains("segments")) {
-    const auto& segs = doc.at("segments");
-    if (!segs.is_array() || segs.empty()) bad_opt("realita: manifest segments must be a non-empty array");
-    int cursor = 0;
-    for (const auto& item : segs) {
-      if (!item.is_object() || !item.contains("prompt")) {
-        bad_opt("realita: each segment must be an object with 'prompt'");
-      }
-      MotionSegment seg;
-      seg.prompt = item.at("prompt").get<std::string>();
-      if (seg.prompt.empty()) bad_opt("realita: segment prompt cannot be empty");
-      if (item.contains("start_chunk")) {
-        seg.start_chunk = item.at("start_chunk").get<int>();
-      } else {
-        seg.start_chunk = cursor;
-        const int chunks = item.value("num_chunks", 1);
-        if (chunks < 1) bad_opt("realita: segment num_chunks must be >= 1");
-        cursor += chunks;
-      }
-      out.segments.push_back(std::move(seg));
-    }
+    out.segments = parse_segments_array(doc.at("segments"), "manifest segments");
   } else {
     out.segments.push_back({out.global_prompt, 0});
   }
 
-  if (out.segments.front().start_chunk != 0) bad_opt("realita: first segment must start at chunk 0");
-  for (std::size_t i = 1; i < out.segments.size(); ++i) {
-    if (out.segments[i].start_chunk <= out.segments[i - 1].start_chunk) {
-      bad_opt("realita: segment start_chunk values must be strictly increasing");
-    }
-  }
   if (out.num_frames > 0) (void)video_latent_num_frames(out.num_frames);
   return out;
+}
+
+std::vector<MotionSegment> parse_segments_json(std::string_view json_text) {
+  nlohmann::json doc;
+  try {
+    doc = nlohmann::json::parse(json_text.begin(), json_text.end());
+  } catch (const std::exception& e) {
+    bad_opt(std::string("realita: invalid segments JSON: ") + e.what());
+  }
+  return parse_segments_array(doc, "segments");
 }
 
 Manifest load_manifest_file(const std::filesystem::path& path) {
@@ -184,6 +210,13 @@ Options parse(const engine::Options& base) {
     else if (k == "audio-vae") out.audio_vae = std::string(v);
     else if (k == "realita-task") out.task = parse_task(v);
     else if (k == "realita-manifest") out.manifest = std::string(v);
+    else if (k == "realita-segments") out.segments_json = std::string(v);
+    else if (k == "audio") {
+      const std::string trimmed(parse::trim(v));
+      const std::string low = ascii_lower(trimmed);
+      if (low == "off" || low == "none") out.audio.clear();
+      else out.audio = trimmed;
+    }
     else if (k == "realita-video-shift") out.video_shift = number<float>(k, v, v);
     else if (k == "realita-audio-shift") out.audio_shift = number<float>(k, v, v);
     else if (k == "realita-steps") out.steps = number<int>(k, v, v);
@@ -211,8 +244,13 @@ void validate(const engine::Options& base) {
     bad_opt("realita: realita-max-rope-offset (" + std::to_string(opts.policy.media_rope_max_chunk_offset) +
             ") must be at least sink_chunk_num + audio_latest_chunk_num - 1 (" + std::to_string(required) + ")");
   }
+  if (!opts.manifest.empty() && !opts.segments_json.empty()) {
+    bad_opt("realita: realita-manifest and realita-segments are mutually exclusive");
+  }
   if (!opts.manifest.empty()) {
     (void)load_manifest_file(opts.manifest);
+  } else if (!opts.segments_json.empty()) {
+    (void)parse_segments_json(opts.segments_json);
   }
 }
 

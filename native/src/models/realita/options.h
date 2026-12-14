@@ -34,6 +34,8 @@ struct Manifest {
 struct Options {
   TaskKind task = TaskKind::ref2va;
   std::filesystem::path manifest;
+  std::string segments_json;
+  std::filesystem::path audio;
   std::filesystem::path vae;
   std::filesystem::path audio_vae;
   std::filesystem::path text_encoder;
@@ -49,6 +51,7 @@ std::optional<engine::ModelSpec> probe_model_spec(const Safetensors& st);
 TaskKind parse_task(std::string_view text);
 const char* task_name(TaskKind task) noexcept;
 
+std::vector<MotionSegment> parse_segments_json(std::string_view json_text);
 Manifest parse_manifest_json(std::string_view json_text);
 Manifest load_manifest_file(const std::filesystem::path& path);
 

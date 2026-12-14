@@ -4,6 +4,7 @@
 #include "core/check.h"
 #include "core/cuda_raii.h"
 #include "core/parse.h"
+#include "engine/media.h"
 #include "models/common/tokenizer.h"
 #include "models/h3/audio_vae.h"
 #include "models/h3/video_vae.h"
@@ -135,6 +136,13 @@ class StreamPipeline final : public engine::Pipeline {
     device_ = profile.facts.cc > 0 ? 0 : -1;
     checkpoint_ = opts.checkpoint;
 
+    const auto roots = parse::model_search_roots();
+    if (!opts_.vae.empty()) opts_.vae = parse::resolve_model(opts_.vae, "vae", roots, "vae", false, true);
+    if (!opts_.audio_vae.empty())
+      opts_.audio_vae = parse::resolve_model(opts_.audio_vae, "audio_vae", roots, "audio_vae", false, true);
+    if (!opts_.text_encoder.empty())
+      opts_.text_encoder = parse::resolve_model(opts_.text_encoder, "text_encoders", roots, "text_encoder", false, true);
+
     const fs::path root = root_from_checkpoint(checkpoint_);
     vae_path_ = resolve_sibling_asset(opts_.vae, root, "vae");
     audio_vae_path_ = resolve_sibling_asset(opts_.audio_vae, root, "audio_vae", "diffusion_pytorch_model.safetensors");
@@ -163,7 +171,11 @@ class StreamPipeline final : public engine::Pipeline {
     } else {
       manifest.task = opts_.task;
       manifest.global_prompt = (in.prompt && *in.prompt) ? std::string(in.prompt) : std::string("A person speaking.");
-      manifest.segments.push_back({manifest.global_prompt, 0});
+      if (!opts_.segments_json.empty()) {
+        manifest.segments = parse_segments_json(opts_.segments_json);
+      } else {
+        manifest.segments.push_back({manifest.global_prompt, 0});
+      }
     }
 
     const int width = (in.width > 0) ? in.width : (manifest.width > 0 ? manifest.width : k_default_width);
@@ -186,15 +198,29 @@ class StreamPipeline final : public engine::Pipeline {
 
     std::vector<std::vector<__nv_bfloat16>> text_embeds;
     std::vector<std::vector<int>> text_tags;
-    const float* ref_audio_pcm =
-        (in.audio_ref_count > 0 && in.audio_refs && in.audio_refs[0].pcm) ? in.audio_refs[0].pcm : in.audio;
-    const int ref_audio_samples =
-        (in.audio_ref_count > 0 && in.audio_refs && in.audio_refs[0].pcm) ? in.audio_refs[0].samples : in.audio_samples;
-    const int ref_audio_channels =
-        (in.audio_ref_count > 0 && in.audio_refs && in.audio_refs[0].pcm) ? in.audio_refs[0].channels
-                                                                          : in.audio_channels;
-    const int ref_audio_rate =
-        (in.audio_ref_count > 0 && in.audio_refs && in.audio_refs[0].pcm) ? in.audio_refs[0].rate : in.audio_rate;
+    engine::Pcm opt_audio;
+    const bool have_in_audio = (in.audio && in.audio_samples > 0) ||
+                               (in.audio_ref_count > 0 && in.audio_refs && in.audio_refs[0].pcm);
+    if (!opts_.audio.empty() && !have_in_audio) opt_audio = engine::read_pcm(opts_.audio);
+    const bool use_opt_audio = opt_audio.samples.size() >= 2 && opt_audio.count > 0;
+    const float* ref_audio_pcm = nullptr;
+    int ref_audio_samples = 0, ref_audio_channels = 0, ref_audio_rate = 0;
+    if (in.audio_ref_count > 0 && in.audio_refs && in.audio_refs[0].pcm) {
+      ref_audio_pcm = in.audio_refs[0].pcm;
+      ref_audio_samples = in.audio_refs[0].samples;
+      ref_audio_channels = in.audio_refs[0].channels;
+      ref_audio_rate = in.audio_refs[0].rate;
+    } else if (in.audio && in.audio_samples > 0) {
+      ref_audio_pcm = in.audio;
+      ref_audio_samples = in.audio_samples;
+      ref_audio_channels = in.audio_channels;
+      ref_audio_rate = in.audio_rate;
+    } else if (use_opt_audio) {
+      ref_audio_pcm = opt_audio.samples.data();
+      ref_audio_samples = opt_audio.count;
+      ref_audio_channels = 2;
+      ref_audio_rate = opt_audio.rate;
+    }
     const bool has_ref_audio = (manifest.task == TaskKind::refa2va) && ref_audio_pcm && ref_audio_samples > 0;
     {
       text_encoder::OpenOptions te_opts;
@@ -307,12 +333,16 @@ class StreamPipeline final : public engine::Pipeline {
       }
     }
     if (manifest.task == TaskKind::refa2v) {
-      if (!in.audio || in.audio_samples <= 0) {
+      const bool from_in = in.audio && in.audio_samples > 0;
+      const float* drive_pcm = from_in ? in.audio : (use_opt_audio ? opt_audio.samples.data() : nullptr);
+      const int drive_samples = from_in ? in.audio_samples : (use_opt_audio ? opt_audio.count : 0);
+      const int drive_channels = from_in ? (in.audio_channels > 0 ? in.audio_channels : 2) : 2;
+      const int drive_rate = from_in ? (in.audio_rate > 0 ? in.audio_rate : audio_vae::k_sample_rate)
+                                     : (use_opt_audio && opt_audio.rate > 0 ? opt_audio.rate : audio_vae::k_sample_rate);
+      if (!drive_pcm || drive_samples <= 0) {
         throw parse::ValidationError("realita: RefA2V task requires driving audio input");
       }
-      const audio_vae::Wave wave = audio_vae::resample(
-          in.audio, in.audio_samples, in.audio_channels > 0 ? in.audio_channels : 2,
-          in.audio_rate > 0 ? in.audio_rate : audio_vae::k_sample_rate);
+      const audio_vae::Wave wave = audio_vae::resample(drive_pcm, drive_samples, drive_channels, drive_rate);
       driving_pcm = wave.samples;
       causal_audio_enc = std::make_unique<CausalAudioEncoder>(
           driving_pcm, wave.count, audio_vae::k_sample_rate, audio_vae::k_step_samples, k_audio_latent_channels,
