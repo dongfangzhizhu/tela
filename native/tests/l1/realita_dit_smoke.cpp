@@ -176,6 +176,7 @@ int main() try {
     std::cout << "vae_roundtrip_1f: min=" << dmn << " max=" << dmx << " mean_dec=" << (mean_dec / double(frame_elems))
               << " mae=" << mae << " px0=(" << dec_f32[0] << "," << dec_f32[1] << "," << dec_f32[2] << ") ref0=("
               << float(rgb[0]) / 255.f << "," << float(rgb[1]) / 255.f << "," << float(rgb[2]) / 255.f << ")\n";
+    require(mae < 0.03, "Diffusers Video VAE 1-frame roundtrip MAE < 0.03");
   }
 
   const std::filesystem::path audio_vae_path = root / "audio_vae" / "diffusion_pytorch_model.safetensors";

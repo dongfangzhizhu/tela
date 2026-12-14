@@ -1,6 +1,7 @@
 #include "models/h3/video_vae_config.h"
 #include "models/h3/kernels/video_vae_kernels.h"
 #include "models/h3/video_vae.h"
+#include "models/common/quantize.h"
 #include "models/common/vram.h"
 
 #include "core/arena.h"
@@ -943,9 +944,10 @@ struct Decoder::Impl {
     if (is_int4) w4_conv = std::make_unique<W4WeightConverter>();
 
     const bool diffusers_dec = st.has("decoder.transformer_blocks.0.attn.to_q.weight");
-    auto quantize_rows_i8 = [](const float* src, int rows, int cols, std::int8_t* dst_codes, float* dst_scale) {
+    auto quantize_rows_i8 = [](float* src, int rows, int cols, std::int8_t* dst_codes, float* dst_scale) {
       for (int r = 0; r < rows; ++r) {
-        const float* row = src + std::size_t(r) * cols;
+        float* row = src + std::size_t(r) * cols;
+        quant::convrot_256_inplace(row, cols);
         float max_abs = 0.0f;
         for (int c = 0; c < cols; ++c) max_abs = std::max(max_abs, std::fabs(row[c]));
         const float scale = (max_abs > 0.0f) ? (max_abs / 127.0f) : 1.0f;
