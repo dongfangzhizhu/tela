@@ -497,6 +497,28 @@
     renderFramesHint();
   }
 
+  // RefA2V is driven by the recorded audio, so the default clip length should follow
+  // the uploaded driving audio instead of the generic 39-frame default.
+  function syncFramesToAudio(file) {
+    if (!file || !MODES[S.mode].realita || realitaTask() !== "refa2v") return;
+    const url = URL.createObjectURL(file);
+    const probe = new Audio();
+    probe.preload = "metadata";
+    probe.onloadedmetadata = () => {
+      const seconds = Number(probe.duration);
+      URL.revokeObjectURL(url);
+      if (!Number.isFinite(seconds) || seconds <= 0) return;
+      const fps = videoFps();
+      const frames = snapFrames(seconds * fps) || 5;
+      $("frames").value = frames;
+      $("seconds").value = (frames / fps).toFixed(2);
+      renderFramesHint();
+      saveForm();
+    };
+    probe.onerror = () => URL.revokeObjectURL(url);
+    probe.src = url;
+  }
+
   function renderModelHint() {
     const model = currentModel();
     const hint = $("modelHint");
@@ -1188,8 +1210,12 @@
       updateCodecWarn();
     };
     $("maskFile").onchange = (event) => { S.mask = (event.target.files || [])[0] || null; };
-    $("realitaTask").onchange = () => { renderRealita(); saveForm(); };
-    $("realitaAudio").onchange = (event) => { S.audioFile = (event.target.files || [])[0] || null; saveForm(); };
+    $("realitaTask").onchange = () => { renderRealita(); syncFramesToAudio(S.audioFile); saveForm(); };
+    $("realitaAudio").onchange = (event) => {
+      S.audioFile = (event.target.files || [])[0] || null;
+      syncFramesToAudio(S.audioFile);
+      saveForm();
+    };
     $("btnAddSegment").onclick = () => { S.segments.push({ prompt: "", chunks: 1 }); renderSegments(); saveForm(); };
     $("firstFrame").onchange = (event) => { S.guide.first = (event.target.files || [])[0] || null; };
     $("lastFrame").onchange = (event) => { S.guide.last = (event.target.files || [])[0] || null; };

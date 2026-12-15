@@ -677,8 +677,9 @@ tela render --checkpoint realita-v1.0-w4a8.safetensors \
   --vae minimax_h3_video_vae_int8_convrot.safetensors \
   --text-encoder qwen3vl_realita_w4a8.safetensors \
   --realita-task ref2va --realita-steps 4 \
-  --ref boy.png --audio voice.wav --size 960x544 --frames 22 --seed 42 \
+  --ref boy.png --size 960x544 --frames 124 --seed 42 \
   --prompt "A young man smiling and talking to the camera." \
+  --realita-segments '[{"prompt":"He looks at the camera and speaks: <d>[English] Hello everyone, welcome to my channel.</d>","num_chunks":20}]' \
   -o realita.mp4
 
 # 17b. Multi-segment prompt (chunk-indexed, JSON array)
@@ -687,10 +688,26 @@ tela render --checkpoint realita-v1.0-w4a8.safetensors \
   --realita-segments '[{"prompt":"He waves hello.","num_chunks":1},{"prompt":"He laughs.","num_chunks":1}]' \
   -o realita_segments.mp4
 
-# 17c. RefA2V / RefA2VA driving audio (also accepted as --audio for Ref2VA voice reference)
+# 17c. RefA2V: driving audio sets the lip movement. Omit --frames to follow the audio length.
 tela render --checkpoint realita-v1.0-w4a8.safetensors \
-  --realita-task refa2va --ref boy.png --audio drive.wav --size 960x544 --frames 22 -o realita_drive.mp4
+  --realita-task refa2v --ref boy.png --audio drive.wav --size 960x544 \
+  --prompt "A young man speaking to the camera in a bright room." -o realita_drive.mp4
+
+# 17d. RefA2VA: reference audio supplies vocal timbre; the segment text supplies the new lines.
+tela render --checkpoint realita-v1.0-w4a8.safetensors \
+  --realita-task refa2va --ref boy.png --audio voice.wav --size 960x544 --frames 124 \
+  --prompt "A young man speaking to the camera in a bright room." \
+  --realita-segments '[{"prompt":"He speaks: <d>[English] Hello everyone, welcome to my channel.</d>","num_chunks":20}]' \
+  -o realita_clone.mp4
 ```
+
+Use 768p (`1344x768`) for the recommended Realita quality; `960x544` is the fast
+preview size. RefA2V truncates/pads the driving waveform to the generated latent
+length automatically, and when `--frames` is omitted its duration follows the
+driving audio. For Ref2VA / RefA2VA put newly spoken lines in a segment prompt as
+`<d>[Language] text</d>`; for RefA2V the supplied recording sets both words and
+timing. The reference image is aspect-fitted to the canvas (shrink-only, 32-aligned,
+black letterbox) rather than stretched.
 
 Family options: `--realita-task`, `--realita-segments` (HTTP/CLI JSON), `--realita-manifest` (host JSON, CLI only),
 `--realita-steps`, `--realita-video-shift`, `--realita-audio-shift`, `--realita-sink-chunks`,

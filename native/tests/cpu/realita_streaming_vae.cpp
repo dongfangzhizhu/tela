@@ -79,7 +79,8 @@ void test_streaming_audio_decoder() {
         std::vector<float> pcm(std::size_t(2) * num_lat * k_hop, 0.0f);
         for (int s = 0; s < 2; ++s) {
           for (int t = 0; t < num_lat; ++t) {
-            const float v = lat_2ct[(std::size_t(s) * k_ch + 0) * num_lat + t];
+            // audio_vae::decode consumes [channel][stream][time] latents.
+            const float v = lat_2ct[(std::size_t(0) * 2 + s) * num_lat + t];
             for (int h = 0; h < k_hop; ++h) {
               pcm[std::size_t(s) * (num_lat * k_hop) + t * k_hop + h] = v;
             }
@@ -117,7 +118,7 @@ void test_streaming_audio_decoder() {
 void test_causal_audio_encoder() {
   constexpr int k_sr = 32000;
   constexpr int k_hop = 800;
-  constexpr int k_ch = 2;
+  constexpr int k_ch = 3;
   constexpr int k_total_lat = 720;
   constexpr int k_total_samples = k_total_lat * k_hop;
 
@@ -134,10 +135,12 @@ void test_causal_audio_encoder() {
                            max_seen_samples = std::max(max_seen_samples, win_samples);
                            const int win_lat = win_samples / k_hop;
                            std::vector<float> lat(std::size_t(2) * k_ch * win_lat, 0.0f);
-                           for (int s = 0; s < 2; ++s) {
-                             for (int t = 0; t < win_lat; ++t) {
-                               lat[(std::size_t(s) * k_ch + 0) * win_lat + t] =
-                                   win_pcm[std::size_t(s) * win_samples + t * k_hop];
+                           for (int c = 0; c < k_ch; ++c) {
+                             for (int s = 0; s < 2; ++s) {
+                               for (int t = 0; t < win_lat; ++t) {
+                                 lat[(std::size_t(c) * 2 + s) * win_lat + t] =
+                                     win_pcm[std::size_t(s) * win_samples + t * k_hop] + float(c) * 1000.0f;
+                               }
                              }
                            }
                            return lat;
@@ -147,10 +150,49 @@ void test_causal_audio_encoder() {
   for (int end = 120; end <= k_total_lat; end += 120) {
     const std::vector<float> rows = enc.encode_until(end);
     require(rows.size() == std::size_t(2) * 120 * k_ch, "delta rows size");
-    require(rows[0] == float(end - 120 + 1), "first latent of delta matches global index");
-    require(rows[std::size_t(120) * k_ch] == -float(end - 120 + 1), "second stereo channel matches");
+    for (int s = 0; s < 2; ++s) {
+      for (int t = 0; t < 120; ++t) {
+        const float want = float(end - 120 + t + 1) * (s == 0 ? 1.0f : -1.0f);
+        for (int c = 0; c < k_ch; ++c) {
+          require(rows[(std::size_t(s) * 120 + t) * k_ch + c] == want + float(c) * 1000.0f,
+                  "audio rows are [stream][time][channel]");
+        }
+      }
+    }
   }
   require(max_seen_samples == 600 * k_hop, "causal encoder never exceeds 15s window");
+}
+
+void test_audio_row_layout_roundtrip() {
+  constexpr int k_steps = 5;
+  constexpr int k_ch = 3;
+  std::vector<float> latent(std::size_t(2) * k_ch * k_steps);
+  for (int c = 0; c < k_ch; ++c)
+    for (int s = 0; s < 2; ++s)
+      for (int t = 0; t < k_steps; ++t)
+        latent[(std::size_t(c) * 2 + s) * k_steps + t] = float(c * 100 + s * 10 + t);
+
+  std::vector<float> rows(latent.size());
+  pack_audio_latents(latent, k_steps, k_ch, rows);
+  for (int s = 0; s < 2; ++s)
+    for (int t = 0; t < k_steps; ++t)
+      for (int c = 0; c < k_ch; ++c)
+        require(rows[(std::size_t(s) * k_steps + t) * k_ch + c] ==
+                    latent[(std::size_t(c) * 2 + s) * k_steps + t],
+                "pack_audio_latents maps [channel][stream][time] to [stream][time][channel]");
+
+  std::vector<float> back(latent.size());
+  unpack_audio_rows(rows, k_steps, k_ch, back);
+  for (std::size_t i = 0; i < latent.size(); ++i) {
+    require(back[i] == latent[i], "unpack_audio_rows inverse of pack_audio_latents");
+  }
+}
+
+void test_interleaved_to_planar() {
+  const std::vector<float> interleaved = {1.0f, -1.0f, 2.0f, -2.0f, 3.0f, -3.0f};
+  const std::vector<float> planar = stereo_interleaved_to_planar(interleaved);
+  const std::vector<float> want = {1.0f, 2.0f, 3.0f, -1.0f, -2.0f, -3.0f};
+  require(planar == want, "interleaved stereo PCM converts to planar channels");
 }
 
 }
@@ -159,5 +201,7 @@ int main() {
   test_streaming_video_decoder();
   test_streaming_audio_decoder();
   test_causal_audio_encoder();
+  test_audio_row_layout_roundtrip();
+  test_interleaved_to_planar();
   return 0;
 }

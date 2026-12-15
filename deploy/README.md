@@ -215,14 +215,18 @@ HTTP 调用（multipart）：
 ```bat
 curl -X POST http://127.0.0.1:8080/v1/videos ^
   -F "input_reference=@ref.png" -F "prompt=a young man smiling and talking" ^
-  -F "realita-task=ref2va" -F "realita-steps=4" ^
-  -F "realita-segments=[{\"prompt\":\"a young man smiling and talking\",\"num_chunks\":1}]" ^
-  -F "audio=@voice.wav" ^
-  -F "size=960x544" -F "frames=22" -F "seed=42"
+  -F "realita-task=refa2v" -F "realita-steps=4" ^
+  -F "audio=@drive.wav" -F "size=960x544" -F "seed=42"
 ```
 
 `realita-segments` 为分段 JSON 数组（每段 `{"prompt":"...","num_chunks":N}`，首段从 chunk 0 开始），
-`audio` 为参考/驱动音频（RefA2V / RefA2VA 必填，Ref2VA 可选）。WebUI 的「数字人」页已封装以上字段。
+`audio` 为驱动/参考音频（RefA2V / RefA2VA 必填，Ref2VA 不需要音频）：
+
+- **Ref2VA**：参考图 + 提示词/分段提示词，同时生成视频和声音；台词可写在分段里，如 `<d>[Chinese] 大家好，欢迎来到直播间。</d>`。
+- **RefA2V**：参考图 + 驱动音频，口型跟随输入录音；省略 `frames` 时输出时长自动匹配音频（WebUI 上传驱动音频后也会自动填帧数）。
+- **RefA2VA**：参考图 + 参考音频（只提供音色）+ 分段里的新台词文本，同时生成视频和声音。
+
+参考图会按上游 `match` 策略做**等比缩放 + 黑边**（只缩小，不拉伸）；推荐使用 768p（`1344x768`），544p 适合快速预览。WebUI 的「数字人」页已封装以上字段。
 
 ---
 

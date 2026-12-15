@@ -13,6 +13,7 @@ inline constexpr int k_modalities = 3;
 inline constexpr int k_fps = 24;
 inline constexpr int k_frames_per_chunk = 17;
 inline constexpr int k_latents_per_chunk = 5;
+inline constexpr int k_tail_frames = 5;
 inline constexpr int k_audio_latents_per_sec = 40;
 inline constexpr int k_audio_channels = 2;
 inline constexpr int k_video_latent_channels = 24;

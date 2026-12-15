@@ -421,6 +421,7 @@ add_library(tela_realita STATIC
   src/models/realita/dit_streaming.cpp
   src/models/realita/dit_quantize.cpp
   src/models/realita/options.cpp
+  src/models/realita/reference_image.cpp
   src/models/realita/pipeline.cpp
   src/models/realita/kernels/rope_kv.cu
 )
@@ -692,6 +693,7 @@ if(TELA_TESTS)
   tela_add_test(cpu realita_streaming_plan tests/cpu/realita_streaming_plan.cpp tela_realita)
   tela_add_test(cpu realita_streaming_vae tests/cpu/realita_streaming_vae.cpp tela_realita)
   tela_add_test(cpu realita_options_and_probe tests/cpu/realita_options_and_probe.cpp tela_realita tela_engine)
+  tela_add_test(cpu realita_reference_image tests/cpu/realita_reference_image.cpp tela_realita)
 
   tela_add_test(l0 basis_head tests/l0/basis_head.cu tela_h3_dit)
   tela_add_test(l0 seedvr2_ops tests/l0/seedvr2_ops.cpp tela_seedvr2)

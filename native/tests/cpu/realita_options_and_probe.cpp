@@ -145,8 +145,8 @@ void test_probe_and_registry() {
     if (std::string_view(fams[i].name) == "realita") realita_idx = i;
     if (std::string_view(fams[i].name) == "h3") h3_idx = i;
   }
-  require(realita_idx >= 0 && h3_idx >= 0 && realita_idx < h3_idx,
-          "realita family registered before h3");
+  require(realita_idx >= 0 && h3_idx >= 0 && h3_idx < realita_idx,
+          "h3 registered first so plain checkpoints keep their fallback family");
 
   const fs::path tmp = fs::temp_directory_path() / "tela_realita_probe_test";
   std::error_code ec;

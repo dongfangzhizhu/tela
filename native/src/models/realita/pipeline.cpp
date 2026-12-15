@@ -13,6 +13,7 @@
 #include "models/realita/dit_streaming.h"
 #include "models/realita/kv_cache.h"
 #include "models/realita/options.h"
+#include "models/realita/reference_image.h"
 #include "models/realita/scheduler.h"
 #include "models/realita/streaming_plan.h"
 #include "models/realita/streaming_vae.h"
@@ -84,35 +85,16 @@ std::vector<float> sample_gaussian(std::size_t count, std::mt19937_64& rng) {
   return out;
 }
 
-std::vector<std::uint8_t> resize_rgb_bilinear(const std::uint8_t* src, int src_h, int src_w, int dst_h, int dst_w) {
-  std::vector<std::uint8_t> out(std::size_t(dst_h) * dst_w * 3);
-  if (src_h == dst_h && src_w == dst_w) {
-    std::copy_n(src, out.size(), out.data());
-    return out;
+int audio_target_frames(int num_samples, int sample_rate) {
+  if (num_samples <= 0 || sample_rate <= 0) {
+    throw std::runtime_error("realita: driving audio must contain samples");
   }
-  const float scale_y = float(src_h) / float(dst_h);
-  const float scale_x = float(src_w) / float(dst_w);
-  for (int y = 0; y < dst_h; ++y) {
-    const float fy = std::clamp((float(y) + 0.5f) * scale_y - 0.5f, 0.0f, float(src_h - 1));
-    const int y0 = static_cast<int>(std::floor(fy));
-    const int y1 = std::min(y0 + 1, src_h - 1);
-    const float wy = fy - float(y0);
-    for (int x = 0; x < dst_w; ++x) {
-      const float fx = std::clamp((float(x) + 0.5f) * scale_x - 0.5f, 0.0f, float(src_w - 1));
-      const int x0 = static_cast<int>(std::floor(fx));
-      const int x1 = std::min(x0 + 1, src_w - 1);
-      const float wx = fx - float(x0);
-      for (int c = 0; c < 3; ++c) {
-        const float v00 = float(src[(std::size_t(y0) * src_w + x0) * 3 + c]);
-        const float v01 = float(src[(std::size_t(y0) * src_w + x1) * 3 + c]);
-        const float v10 = float(src[(std::size_t(y1) * src_w + x0) * 3 + c]);
-        const float v11 = float(src[(std::size_t(y1) * src_w + x1) * 3 + c]);
-        const float v = (v00 * (1.0f - wx) + v01 * wx) * (1.0f - wy) + (v10 * (1.0f - wx) + v11 * wx) * wy;
-        out[(std::size_t(y) * dst_w + x) * 3 + c] = static_cast<std::uint8_t>(std::lround(std::clamp(v, 0.0f, 255.0f)));
-      }
-    }
-  }
-  return out;
+  // Upstream data.py layout: round up to 17-frame chunks with a 5-frame tail.
+  const std::int64_t audio_frames =
+      (std::int64_t(num_samples) * k_fps + sample_rate - 1) / sample_rate;
+  const std::int64_t chunks = std::max<std::int64_t>(
+      1, (audio_frames - k_tail_frames + k_frames_per_chunk - 1) / k_frames_per_chunk);
+  return static_cast<int>(chunks * k_frames_per_chunk + k_tail_frames);
 }
 
 class StreamPipeline final : public engine::Pipeline {
@@ -180,24 +162,18 @@ class StreamPipeline final : public engine::Pipeline {
 
     const int width = (in.width > 0) ? in.width : (manifest.width > 0 ? manifest.width : k_default_width);
     const int height = (in.height > 0) ? in.height : (manifest.height > 0 ? manifest.height : k_default_height);
-    const int num_frames =
-        (in.frames > 0) ? in.frames : (manifest.num_frames > 0 ? manifest.num_frames : k_default_frames);
+    const int requested_frames = (in.frames > 0) ? in.frames : (manifest.num_frames > 0 ? manifest.num_frames : 0);
+    int num_frames = requested_frames > 0 ? requested_frames : k_default_frames;
     if ((width % 32) != 0 || (height % 32) != 0) {
       throw parse::ValidationError("realita: width and height must be multiples of 32");
     }
-    const int num_latent_frames = video_latent_num_frames(num_frames);
-    const int num_audio_latents = audio_latent_num_frames(num_frames);
-    const int lh = height / 16;
-    const int lw = width / 16;
 
-    const std::vector<std::uint8_t> ref_rgb = resize_rgb_bilinear(ref_media.rgb, ref_media.height, ref_media.width,
-                                                                  height, width);
+    // Reference layout: upstream "match" (shrink-only, 32-aligned, black padding).
+    const PreparedReferenceImage ref =
+        prepare_reference_image(ref_media.rgb, ref_media.width, ref_media.height, width, height);
+    const int ref_lh = ref.height / 16;
+    const int ref_lw = ref.width / 16;
 
-    const auto t_enc0 = std::chrono::steady_clock::now();
-    engine::emit_progress(fn, ctx, TELA_STAGE_ENCODE_START, 0, 1, 0, 0, width, height, num_frames);
-
-    std::vector<std::vector<__nv_bfloat16>> text_embeds;
-    std::vector<std::vector<int>> text_tags;
     engine::Pcm opt_audio;
     const bool have_in_audio = (in.audio && in.audio_samples > 0) ||
                                (in.audio_ref_count > 0 && in.audio_refs && in.audio_refs[0].pcm);
@@ -222,6 +198,53 @@ class StreamPipeline final : public engine::Pipeline {
       ref_audio_rate = opt_audio.rate;
     }
     const bool has_ref_audio = (manifest.task == TaskKind::refa2va) && ref_audio_pcm && ref_audio_samples > 0;
+
+    audio_vae::Wave reference_audio_wave;
+    audio_vae::Wave driving_wave;
+    if (has_ref_audio) {
+      reference_audio_wave =
+          audio_vae::resample(ref_audio_pcm, ref_audio_samples, ref_audio_channels > 0 ? ref_audio_channels : 2,
+                              ref_audio_rate > 0 ? ref_audio_rate : audio_vae::k_sample_rate);
+    }
+    if (manifest.task == TaskKind::refa2v) {
+      if (!ref_audio_pcm || ref_audio_samples <= 0) {
+        throw parse::ValidationError("realita: RefA2V task requires driving audio input");
+      }
+      driving_wave =
+          audio_vae::resample(ref_audio_pcm, ref_audio_samples, ref_audio_channels > 0 ? ref_audio_channels : 2,
+                              ref_audio_rate > 0 ? ref_audio_rate : audio_vae::k_sample_rate);
+      // RefA2V layout: upstream caps by driving audio; no explicit frames follows audio.
+      const int audio_frames = audio_target_frames(driving_wave.count, audio_vae::k_sample_rate);
+      num_frames = requested_frames > 0 ? std::min(requested_frames, audio_frames) : audio_frames;
+    }
+
+    const int num_latent_frames = video_latent_num_frames(num_frames);
+    const int num_audio_latents = audio_latent_num_frames(num_frames);
+    const int lh = height / 16;
+    const int lw = width / 16;
+    if (manifest.task == TaskKind::refa2v) {
+      // Driving audio layout: truncate/pad to num_audio_latents * hop_length samples.
+      const int target_samples = num_audio_latents * audio_vae::k_step_samples;
+      if (driving_wave.count != target_samples) {
+        // Stereo layout is planar [stream][time]: rebuild instead of in-place resize.
+        const int original_count = driving_wave.count;
+        const int keep = std::min(original_count, target_samples);
+        std::vector<float> normalized(std::size_t(audio_vae::k_streams) * target_samples, 0.0f);
+        for (int s = 0; s < audio_vae::k_streams; ++s) {
+          std::copy_n(driving_wave.samples.data() + std::size_t(s) * original_count, keep,
+                      normalized.data() + std::size_t(s) * target_samples);
+        }
+        driving_wave.count = target_samples;
+        driving_wave.samples = std::move(normalized);
+      }
+    }
+    const std::vector<std::uint8_t>& ref_rgb = ref.rgb;
+
+    const auto t_enc0 = std::chrono::steady_clock::now();
+    engine::emit_progress(fn, ctx, TELA_STAGE_ENCODE_START, 0, 1, 0, 0, width, height, num_frames);
+
+    std::vector<std::vector<__nv_bfloat16>> text_embeds;
+    std::vector<std::vector<int>> text_tags;
     {
       text_encoder::OpenOptions te_opts;
       te_opts.precision = text_encoder::WeightPrecision::bf16;
@@ -230,8 +253,8 @@ class StreamPipeline final : public engine::Pipeline {
       const text_encoder::Tokenizer& tok = text_encoder::tokenizer(*enc);
       const text_encoder::Config& tcfg = text_encoder::config(*enc);
 
-      const int gh = (height / tcfg.patch_size) / tcfg.spatial_merge;
-      const int gw = (width / tcfg.patch_size) / tcfg.spatial_merge;
+      const int gh = (ref.height / tcfg.patch_size) / tcfg.spatial_merge;
+      const int gw = (ref.width / tcfg.patch_size) / tcfg.spatial_merge;
       const int vision_tokens = std::max(1, gh * gw);
 
       std::vector<std::int32_t> global_ids;
@@ -253,7 +276,7 @@ class StreamPipeline final : public engine::Pipeline {
       if (has_ref_audio) emit_text("<Audio 1>: ");
       emit_text(manifest.global_prompt);
 
-      text_encoder::Picture pic{ref_rgb.data(), height, width, {}, 1};
+      text_encoder::Picture pic{ref_rgb.data(), ref.height, ref.width, {}, 1};
       text_encoder::Grid grid{gh * tcfg.spatial_merge, gw * tcfg.spatial_merge};
       std::pair<int, int> span{vis_begin + 1, vis_end - 1};
       const int g_rows = static_cast<int>(global_ids.size());
@@ -301,51 +324,37 @@ class StreamPipeline final : public engine::Pipeline {
     std::vector<float> ref_video_rows;
     {
       auto vae_enc = vae::Encoder::load(vae_path_);
-      const std::size_t sc_bytes = vae_enc->scratch_bytes(1, height, width);
+      const std::size_t sc_bytes = vae_enc->scratch_bytes(1, ref.height, ref.width);
       Arena sc;
       sc.resize(sc_bytes);
       const std::vector<float> ref_lat =
-          vae_enc->encode(ref_rgb.data(), 1, height, width, sc.at(0), sc.capacity(), stream);
-      patchify_video_latent(ref_lat, 1, lh, lw, ref_video_rows);
+          vae_enc->encode(ref_rgb.data(), 1, ref.height, ref.width, sc.at(0), sc.capacity(), stream);
+      patchify_video_latent(ref_lat, 1, ref_lh, ref_lw, ref_video_rows);
     }
 
     std::vector<float> ref_audio_rows;
     int num_ref_audio_latents = 0;
     std::unique_ptr<audio_vae::HostModel> audio_enc_model;
     std::unique_ptr<CausalAudioEncoder> causal_audio_enc;
-    std::vector<float> driving_pcm;
 
     if (has_ref_audio || manifest.task == TaskKind::refa2v) {
       audio_enc_model = audio_vae::HostModel::load(audio_vae_path_);
     }
     if (has_ref_audio) {
-      const audio_vae::Wave wave = audio_vae::resample(ref_audio_pcm, ref_audio_samples,
-                                                       ref_audio_channels > 0 ? ref_audio_channels : 2,
-                                                       ref_audio_rate > 0 ? ref_audio_rate : audio_vae::k_sample_rate);
-      const audio_vae::Crop crop = audio_vae::reference_crop(wave.count);
+      const audio_vae::Crop crop = audio_vae::reference_crop(reference_audio_wave.count);
       if (crop.steps > 0) {
         Arena sc;
         sc.resize(audio_vae::scratch_bytes(*audio_enc_model, crop.steps));
-        const std::vector<float> lat = audio_vae::encode(*audio_enc_model, wave, crop, sc.at(0), stream);
+        const std::vector<float> lat = audio_vae::encode(*audio_enc_model, reference_audio_wave, crop, sc.at(0), stream);
         num_ref_audio_latents = crop.steps;
         ref_audio_rows.resize(lat.size());
         pack_audio_latents(lat, num_ref_audio_latents, k_audio_latent_channels, ref_audio_rows);
       }
     }
     if (manifest.task == TaskKind::refa2v) {
-      const bool from_in = in.audio && in.audio_samples > 0;
-      const float* drive_pcm = from_in ? in.audio : (use_opt_audio ? opt_audio.samples.data() : nullptr);
-      const int drive_samples = from_in ? in.audio_samples : (use_opt_audio ? opt_audio.count : 0);
-      const int drive_channels = from_in ? (in.audio_channels > 0 ? in.audio_channels : 2) : 2;
-      const int drive_rate = from_in ? (in.audio_rate > 0 ? in.audio_rate : audio_vae::k_sample_rate)
-                                     : (use_opt_audio && opt_audio.rate > 0 ? opt_audio.rate : audio_vae::k_sample_rate);
-      if (!drive_pcm || drive_samples <= 0) {
-        throw parse::ValidationError("realita: RefA2V task requires driving audio input");
-      }
-      const audio_vae::Wave wave = audio_vae::resample(drive_pcm, drive_samples, drive_channels, drive_rate);
-      driving_pcm = wave.samples;
       causal_audio_enc = std::make_unique<CausalAudioEncoder>(
-          driving_pcm, wave.count, audio_vae::k_sample_rate, audio_vae::k_step_samples, k_audio_latent_channels,
+          driving_wave.samples, driving_wave.count, audio_vae::k_sample_rate, audio_vae::k_step_samples,
+          k_audio_latent_channels,
           [&](std::span<const float> win_pcm, int win_samples) -> std::vector<float> {
             audio_vae::Wave sub{win_samples, std::vector<float>(win_pcm.begin(), win_pcm.end())};
             audio_vae::Crop crop{0, win_samples / audio_vae::k_step_samples};
@@ -359,7 +368,7 @@ class StreamPipeline final : public engine::Pipeline {
     const auto t_sample0 = std::chrono::steady_clock::now();
     StreamingPlanInput pin;
     pin.text_token_tags = text_tags;
-    pin.references = {{lh, lw, 1}};
+    pin.references = {{ref_lh, ref_lw, 1}};
     pin.num_reference_audio_latents = num_ref_audio_latents;
     pin.num_latent_frames = num_latent_frames;
     pin.latent_height = lh;
@@ -514,7 +523,9 @@ class StreamPipeline final : public engine::Pipeline {
           [&](std::span<const float> lat_2ct, int steps) -> std::vector<float> {
             Arena sc;
             sc.resize(audio_vae::decode_scratch_bytes(*aud_dec_model, steps));
-            return audio_vae::decode(*aud_dec_model, lat_2ct.data(), steps, sc.at(0), stream);
+            // Decode layout: audio_vae::decode is interleaved [t*2+ch] -> planar [ch][t].
+            return stereo_interleaved_to_planar(
+                audio_vae::decode(*aud_dec_model, lat_2ct.data(), steps, sc.at(0), stream));
           });
       std::vector<float> left_pcm;
       std::vector<float> right_pcm;
@@ -531,6 +542,9 @@ class StreamPipeline final : public engine::Pipeline {
         result.audio[i * 2 + 0] = left_pcm[i];
         result.audio[i * 2 + 1] = right_pcm[i];
       }
+      const std::size_t target_samples =
+          static_cast<std::size_t>(std::llround(double(num_frames) * double(audio_vae::k_sample_rate) / double(k_fps)));
+      result.audio.resize(target_samples * 2, 0.0f);
     }
 
     result.encode_ms = encode_ms;

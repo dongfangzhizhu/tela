@@ -100,11 +100,12 @@ void unpack_audio_rows(std::span<const float> rows, int num_audio_latents, int c
   if (rows.size() != expected || latent_out.size() != expected) {
     throw std::runtime_error("realita: mismatched buffer sizes in unpack_audio_rows");
   }
+  // Audio layout: rows are [stream][time][channel], VAE is [channel][stream][time].
   for (int s = 0; s < k_audio_channels; ++s) {
     for (int t = 0; t < num_audio_latents; ++t) {
       const float* src = rows.data() + (std::size_t(s) * num_audio_latents + t) * channels;
       for (int c = 0; c < channels; ++c) {
-        latent_out[(std::size_t(s) * channels + c) * num_audio_latents + t] = src[c];
+        latent_out[(std::size_t(c) * k_audio_channels + s) * num_audio_latents + t] = src[c];
       }
     }
   }
@@ -118,14 +119,28 @@ void pack_audio_latents(std::span<const float> latent, int num_audio_latents, in
   if (latent.size() != expected || rows_out.size() != expected) {
     throw std::runtime_error("realita: mismatched buffer sizes in pack_audio_latents");
   }
+  // Audio layout: audio_vae::encode returns [channel][stream][time].
   for (int s = 0; s < k_audio_channels; ++s) {
     for (int t = 0; t < num_audio_latents; ++t) {
       float* dst = rows_out.data() + (std::size_t(s) * num_audio_latents + t) * channels;
       for (int c = 0; c < channels; ++c) {
-        dst[c] = latent[(std::size_t(s) * channels + c) * num_audio_latents + t];
+        dst[c] = latent[(std::size_t(c) * k_audio_channels + s) * num_audio_latents + t];
       }
     }
   }
+}
+
+std::vector<float> stereo_interleaved_to_planar(std::span<const float> interleaved) {
+  if ((interleaved.size() % std::size_t(k_audio_channels)) != 0) {
+    throw std::runtime_error("realita: stereo PCM must contain complete frame pairs");
+  }
+  const std::size_t frames = interleaved.size() / std::size_t(k_audio_channels);
+  std::vector<float> planar(interleaved.size());
+  for (std::size_t i = 0; i < frames; ++i) {
+    planar[i] = interleaved[i * std::size_t(k_audio_channels)];
+    planar[frames + i] = interleaved[i * std::size_t(k_audio_channels) + 1];
+  }
+  return planar;
 }
 
 StreamingVideoDecoder::StreamingVideoDecoder(int num_latent_frames, int latent_height, int latent_width, int num_frames,

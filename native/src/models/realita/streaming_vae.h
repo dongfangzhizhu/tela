@@ -40,6 +40,9 @@ void unpack_audio_rows(std::span<const float> rows, int num_audio_latents, int c
 
 void pack_audio_latents(std::span<const float> latent, int num_audio_latents, int channels, std::span<float> rows_out);
 
+// PCM layout: interleaved [t*2+ch] -> planar [ch*frames+t] for StreamingAudioDecoder.
+std::vector<float> stereo_interleaved_to_planar(std::span<const float> interleaved);
+
 class StreamingVideoDecoder {
  public:
   using ClipDecodeFn = std::function<std::vector<float>(std::span<const float> latent_7f, int latent_h, int latent_w)>;
