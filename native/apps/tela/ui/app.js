@@ -39,7 +39,7 @@
     "prompt", "negative", "seed", "steps", "cfg", "megapixels", "width", "height",
     "frames", "seconds", "crf", "keyframeUntil", "pins", "refCache",
     "windowFrames", "windowOverlap", "audio", "pixFmt", "remake",
-    "windowRope", "windowBlend", "outputFormat", "responseFormat", "sampler", "options", "model",
+    "windowRope", "windowBlend", "outputFormat", "responseFormat", "sampler", "options",
     "realitaTask", "realitaSteps", "realitaVideoShift", "realitaAudioShift",
     "realitaSinkChunks", "realitaLatestChunks", "realitaAudioChunks", "realitaMaxRopeOffset"
   ];
