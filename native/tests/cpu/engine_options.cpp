@@ -673,6 +673,50 @@ int main(int argc, char** argv) {
                 loaded.attention.reuse_blocks == plan_defaults.reuse_blocks,
             "preset leaves the pack and plan settings at their defaults");
     require(base.attention.variant == plan::Variant::dense, "without the preset attention is dense");
+    {
+      const std::string ckpt_pair = "checkpoint=" + preset_checkpoint;
+      const std::vector<std::string_view> eq_args = {ckpt_pair};
+      const engine::Options eng_eq = engine::parse_with_auto_preset(eq_args, {}, true, preset);
+      const model::Options m_eq = model::parse(eng_eq);
+      require(eng_eq.is_auto_preset && engine::preset_label(eng_eq) == "default.txt (auto)" &&
+                  eng_eq.checkpoint == preset_checkpoint && eng_eq.loras.size() == 1 &&
+                  eng_eq.loras[0].path == "pika_h3_flex_ref2va_v1_bf16.safetensors" &&
+                  (m_eq.pack.knots == std::vector<float>{1.0f, 0.972973f, 0.923077f, 0.8f, 0.571429f, 0.333333f, 0.0f}) &&
+                  m_eq.attention.variant == plan::Variant::spark && m_eq.loras.size() == 1 && m_eq.is_auto_preset,
+              "explicit default checkpoint keeps default preset LoRA/knots/Spark stack");
+
+      std::string lower_ckpt = preset_checkpoint;
+      for (char& c : lower_ckpt) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+      const std::string lower_pair = "checkpoint=" + lower_ckpt;
+      const std::vector<std::string_view> lower_args = {lower_pair};
+      const engine::Options eng_lower = engine::parse_with_auto_preset(lower_args, {}, true, preset);
+      require(eng_lower.is_auto_preset && eng_lower.loras.size() == 1,
+              "explicit default checkpoint matches preset checkpoint case-insensitively");
+
+      const std::vector<std::string_view> other_args = {"checkpoint=other_model.safetensors"};
+      const engine::Options eng_other = engine::parse_with_auto_preset(other_args, {}, true, preset);
+      require(eng_other.preset.empty() && !eng_other.is_auto_preset && eng_other.loras.empty(),
+              "a different explicit checkpoint still skips auto-preset");
+
+      for (const char* ov : {"lora=none", "steps=6", "knots=1,0", "sampler=euler", "cfg=1"}) {
+        const std::vector<std::string_view> o_args = {ckpt_pair, ov};
+        const engine::Options eng_o = engine::parse_with_auto_preset(o_args, {}, true, preset);
+        const bool has_preset_lora =
+            std::any_of(eng_o.loras.begin(), eng_o.loras.end(),
+                        [](const lora::File& f) { return f.path.filename() == "pika_h3_flex_ref2va_v1_bf16.safetensors"; });
+        require(eng_o.preset.empty() && !eng_o.is_auto_preset && !has_preset_lora,
+                std::string("explicit ") + ov + " with the default checkpoint skips auto-preset");
+      }
+
+      {
+        const std::vector<std::string_view> add_args = {ckpt_pair, "lora=style.safetensors:1"};
+        const engine::Options eng_add = engine::parse_with_auto_preset(add_args, {}, true, preset);
+        require(eng_add.is_auto_preset && eng_add.loras.size() == 2 &&
+                    eng_add.loras[0].path == "pika_h3_flex_ref2va_v1_bf16.safetensors" &&
+                    eng_add.loras[1].path == "style.safetensors" && eng_add.auto_preset_lora_count == 1,
+                "an extra LoRA with the default checkpoint keeps the preset stack and appends to it");
+      }
+    }
     require(base.pack.guide_megapixels == 0.23 && !base.pack.sheet_megapixels, "default guide and sheet megapixels");
     require(base.text_encoder == "qwen3vl_32b_minimax_h3_int8_convrot.safetensors" &&
                 base.video_vae == "minimax_h3_video_vae_fp16.safetensors" &&
