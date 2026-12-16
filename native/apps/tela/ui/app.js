@@ -902,6 +902,9 @@
       select.appendChild(option);
     }
     if (previous) select.value = previous;
+    if (!select.value && S.config && S.config.model && S.models.some((m) => m.id === S.config.model)) {
+      select.value = S.config.model;
+    }
     renderModelHint();
     renderFramesHint();
   }
@@ -1116,7 +1119,7 @@
   }
 
   function storageKey() {
-    return "tela.form." + S.mode;
+    return "tela.form.v2." + S.mode;
   }
 
   function saveForm() {
@@ -1125,7 +1128,7 @@
     data.size = $("sizePreset").value;
     if (MODES[S.mode].realita) data.segments = JSON.stringify(S.segments);
     localStorage.setItem(storageKey(), JSON.stringify(data));
-    localStorage.setItem("tela.codec", JSON.stringify({ on: $("codecOn").checked, drop: $("codecDrop").value, vlm: $("codecVlm").checked }));
+    localStorage.setItem("tela.codec.v2", JSON.stringify({ on: $("codecOn").checked, drop: $("codecDrop").value, vlm: $("codecVlm").checked }));
   }
 
   function loadForm() {
@@ -1160,8 +1163,8 @@
 
   function loadCodecPrefs() {
     let prefs = null;
-    try { prefs = JSON.parse(localStorage.getItem("tela.codec") || "null"); } catch (err) { prefs = null; }
-    $("codecOn").checked = prefs ? !!prefs.on : true;
+    try { prefs = JSON.parse(localStorage.getItem("tela.codec.v2") || "null"); } catch (err) { prefs = null; }
+    $("codecOn").checked = prefs ? !!prefs.on : false;
     $("codecDrop").value = prefs && prefs.drop ? prefs.drop : "0.70";
     $("codecVlm").checked = prefs ? !!prefs.vlm : true;
   }

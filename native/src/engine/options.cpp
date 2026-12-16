@@ -557,6 +557,28 @@ std::filesystem::path resolve_default_preset_file(const std::filesystem::path& d
                                                               : find_default_preset(default_preset);
 }
 
+std::filesystem::path find_sibling_preset_for_checkpoint(const std::filesystem::path& default_preset_file,
+                                                         const std::filesystem::path& checkpoint) {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  const fs::path dir = default_preset_file.parent_path();
+  if (dir.empty() || !fs::is_directory(dir, ec) || ec) return {};
+  std::vector<fs::path> candidates;
+  for (const auto& entry : fs::directory_iterator(dir, ec)) {
+    if (ec) break;
+    std::error_code f_ec;
+    if (!fs::is_regular_file(entry.path(), f_ec) || f_ec) continue;
+    if (ascii_lower(entry.path().extension().string()) != ".txt") continue;
+    const fs::path canon = fs::weakly_canonical(entry.path(), f_ec);
+    if (!f_ec && canon == default_preset_file) continue;
+    candidates.push_back(canon.empty() ? entry.path() : canon);
+  }
+  std::sort(candidates.begin(), candidates.end());
+  for (const fs::path& candidate : candidates)
+    if (same_checkpoint(checkpoint, preset_checkpoint(candidate))) return candidate;
+  return {};
+}
+
 }
 
 Options parse_with_auto_preset(std::span<const std::string_view> pairs, Options base, bool allow_auto_preset,
@@ -596,13 +618,13 @@ Options parse_with_auto_preset(std::span<const std::string_view> pairs, Options 
     const bool preset_exists = !preset_file.empty() && std::filesystem::is_regular_file(preset_file, ec);
     if (!has_any_checkpoint) {
       if (preset_exists) auto_preset = preset_file;
-    } else if (preset_exists && has_explicit_checkpoint && !overrides_stack &&
-               same_checkpoint(explicit_checkpoint, preset_checkpoint(preset_file))) {
-      // Naming the default preset's checkpoint explicitly keeps the rest of the default stack
-      // (distilled LoRA + step schedule + Spark); skipping its checkpoint line avoids clearing
-      // the preset schedule when the explicit path resolves differently from the bare filename.
-      auto_preset = preset_file;
-      skip_preset_checkpoint = true;
+    } else if (preset_exists && has_explicit_checkpoint && !overrides_stack) {
+      if (same_checkpoint(explicit_checkpoint, preset_checkpoint(preset_file)))
+        auto_preset = preset_file;
+      else
+        auto_preset = find_sibling_preset_for_checkpoint(preset_file, explicit_checkpoint);
+      // Skipping the preset checkpoint line keeps the explicit path and its schedule layout.
+      skip_preset_checkpoint = !auto_preset.empty();
     }
   }
 

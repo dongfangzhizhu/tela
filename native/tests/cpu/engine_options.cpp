@@ -2264,7 +2264,8 @@ int main(int argc, char** argv) {
           const fs::path pika_link = loras_dir / "pika_alias.safetensors";
           const fs::path style_file = loras_dir / "style.safetensors";
           const fs::path def_preset = scratch / "default.txt";
-          const fs::path custom_preset = scratch / "custom_preset.txt";
+          const fs::path custom_preset = scratch / "custom_dir" / "custom_preset.txt";
+          fs::create_directories(custom_preset.parent_path());
           std::ofstream(pika_file) << "stub";
           std::ofstream(style_file) << "stub";
           std::ofstream(def_preset)
@@ -2339,6 +2340,66 @@ int main(int argc, char** argv) {
             require(eng_c.preset.empty() && !eng_c.is_auto_preset && engine::preset_label(eng_c).empty() &&
                         m_c.preset.empty() && !m_c.is_auto_preset,
                     "explicit --checkpoint skips auto-preset and leaves preset empty");
+
+            {
+              const fs::path sib_dir = scratch / "sibling_presets";
+              fs::create_directories(sib_dir);
+              const fs::path sib_default = sib_dir / "default.txt";
+              const fs::path sib_alt = sib_dir / "convrot.txt";
+              std::ofstream(sib_default)
+                  << "checkpoint=main.safetensors\n"
+                  << "lora=pika_h3_flex_ref2va_v1_bf16.safetensors:1\n"
+                  << "knots=1.0,0.972973,0.923077,0.8,0.571429,0.333333,0.0\n"
+                  << "spark=on\n";
+              std::ofstream(sib_alt)
+                  << "checkpoint=alt.safetensors\n"
+                  << "lora=style.safetensors:0.5\n"
+                  << "knots=1.0,0.5,0.25,0.0\n";
+              const std::vector<std::string_view> alt_args = {"checkpoint=alt.safetensors"};
+              const engine::Options eng_alt = engine::parse_with_auto_preset(alt_args, {}, true, sib_default);
+              const model::Options m_alt = model::parse(eng_alt);
+              require(eng_alt.is_auto_preset && engine::preset_label(eng_alt) == "convrot.txt (auto)" &&
+                          eng_alt.checkpoint == "alt.safetensors" && eng_alt.loras.size() == 1 &&
+                          eng_alt.loras[0].path == "style.safetensors" && eng_alt.loras[0].strength == 0.5f &&
+                          (m_alt.pack.knots == std::vector<float>{1.0f, 0.5f, 0.25f, 0.0f}) &&
+                          m_alt.attention.variant == plan::Variant::dense,
+                      "explicit checkpoint matching a sibling preset keeps that preset's stack");
+
+              const std::vector<std::string_view> alt_upper_args = {"checkpoint=ALT.SAFETENSORS"};
+              const engine::Options eng_alt_upper = engine::parse_with_auto_preset(alt_upper_args, {}, true, sib_default);
+              require(eng_alt_upper.is_auto_preset && eng_alt_upper.loras.size() == 1,
+                      "sibling preset checkpoint match is case-insensitive");
+
+              const std::vector<std::string_view> alt_extra_args = {"checkpoint=alt.safetensors",
+                                                                    "lora=pika_h3_flex_ref2va_v1_bf16.safetensors:1"};
+              const engine::Options eng_alt_extra = engine::parse_with_auto_preset(alt_extra_args, {}, true, sib_default);
+              require(eng_alt_extra.is_auto_preset && eng_alt_extra.loras.size() == 2 &&
+                          eng_alt_extra.loras[0].path == "style.safetensors" &&
+                          eng_alt_extra.loras[1].path == "pika_h3_flex_ref2va_v1_bf16.safetensors" &&
+                          eng_alt_extra.auto_preset_lora_count == 1,
+                      "extra LoRA with a sibling-preset checkpoint appends to the sibling stack");
+
+              for (const char* ov : {"lora=none", "steps=10", "knots=1,0", "sampler=euler", "cfg=1"}) {
+                const std::vector<std::string_view> o_args = {"checkpoint=alt.safetensors", ov};
+                const engine::Options eng_o = engine::parse_with_auto_preset(o_args, {}, true, sib_default);
+                require(eng_o.preset.empty() && !eng_o.is_auto_preset && eng_o.loras.empty(),
+                        std::string("explicit ") + ov + " with a sibling-preset checkpoint skips the sibling preset");
+              }
+
+              const std::vector<std::string_view> none_args = {"checkpoint=missing.safetensors"};
+              const engine::Options eng_none = engine::parse_with_auto_preset(none_args, {}, true, sib_default);
+              require(eng_none.preset.empty() && !eng_none.is_auto_preset && eng_none.loras.empty(),
+                      "checkpoint without a matching sibling preset leaves the preset empty");
+
+              const std::string explicit_default = "preset=" + sib_default.string();
+              const std::vector<std::string_view> explicit_args = {explicit_default, "checkpoint=alt.safetensors"};
+              const engine::Options eng_explicit = engine::parse_with_auto_preset(explicit_args, {}, true, sib_default);
+              require(!eng_explicit.is_auto_preset &&
+                          engine::preset_label(eng_explicit) == "default.txt" &&
+                          eng_explicit.loras.size() == 1 &&
+                          eng_explicit.loras[0].path == "pika_h3_flex_ref2va_v1_bf16.safetensors",
+                      "explicit --preset keeps winning over sibling auto-selection");
+            }
           }
 
           {
