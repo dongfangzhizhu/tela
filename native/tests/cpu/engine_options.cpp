@@ -2734,7 +2734,7 @@ int main(int argc, char** argv) {
                         m_lower.attention.variant == plan::Variant::spark,
                     "explicit default checkpoint matches the preset checkpoint case-insensitively");
 
-            for (const char* ov : {"lora=none", "steps=6", "knots=1,0", "sampler=euler", "cfg=1"}) {
+            for (const char* ov : {"lora=none", "steps=6", "knots=1,0", "sampler=euler", "cfg=1", "shift=2"}) {
               const std::vector<std::string_view> o_args = {ckpt_arg, ov};
               const engine::Options eng_o = engine::parse_with_auto_preset(o_args, {}, true, def_preset);
               const bool has_preset_lora =
@@ -2767,6 +2767,16 @@ int main(int argc, char** argv) {
               require(eng_next.is_auto_preset && eng_next.loras.size() == 1 && eng_next.auto_preset_lora_count == 1 &&
                           preset_events == 1,
                       "re-setting options on an engine that already carries the auto preset does not re-apply it");
+
+              const std::vector<std::string_view> reset_args = {"reset", ckpt_arg};
+              const engine::Options eng_reset = engine::parse_with_auto_preset(reset_args, eng_first, true, def_preset);
+              const model::Options m_reset = model::parse(eng_reset);
+              require(eng_reset.is_auto_preset && engine::preset_label(eng_reset) == "default.txt (auto)" &&
+                          eng_reset.checkpoint == "Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors" &&
+                          eng_reset.loras.size() == 1 && m_reset.attention.variant == plan::Variant::spark &&
+                          (m_reset.pack.knots ==
+                           std::vector<float>{1.0f, 0.972973f, 0.923077f, 0.8f, 0.571429f, 0.333333f, 0.0f}),
+                      "reset + explicit default checkpoint re-applies the auto preset on an engine that had one");
             }
           }
 
