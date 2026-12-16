@@ -237,13 +237,12 @@ bool same_checkpoint(const std::filesystem::path& a, const std::filesystem::path
   const auto split_name = [](const std::filesystem::path& p) {
     const std::string s = parse::utf8_from_path(p);
     const std::size_t sep = s.find_last_of("/\\");
-    const std::string_view name =
-        sep == std::string::npos ? std::string_view{s} : std::string_view{s}.substr(sep + 1);
-    return std::pair{name, sep != std::string::npos || parse::has_drive_prefix(s)};
+    const std::string_view raw = sep == std::string::npos ? std::string_view{s} : std::string_view{s}.substr(sep + 1);
+    return std::pair{ascii_lower(raw), sep != std::string::npos || parse::has_drive_prefix(s)};
   };
   const auto [name_a, has_dir_a] = split_name(a);
   const auto [name_b, has_dir_b] = split_name(b);
-  if (name_a.empty() || ascii_lower(name_a) != ascii_lower(name_b)) return false;
+  if (name_a.empty() || name_a != name_b) return false;
   if (!has_dir_a || !has_dir_b) return true;
   std::error_code a_ec, b_ec;
   const std::filesystem::path ca = std::filesystem::weakly_canonical(a, a_ec);
