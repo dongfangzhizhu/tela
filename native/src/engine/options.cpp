@@ -251,11 +251,12 @@ bool same_checkpoint(const std::filesystem::path& a, const std::filesystem::path
 }
 
 std::filesystem::path preset_checkpoint(std::span<const std::pair<int, std::string>> lines) {
+  std::filesystem::path checkpoint;
   for (const auto& [line, p] : lines) {
     const auto [k, v, has_eq] = split_pair(p, true);
-    if (k == "checkpoint" && has_eq) return parse::path_from_utf8(v);
+    if (k == "checkpoint" && has_eq) checkpoint = parse::path_from_utf8(v);
   }
-  return {};
+  return checkpoint;
 }
 
 bool overrides_preset_stack(std::string_view key, std::string_view value) noexcept {
@@ -607,7 +608,7 @@ Options parse_with_auto_preset(std::span<const std::string_view> pairs, Options 
       scan_from = i + 1;
     }
   }
-  const bool has_existing_preset = !has_reset && !base.preset.empty();
+  const bool has_existing_session = !has_reset && (!base.preset.empty() || !base.checkpoint.empty());
   bool has_preset = false;
   bool has_explicit_checkpoint = false;
   bool overrides_stack = false;
@@ -630,7 +631,7 @@ Options parse_with_auto_preset(std::span<const std::string_view> pairs, Options 
   std::filesystem::path auto_preset;
   std::vector<std::pair<int, std::string>> auto_preset_lines;
   bool skip_preset_checkpoint = false;
-  if (allow_auto_preset && !has_preset && !has_existing_preset && !has_active_upscaler) {
+  if (allow_auto_preset && !has_preset && !has_existing_session && !has_active_upscaler) {
     const std::filesystem::path preset_file = resolve_default_preset(default_preset);
     std::error_code ec;
     const bool preset_exists = !preset_file.empty() && std::filesystem::is_regular_file(preset_file, ec);

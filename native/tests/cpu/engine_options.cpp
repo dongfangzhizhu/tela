@@ -2778,6 +2778,32 @@ int main(int argc, char** argv) {
                            std::vector<float>{1.0f, 0.972973f, 0.923077f, 0.8f, 0.571429f, 0.333333f, 0.0f}),
                       "reset + explicit default checkpoint re-applies the auto preset on an engine that had one");
             }
+
+            {
+              const std::vector<std::string_view> opt_out_args = {ckpt_arg, "steps=25"};
+              const engine::Options eng_opt_out = engine::parse_with_auto_preset(opt_out_args, {}, true, def_preset);
+              require(!eng_opt_out.is_auto_preset && eng_opt_out.preset.empty(),
+                      "explicit default checkpoint with --steps opts out of the auto preset");
+              const engine::Options eng_follow_up =
+                  engine::parse_with_auto_preset(eq_args, eng_opt_out, true, def_preset);
+              require(!eng_follow_up.is_auto_preset && eng_follow_up.preset.empty() && eng_follow_up.loras.empty() &&
+                          eng_follow_up.steps == 25,
+                      "non-reset follow-up with the default checkpoint keeps an earlier opt-out and its --steps");
+
+              const std::vector<std::string_view> other_args = {"checkpoint=other.safetensors"};
+              const engine::Options eng_other = engine::parse_with_auto_preset(other_args, {}, true, def_preset);
+              require(!eng_other.is_auto_preset && eng_other.preset.empty(), "other checkpoint skips the auto preset");
+              const engine::Options eng_switch =
+                  engine::parse_with_auto_preset(eq_args, eng_other, true, def_preset);
+              const std::size_t auto_events =
+                  std::count_if(eng_switch.history.begin(), eng_switch.history.end(), [](const engine::OptionEvent& ev) {
+                    return ev.kind == engine::OptionEvent::Kind::auto_preset_begin;
+                  });
+              require(!eng_switch.is_auto_preset && eng_switch.preset.empty() && eng_switch.loras.empty() &&
+                          eng_switch.checkpoint == "Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors" &&
+                          auto_events == 0,
+                      "non-reset follow-up switching to the default checkpoint does not half-apply the preset");
+            }
           }
 
           {
