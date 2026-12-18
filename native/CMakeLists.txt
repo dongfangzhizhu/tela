@@ -845,7 +845,6 @@ if(TELA_TESTS)
     h3_preview_tae
     PROPERTIES LABELS "cpu;mt"
   )
->>>>>>> sync/upstream-3fe81c8
 
   tela_add_test(l0 basis_head tests/l0/basis_head.cu tela_h3_dit)
   tela_add_test(l0 seedvr2_ops tests/l0/seedvr2_ops.cpp tela_seedvr2)

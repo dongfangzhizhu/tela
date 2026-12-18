@@ -262,7 +262,6 @@ void apply_cors(const serve_detail::ServerCore& s, httplib::Response& res) {
       "Authorization, Content-Type, X-API-Key, X-Request-Id, X-Tela-Client, OpenAI-Organization, OpenAI-Project, "
       "x-stainless-arch, x-stainless-lang, x-stainless-os, x-stainless-package-version, "
       "x-stainless-retry-count, x-stainless-runtime, x-stainless-runtime-version, x-stainless-timeout");
->>>>>>> sync/upstream-3fe81c8
   res.set_header("Access-Control-Max-Age", "86400");
 }
 
@@ -719,7 +718,6 @@ void preflight_validate_spec(const RenderSpec& spec, const engine::Family* famil
   } else {
     preflight_validate_options(spec.options, family, sp);
   }
->>>>>>> sync/upstream-3fe81c8
 }
 
 void parse_image_multipart(serve_detail::ServerCore& s, const httplib::Request& req, const MediaResolver& resolver,
@@ -1270,14 +1268,12 @@ void serve_detail::ServerCore::register_routes() {
   });
   http.Get(R"(.*)", [this](const httplib::Request& req, httplib::Response& res) {
     dispatch_guarded(*this, req, res, [&] { handle_get_route(*this, req, res); });
->>>>>>> sync/upstream-3fe81c8
   });
   http.Post(R"(.*)", [this](const httplib::Request& req, httplib::Response& res) {
     dispatch_guarded(*this, req, res, [&] { handle_post_route(*this, req, res); });
   });
   http.Delete(R"(.*)", [this](const httplib::Request& req, httplib::Response& res) {
     dispatch_guarded(*this, req, res, [&] { handle_delete_route(*this, req, res); });
->>>>>>> sync/upstream-3fe81c8
   });
 }
 
