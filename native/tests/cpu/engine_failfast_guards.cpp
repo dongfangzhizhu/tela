@@ -96,6 +96,7 @@ void test_validate_matrix(const engine::Family& fam, const TempDir& tmp) {
   const std::string lu_up = "latent-upscaler=" + lu_path + ":x2";
   const std::string lu_split = "latent-upscaler=" + lu_path + ":2+1";
   const std::string lu_refine = "latent-upscaler=" + lu_path + ":x2:denoise=0.5";
+  const std::string lat_canvas = "canvas=" + touch(tmp.dir / "latent_canvas.safetensors");
 
   struct Case {
     const char* name;
@@ -112,6 +113,7 @@ void test_validate_matrix(const engine::Family& fam, const TempDir& tmp) {
       {"mask without canvas", {mask}, "--canvas"},
       {"facefix without canvas", {"facefix=on"}, "--canvas"},
       {"denoise<1 without canvas", {"denoise=0.5"}, "--canvas"},
+      {"denoise<1 without canvas hint", {"denoise=0.5"}, "latent-upscaler"},
       {"canvas+facefix without mask", {canvas, "facefix=on"}, "--mask"},
       {"facefix + first-frame", {canvas, mask, "facefix=on", ff}, "--facefix"},
       {"facefix + last-frame", {canvas, mask, "facefix=on", lf}, "--facefix"},
@@ -132,7 +134,8 @@ void test_validate_matrix(const engine::Family& fam, const TempDir& tmp) {
       {"latent-upscaler upscale_only + canvas+mask", {lu_up, canvas, mask}, "latent-upscaler"},
       {"latent-upscaler upscale_only + facefix", {lu_up, canvas, mask, "facefix=on"}, "latent-upscaler"},
       {"latent-upscaler split + canvas", {lu_split, canvas}, "latent-upscaler"},
-      {"latent-upscaler refine + canvas+mask", {lu_refine, canvas, mask}, "latent-upscaler"},
+      {"latent-upscaler split + latent canvas + mask", {lu_split, lat_canvas, mask}, "latent-upscaler"},
+      {"latent-upscaler refine + facefix", {lu_refine, canvas, mask, "facefix=on"}, "latent-upscaler"},
       {"latent-upscaler split + controlnet", {lu_split, cn, cn_media}, "controlnet"},
       {"latent-upscaler refine + controlnet", {lu_refine, cn, cn_media}, "controlnet"},
       {"valid controlnet", {cn + ":1.5:0:0.75", cn_media}, ""},
@@ -162,7 +165,8 @@ void test_windowed_attention_and_vram_invariants() {
           "unsanitized RefCache::on leaks ReuseCache bytes");
   const std::size_t spark_bytes = plan::state_bytes(ref_spark, lay.plan, dims);
 
-  for (plan::StepCache sc : {plan::StepCache::off, plan::StepCache::reuse, plan::StepCache::tea, plan::StepCache::taylor}) {
+  for (plan::StepCache sc : {plan::StepCache::off, plan::StepCache::reuse, plan::StepCache::tea, plan::StepCache::taylor,
+                             plan::StepCache::liteca}) {
     for (plan::RefCache rc : {plan::RefCache::off, plan::RefCache::on, plan::RefCache::auto_, plan::RefCache::steps}) {
       plan::Settings s;
       s.variant = plan::Variant::spark;

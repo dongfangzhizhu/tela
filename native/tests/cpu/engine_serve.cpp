@@ -1210,14 +1210,17 @@ void test_spectral_http_policy() {
                                       .supports_spectral_trace = true};
   for (const nlohmann::json& body : {nlohmann::json{{"prompt", "p"}, {"spectral", true}},
                                      nlohmann::json{{"prompt", "p"}, {"spectral", false}},
-                                     nlohmann::json{{"prompt", "p"}, {"spectral", "fixed:0.65@0,1.0@2"}}}) {
+                                     nlohmann::json{{"prompt", "p"}, {"spectral", "on:0.65@0,1.0@2"}},
+                                     nlohmann::json{{"prompt", "p"}, {"spectral", "speed"}},
+                                     nlohmann::json{{"prompt", "p"}, {"spectral", "speed:0.65@0,1.0@2"}}}) {
     cli::RenderSpec sp;
     cli::parse_spec_json(body, sp, cli::SpecPolicy::http_upload, h3_fam);
     cli::preflight_validate_options(sp.options, h3_fam, &tela_video);
   }
-  const std::vector<std::string> valid = {"spectral=fixed:30x54@0,38x68@1"};
+  const std::vector<std::string> valid = {"spectral=on:30x54@0,38x68@1"};
   cli::preflight_validate_options(valid, h3_fam, &tela_video);
-  for (const char* bad : {"spectral=fixed:garbage", "spectral=fixed:0.65@0,"}) {
+  for (const char* bad : {"spectral=fidelity", "spectral=fixed:0.65@0,1.0@2", "spectral=on:garbage",
+                          "spectral=on:0.65@0,", "spectral=speed:garbage", "spectral=speed:0.65@0,"}) {
     bool threw = false;
     try {
       cli::preflight_validate_options(std::vector<std::string>{bad}, h3_fam, &tela_video);
@@ -1288,6 +1291,45 @@ void test_extend_media_modifiers() {
   const std::size_t cut = value.find(":39:at=-39:no-audio:soft");
   require(cut != std::string::npos && fs::path(value.substr(0, cut)).extension() == ".mp4",
           "HTTP resolve_media materializes the video upload and reattaches --extend modifiers");
+}
+
+void test_lora_http_option_policy() {
+  const engine::OptionDef* def = engine::find_option("lora", nullptr);
+  require(def != nullptr && def->http == engine::HttpPolicy::bare_model_id && def->repeatable,
+          "lora is registered over HTTP as a repeatable bare model id, matching serve.md");
+
+  const TempDir tmp("tela_lora_http");
+  cli::ScopedTempFiles temps;
+  const cli::MediaResolver resolver{cli::SpecPolicy::http_upload, tmp.dir, &temps};
+
+  for (const char* cleared : {"none", "off"}) {
+    cli::RenderSpec spec;
+    cli::apply_spec_field(spec, "lora", cleared, cli::SpecPolicy::http_upload, nullptr, &resolver);
+    require(spec.options.size() == 1 && spec.options[0] == std::string("lora=") + cleared,
+            std::string("HTTP lora=") + cleared + " clears the startup LoRA stack");
+  }
+
+  cli::RenderSpec spec;
+  cli::apply_spec_field(spec, "lora", "style_boost.safetensors:0.8:branch", cli::SpecPolicy::http_upload, nullptr,
+                        &resolver);
+  require(spec.options.size() == 1 && spec.options[0] == "lora=style_boost.safetensors:0.8:branch",
+          "HTTP lora keeps a bare file name plus strength/branch suffixes");
+  cli::apply_spec_field(spec, "lora", "detail_pass.safetensors:0.5:fold", cli::SpecPolicy::http_upload, nullptr,
+                        &resolver);
+  require(spec.options.size() == 2, "HTTP lora is repeatable, so a second entry appends instead of replacing");
+
+  for (const char* bad : {"../evil.safetensors", "/etc/evil.safetensors", "C:\\evil.safetensors",
+                          "sub/dir/lora.safetensors"}) {
+    bool threw = false;
+    try {
+      cli::RenderSpec bad_spec;
+      cli::apply_spec_field(bad_spec, "lora", bad, cli::SpecPolicy::http_upload, nullptr, &resolver);
+    } catch (const cli::BadRequest& e) {
+      threw = e.status == 400 &&
+              std::string_view(e.what()).find("bare model identifier") != std::string_view::npos;
+    }
+    require(threw, std::string("HTTP lora=") + bad + " is rejected as a non-bare model id");
+  }
 }
 
 void test_structured_refs_inpaint_and_refmods() {
@@ -2297,7 +2339,7 @@ void test_openai_100_parity_videos_and_remix() {
     cli::RenderBackend ttl_backend;
     ttl_backend.default_model = "h3-test";
     ttl_backend.work_dir = tmp.dir / "work_ttl";
-    ttl_backend.job_ttl_s = 1;
+    ttl_backend.job_ttl_s = 2;
     ttl_backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn&) -> cli::RenderResult {
       write_bytes(spec.out, fake_mp4);
       return cli::RenderResult{spec.out, 1.0, 0.5, 0.1, 0.0, 0.0, 0.2, 0.1, 0.0, false, 16, 64, 64, 0, 0};
@@ -2335,6 +2377,7 @@ int main() {
   return check::run("engine_serve", [] {
     test_canvas_upload_suffix();
     test_extend_media_modifiers();
+    test_lora_http_option_policy();
     test_canvas_upload_preflight();
     test_option_schema_completeness();
     test_openai_error_envelope_and_wire_http();

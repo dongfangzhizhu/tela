@@ -1,4 +1,7 @@
 #include "check.h"
+#include "core/math.h"
+#include "kernels/attn/chunked.h"
+#include "kernels/attn/spark/reblock.h"
 #include "models/common/spectral.h"
 #include "models/h3/dit_spectral.h"
 #include "spectral_oracle.h"
@@ -488,6 +491,229 @@ void test_fixed_plan() {
   check::require(next_size(plan, 2, 0.5f, 30, 54, nullptr) == std::pair(64, 112), "the last two steps run at full size");
 }
 
+void test_dct_shrink_invariants() {
+  const std::vector<float> id = dct_shrink_matrix(16, 16);
+  for (int j = 0; j < 16; ++j)
+    for (int i = 0; i < 16; ++i)
+      require_near(id[std::size_t(j) * 16 + i], j == i ? 1.0 : 0.0, 1e-6, "dct_shrink_matrix(n, n) is identity");
+
+  const std::vector<float> p = dct_shrink_matrix(30, 46);
+  for (int j = 0; j < 30; ++j) {
+    double row_sum = 0.0;
+    for (int i = 0; i < 46; ++i) row_sum += p[std::size_t(j) * 46 + i];
+    require_near(row_sum, 1.0, 1e-5, "dct_shrink_matrix row sum equals 1 (DC amplitude preservation)");
+  }
+
+  const int slices = 4, in_h = 24, in_w = 32, out_h = 16, out_w = 20;
+  const std::vector<float> constant(std::size_t(slices) * in_h * in_w, 3.25f);
+  std::vector<float> const_out(std::size_t(slices) * out_h * out_w);
+  shrink_planes_dct(constant.data(), const_out.data(), slices, in_h, in_w, out_h, out_w);
+  for (const float v : const_out) require_near(v, 3.25, 1e-5, "constant plane preserves exact amplitude");
+
+  std::vector<float> low_wave(std::size_t(in_h) * in_w), high_wave(std::size_t(in_h) * in_w);
+  for (int y = 0; y < in_h; ++y)
+    for (int x = 0; x < in_w; ++x) {
+      low_wave[std::size_t(y) * in_w + x] =
+          float(std::cos(oracle::k_pi * (y + 0.5) * 3 / in_h) * std::cos(oracle::k_pi * (x + 0.5) * 5 / in_w));
+      high_wave[std::size_t(y) * in_w + x] =
+          float(std::cos(oracle::k_pi * (y + 0.5) * (out_h + 2) / in_h) * std::cos(oracle::k_pi * (x + 0.5) * 2 / in_w));
+    }
+  std::vector<float> low_got(std::size_t(out_h) * out_w), high_got(std::size_t(out_h) * out_w);
+  shrink_planes_dct(low_wave.data(), low_got.data(), 1, in_h, in_w, out_h, out_w);
+  shrink_planes_dct(high_wave.data(), high_got.data(), 1, in_h, in_w, out_h, out_w);
+  for (int y = 0; y < out_h; ++y)
+    for (int x = 0; x < out_w; ++x) {
+      const double want =
+          std::cos(oracle::k_pi * (y + 0.5) * 3 / out_h) * std::cos(oracle::k_pi * (x + 0.5) * 5 / out_w);
+      require_near(low_got[std::size_t(y) * out_w + x], want, 1e-5, "low-band cosine preserves exact unit amplitude");
+      require_near(high_got[std::size_t(y) * out_w + x], 0.0, 1e-5, "out-of-band cosine is annihilated without aliasing");
+    }
+
+  std::mt19937_64 rng(77);
+  const std::vector<float> rand_in = gaussian(rng, std::size_t(slices) * in_h * in_w);
+  std::vector<float> got(std::size_t(slices) * out_h * out_w);
+  shrink_planes_dct(rand_in.data(), got.data(), slices, in_h, in_w, out_h, out_w);
+
+  std::vector<float> freq(rand_in.size()), cropped(got.size()), want(got.size());
+  oracle::dct2d_ortho(rand_in.data(), freq.data(), slices, in_h, in_w);
+  const double amp = std::sqrt((double(out_h) * out_w) / (double(in_h) * in_w));
+  for (int s = 0; s < slices; ++s)
+    for (int y = 0; y < out_h; ++y)
+      for (int x = 0; x < out_w; ++x)
+        cropped[(std::size_t(s) * out_h + y) * out_w + x] =
+            float(amp * freq[(std::size_t(s) * in_h + y) * in_w + x]);
+  oracle::idct2d_ortho(cropped.data(), want.data(), slices, out_h, out_w);
+  check::require(check::rel_l2(got, want) < 1e-5, "shrink_planes_dct matches FP64 orthonormal 2D-DCT oracle");
+
+  require_throw([] { (void)dct_shrink_matrix(0, 16); }, "invalid", "zero out_dim rejected");
+  require_throw([] { (void)dct_shrink_matrix(18, 16); }, "invalid", "out_dim > in_dim rejected");
+  require_throw([&] { shrink_planes_dct(nullptr, got.data(), 1, in_h, in_w, out_h, out_w); }, "invalid",
+                "null src rejected");
+}
+
+tela::layout::Layout build_test_layout(bool include_cond, bool include_sheet, bool include_guide,
+                                       bool sparse_guide, int video_t, int lat_h, int lat_w) {
+  using tela::layout::Kind;
+  using tela::layout::Segment;
+  const int ph = lat_h / model::patch, pw = lat_w / model::patch;
+  const std::vector<double> row_at = tela::layout::spatial_axis(lat_h, lat_h, lat_w);
+  const std::vector<double> col_at = tela::layout::spatial_axis(lat_w, lat_h, lat_w);
+  std::vector<Segment> segments;
+  std::vector<double> positions;
+  int cursor = 0;
+  auto push_text = [&](int n) {
+    segments.push_back({cursor, cursor + n, Kind::text, 0, 0, 0, false});
+    for (int i = 0; i < n; ++i) positions.insert(positions.end(), {double(i), 0.0, 0.0});
+    cursor += n;
+  };
+  auto push_grid = [&](Kind kind, int t, double t0, bool is_sparse) {
+    const int full_n = t * ph * pw;
+    const int n = is_sparse ? std::max(1, full_n / 2) : full_n;
+    segments.push_back({cursor, cursor + n, kind, t, ph, pw, is_sparse});
+    int emitted = 0;
+    for (int k = 0; k < t && emitted < n; ++k)
+      for (int i = 0; i < ph && emitted < n; ++i)
+        for (int j = 0; j < pw && emitted < n; ++j, ++emitted)
+          positions.insert(positions.end(), {t0 + double(k) * 5.0, row_at[i], col_at[j]});
+    cursor += n;
+  };
+  push_text(8);
+  if (include_cond) push_grid(Kind::cond, 1, 100.0, false);
+  if (include_sheet) push_grid(Kind::ref_img, 1, 10.0, false);
+  if (include_guide) push_grid(Kind::ref_img, video_t, 20.0, sparse_guide);
+  segments.push_back({cursor, cursor + 4, Kind::audio, 0, 0, 0, false});
+  for (int i = 0; i < 4; ++i) positions.insert(positions.end(), {100.0 + double(i), 0.0, 0.0});
+  cursor += 4;
+  push_grid(Kind::video, video_t, 100.0, false);
+  return tela::layout::regroup(segments, positions, std::vector<std::uint8_t>(8, 1));
+}
+
+void test_spectral_speed_refs() {
+  using tela::layout::Kind;
+  const auto t2v = build_test_layout(false, false, false, false, 4, 16, 24);
+  const auto i2v = build_test_layout(true, false, false, false, 4, 16, 24);
+  const auto tiny_sheet = build_test_layout(false, true, false, false, 19, 16, 24);
+  const auto ref2va = build_test_layout(true, true, true, false, 4, 16, 24);
+  const auto sparse_only = build_test_layout(false, false, true, true, 4, 16, 24);
+  const auto still_i2i = build_test_layout(false, true, false, false, 1, 16, 24);
+
+  check::require(!should_shrink_refs(t2v), "T2V has no ref_img rows -> zero overhead");
+  check::require(!should_shrink_refs(i2v), "--first-frame I2V has only cond rows -> zero overhead");
+  check::require(!should_shrink_refs(tiny_sheet), "single 1-frame sheet on 19-frame clip (<10%) stays full-res");
+  check::require(!should_shrink_refs(sparse_only), "sparse ref_img segments are never shrunk");
+  check::require(should_shrink_refs(ref2va), "Ref2VA guide+sheet (>=10%) activates speed ref shrinking");
+  check::require(should_shrink_refs(still_i2i), "I2I still with ref sheet (>=10%) activates speed ref shrinking");
+
+  const double scale = ref_scale_for_stage(10, 16, 16, 24);
+  check::require(scale < 1.0 && ref_scale_for_stage(16, 24, 16, 24) == 1.0, "ref_scale_for_stage tracks coarse vs full");
+  check::require(ref_stage_size(46, 80, ref_scale_for_stage(30, 52, 46, 80)) == std::pair(30, 52),
+                 "matching-aspect guide shrinks to exact coarse video latent dims");
+
+  const auto on_lay = resize_layout(ref2va, 10, 16, false, scale);
+  const auto baseline_lay = tela::layout::resize_video(ref2va, 10, 16);
+  check::require(on_lay.rows == baseline_lay.rows && on_lay.positions == baseline_lay.positions &&
+                     on_lay.engine_row == baseline_lay.engine_row &&
+                     on_lay.segments.size() == baseline_lay.segments.size(),
+                 "on mode keeps resize_layout bit-exact identical to layout::resize_video");
+
+  const auto speed_lay = resize_layout(ref2va, 10, 16, true, scale);
+  check::require(speed_lay.segments.size() == ref2va.segments.size(),
+                 "speed mode never drops any ref_img or guide segment");
+  check::require(speed_lay.rows < on_lay.rows, "speed mode reduces total coarse-step rows");
+
+  const auto [exp_h, exp_w] = ref_stage_size(16, 24, scale);
+  const std::vector<double> exp_row_at = tela::layout::aligned_spatial_axis(16, 16, 24, exp_h);
+  const std::vector<double> exp_col_at = tela::layout::aligned_spatial_axis(24, 16, 24, exp_w);
+  int speed_cond_rows = 0;
+  for (std::size_t i = 0; i < speed_lay.segments.size(); ++i) {
+    const auto& s_full = ref2va.segments[i];
+    const auto& s_spd = speed_lay.segments[i];
+    check::require(s_spd.kind == s_full.kind && s_spd.t == s_full.t, "segment kinds and temporal lengths preserved");
+    if (s_spd.kind == Kind::cond) {
+      check::require(s_spd.h == s_full.h && s_spd.w == s_full.w && (s_spd.end - s_spd.begin) == (s_full.end - s_full.begin),
+                     "Kind::cond (--first-frame) is never shrunk");
+      speed_cond_rows += s_spd.end - s_spd.begin;
+    } else if (s_spd.kind == Kind::ref_img) {
+      check::require(s_spd.h == exp_h / model::patch && s_spd.w == exp_w / model::patch,
+                     "dense ref_img shrinks to expected patch grid");
+      speed_cond_rows += s_spd.end - s_spd.begin;
+      for (int k = 0; k < s_spd.t; ++k) {
+        const int row0 = s_spd.begin + k * s_spd.h * s_spd.w;
+        const int full_row0 = s_full.begin + k * s_full.h * s_full.w;
+        const std::size_t eng = std::size_t(speed_lay.engine_row[row0]) * 3;
+        const std::size_t full_eng = std::size_t(ref2va.engine_row[full_row0]) * 3;
+        require_near(speed_lay.positions[eng], ref2va.positions[full_eng], 1e-12, "shrunk ref preserves exact t_coord");
+        require_near(speed_lay.positions[eng + 1], exp_row_at[0], 1e-12, "shrunk ref uses aligned_spatial_axis y");
+        require_near(speed_lay.positions[eng + 2], exp_col_at[0], 1e-12, "shrunk ref uses aligned_spatial_axis x");
+      }
+    }
+  }
+
+  int full_cond_rows = 0;
+  for (const auto& s : ref2va.segments)
+    if (s.kind == Kind::cond || s.kind == Kind::ref_img) full_cond_rows += s.end - s.begin;
+  std::mt19937_64 rng(99);
+  std::vector<float> cond_video = gaussian(rng, std::size_t(full_cond_rows) * model::video_in);
+  const int first_cond_rows = ref2va.segments[1].end - ref2va.segments[1].begin;
+  const int sheet_rows = ref2va.segments[2].end - ref2va.segments[2].begin;
+  std::fill_n(cond_video.data() + std::size_t(first_cond_rows) * model::video_in,
+              std::size_t(sheet_rows) * model::video_in, 2.5f);
+
+  const std::vector<float> shrunk = shrink_cond_video(ref2va, cond_video, scale);
+  check::require(shrunk.size() == std::size_t(speed_cond_rows) * model::video_in,
+                 "shrunk cond_video row count matches resized layout exactly");
+  for (std::size_t i = 0; i < std::size_t(first_cond_rows) * model::video_in; ++i)
+    check::require(shrunk[i] == cond_video[i], "Kind::cond rows survive shrink_cond_video bit-exact");
+  const int shrunk_sheet_rows = speed_lay.segments[2].end - speed_lay.segments[2].begin;
+  for (std::size_t i = 0; i < std::size_t(shrunk_sheet_rows) * model::video_in; ++i)
+    require_near(shrunk[std::size_t(first_cond_rows) * model::video_in + i], 2.5, 1e-5,
+                 "constant ref_img sheet preserves amplitude through patchified DCT shrink");
+
+  const std::vector<float> restored = shrink_cond_video(ref2va, cond_video, 1.0);
+  check::require(restored == cond_video, "scale=1.0 restores full cond_video bit-exact");
+  const auto full_restored = resize_layout(ref2va, 16, 24, true, 1.0);
+  check::require(full_restored.rows == ref2va.rows && full_restored.segments.size() == ref2va.segments.size(),
+                 "scale=1.0 restores full layout on sharp detail steps");
+  require_throw([&] { (void)shrink_cond_video(ref2va, std::span<const float>(cond_video.data(), 1), scale); },
+                "mismatch", "mismatched cond_video size is rejected");
+}
+
+void test_spark_cold_workspace_layout() {
+  using namespace tela::attn;
+  const std::tuple<int, int, int> shapes[] = {
+      {1280, 1088, 4},
+      {10600, 9720, 24},
+      {23171, 22464, 24},
+      {23171, 22464, 6},
+      {65536, 65024, 24},
+  };
+  for (const auto [rows, sparse_rows, heads] : shapes) {
+    const spark::Dims dims = spark::make_dims(rows, rows, heads, sparse_rows, 0.2f);
+    const spark::Buffers b0 = spark::carve(nullptr, dims);
+    const std::size_t rb_b = sparse_rows >= k_spark_min_sparse_rows ? tela::round_up(reblock_bytes(sparse_rows, heads), 256) : 0;
+    const std::size_t vt_off = reinterpret_cast<std::uintptr_t>(b0.v_t);
+    const std::size_t even_q_off = std::max(rb_b, vt_off);
+    const std::size_t q_eng_b = tela::round_up(std::size_t(dims.tiles) * tile * heads * head_dim, 256);
+    const std::size_t sc_b = tela::round_up(std::size_t(rows) * heads * sizeof(float), 256);
+    const std::size_t qs_b = tela::round_up(std::size_t(std::max(1, sparse_rows / tile)) * heads * head_dim * sizeof(__nv_bfloat16), 256);
+    const std::size_t k_eng_b = tela::round_up(std::size_t(rows) * heads * head_dim, 256);
+    const std::size_t v_bf16_b = tela::round_up(std::size_t(rows) * heads * head_dim * sizeof(__nv_bfloat16), 256);
+
+    const std::size_t aliased_need = even_q_off + q_eng_b + 2 * sc_b + qs_b + k_eng_b;
+    const std::size_t unaliased_need = aliased_need + v_bf16_b;
+    const std::size_t aliased_ws = chunked::spark_workspace_bytes(rows, sparse_rows, heads, false);
+    const std::size_t unaliased_ws = chunked::spark_workspace_bytes(rows, sparse_rows, heads, true);
+    check::require(aliased_ws >= aliased_need, "G=1 cold Spark workspace must fit k_eng after q_samples_bf16");
+    check::require(unaliased_ws >= unaliased_need, "G>1 cold Spark workspace must fit k_eng + BF16 v_bf16");
+    check::require(unaliased_ws > aliased_ws, "unaliased cold Spark workspace must reserve extra BF16 V staging");
+  }
+  for (bool unaliased : {false, true}) {
+    const std::size_t coarse_ws = chunked::spark_workspace_bytes(10600, 9720, 24, unaliased);
+    const std::size_t full_ws = chunked::spark_workspace_bytes(23171, 22464, 24, unaliased);
+    check::require(coarse_ws <= full_ws, "coarse spectral Spark workspace must fit inside full-res workspace");
+  }
+}
+
 }
 
 int main() {
@@ -509,5 +735,8 @@ int main() {
     test_audio_head_indices();
     test_stage_attention();
     test_fixed_plan();
+    test_dct_shrink_invariants();
+    test_spectral_speed_refs();
+    test_spark_cold_workspace_layout();
   });
 }

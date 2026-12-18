@@ -57,7 +57,8 @@ struct TempDir {
 };
 
 void write_synthetic_upscaler(const fs::path& path, Dtype dt, int c = 64, int emb = 16, int kt = 5,
-                              bool corrupt_missing = false) {
+                              bool corrupt_missing = false, bool with_spatial_residual = false,
+                              bool corrupt_sr_missing_bias = false) {
   std::vector<std::vector<std::byte>> backing;
   std::vector<std::pair<std::string, TensorView>> tensors;
   auto add = [&](std::string name, std::vector<std::int64_t> shape) {
@@ -99,6 +100,12 @@ void write_synthetic_upscaler(const fs::path& path, Dtype dt, int c = 64, int em
     add(p1 + "dwconv.bias", {c});
     add(p1 + "pwconv.weight", {c, c, 1, 1, 1});
     add(p1 + "pwconv.bias", {c});
+  }
+  if (with_spatial_residual) {
+    add("spatial_residual.depthwise.weight", {c, 1, 1, 3, 3});
+    if (!corrupt_sr_missing_bias) add("spatial_residual.depthwise.bias", {c});
+    add("spatial_residual.pointwise.weight", {c, c, 1, 1, 1});
+    add("spatial_residual.pointwise.bias", {c});
   }
   write_safetensors(path, tensors);
 }
@@ -202,6 +209,24 @@ void test_validation_guards_and_http_policy() {
   check_ok({"latent-upscaler=up.safetensors:2+1:split=0.72", "steps=3"},
            "lu 2+1:split=0.72 with matching --steps 3 (empty pack.knots)");
   check_ok({"latent-upscaler=up.safetensors:6+2", "steps=8"}, "lu 6+2 with matching --steps 8");
+  TempDir lock_dir("lu_canvas_lock");
+  std::ofstream(lock_dir.dir / "c.mp4") << "x";
+  std::ofstream(lock_dir.dir / "m.mp4") << "x";
+  const std::string lock_canvas = "canvas=" + (lock_dir.dir / "c.mp4").string();
+  const std::string lock_mask = "mask=" + (lock_dir.dir / "m.mp4").string();
+  check_ok({"latent-upscaler=up.safetensors:2+1", "steps=3", lock_canvas, lock_mask},
+           "lu split accepts media --canvas with --mask");
+  check_ok({"latent-upscaler=up.safetensors:denoise=0.45", "steps=4", lock_canvas, lock_mask},
+           "lu refine accepts media --canvas with --mask");
+  check_err({"latent-upscaler=up.safetensors:x2", lock_canvas, lock_mask}, "lu upscale_only + canvas/mask");
+  check_err({"latent-upscaler=up.safetensors:2+1", "steps=3", lock_canvas}, "lu split + canvas without mask");
+  check_err({"latent-upscaler=up.safetensors:2+1", "steps=3", lock_mask}, "lu split + mask without canvas");
+  check_err({"latent-upscaler=up.safetensors:2+1", "steps=3", "canvas=c.safetensors", lock_mask},
+            "lu split + latent canvas + mask");
+  check_err({"latent-upscaler=up.safetensors:2+1", "steps=3", lock_canvas, lock_mask, "facefix=on"},
+            "lu split + facefix");
+  check_err({"latent-upscaler=up.safetensors:denoise=0.45", "steps=4", lock_canvas, lock_mask, "facefix=on"},
+            "lu refine + facefix");
   {
     const std::vector<std::string_view> v = {"latent-upscaler=up.safetensors:6+2", "steps=8"};
     const engine::Options common = engine::parse(v);
@@ -514,6 +539,162 @@ void test_stage2_geometry_sheet_mp_and_audio_resolve() {
   }
 }
 
+void test_stage2_canvas_lock_binary_and_soft_mask() {
+  {
+    constexpr std::size_t n = 8;
+    std::vector<float> lifted(n), canvas_vals(n);
+    engine::Canvas cv{};
+    cv.mask.assign(n, 0.f);
+    for (std::size_t i = 0; i < n; ++i) {
+      lifted[i] = 10.f + float(i);
+      canvas_vals[i] = -10.f - float(i);
+    }
+    cv.latent = canvas_vals;
+    cv.mask[0] = 1.f;
+    cv.mask[1] = 0.5f;
+    cv.mask[2] = -0.25f;
+    cv.mask[3] = 1.5f;
+    models::h3::apply_stage2_canvas_lock(lifted, cv);
+    require(cv.latent == canvas_vals, "apply_stage2_canvas_lock never contaminates canvas.latent");
+    require(cv.init_latent.size() == n, "init_latent keeps latent shape");
+    require(cv.init_latent[0] == lifted[0] && cv.init_latent[3] == lifted[3], "mask >= 1 keeps exact lifted latent");
+    require(cv.init_latent[2] == canvas_vals[2] && cv.init_latent[5] == canvas_vals[5],
+            "mask <= 0 keeps exact canvas latent");
+    require(std::abs(cv.init_latent[1] - (0.5f * lifted[1] + 0.5f * canvas_vals[1])) < 1e-6f,
+            "soft mask blends 0.5 lifted + 0.5 canvas in init_latent");
+
+    bool caught_validation = false;
+    bool caught_runtime = false;
+    try {
+      engine::Canvas bad_cv{};
+      bad_cv.latent.assign(3, 0.f);
+      bad_cv.mask.assign(3, 0.f);
+      models::h3::apply_stage2_canvas_lock(std::vector<float>(2, 0.f), bad_cv);
+    } catch (const engine::ValidationError&) {
+      caught_validation = true;
+    } catch (const std::runtime_error&) {
+      caught_runtime = true;
+    }
+    require(!caught_validation && caught_runtime,
+            "apply_stage2_canvas_lock throws std::runtime_error (not ValidationError) on internal shape mismatch");
+  }
+
+  constexpr int k_w = 128, k_h = 128, k_frames = 22, k_text = 8;
+  tela_inputs in{};
+  in.width = k_w;
+  in.height = k_h;
+  in.frames = k_frames;
+  in.seed = 123;
+  in.prompt = "stage2 canvas lock binary and soft mask";
+
+  engine::PackSettings pack_cfg{};
+  pack_cfg.knots = {0.75f, 0.4f, 0.f};
+  pack_cfg.sampler = model::Sampler::euler;
+  pack_cfg.audio_mode = engine::AudioMode::none;
+  pack_cfg.denoise = 1.f;
+  const engine::Geometry g = engine::geometry(in, pack_cfg);
+  const int lh = g.height / 16, lw = g.width / 16;
+  const std::size_t vf = std::size_t(model::latent_channels) * g.video_t * lh * lw;
+
+  std::vector<float> canvas_lat(vf), lifted_lat(vf);
+  for (std::size_t i = 0; i < vf; ++i) {
+    canvas_lat[i] = -2.f - float(i % 13) * 0.25f;
+    lifted_lat[i] = 3.f + float(i % 17) * 0.5f;
+  }
+
+  auto make_encoded = [&](const std::vector<float>& mask) {
+    engine::Encoded enc{};
+    enc.prompt.tags.assign(k_text, 1);
+    enc.prompt.states.resize(std::size_t(k_text) * model::text_dim);
+    enc.canvas.t = g.video_t;
+    enc.canvas.h = lh;
+    enc.canvas.w = lw;
+    enc.canvas.latent = canvas_lat;
+    enc.canvas.mask = mask;
+    models::h3::apply_stage2_canvas_lock(lifted_lat, enc.canvas);
+    return enc;
+  };
+
+  {
+    std::vector<float> bin_mask(vf, 1.f);
+    const std::size_t hw = std::size_t(lh) * lw;
+    for (int c = 0; c < model::latent_channels; ++c)
+      for (int t = 0; t < 2; ++t)
+        std::fill_n(bin_mask.data() + (std::size_t(c) * g.video_t + t) * hw, hw, 0.f);
+
+    const engine::Encoded enc = make_encoded(bin_mask);
+    const model::Request req = engine::pack(enc, in, pack_cfg);
+    require(!req.diff_diffusion, "binary mask keeps diff_diffusion off under auto");
+    require(req.clean_video == canvas_lat, "binary mask stage2 clean_video stays pure full-res canvas");
+    require(req.mask_video == bin_mask, "binary mask stage2 preserves mask_video");
+    const float sigma0 = req.sigmas.front();
+    for (std::size_t i = 0; i < vf; ++i) {
+      const float expected_seed = (bin_mask[i] == 0.f) ? canvas_lat[i] : lifted_lat[i];
+      const float expected_x0 = sigma0 * req.noise_video[i] + (1.f - sigma0) * expected_seed;
+      require(std::abs(req.video[i] - expected_x0) < 1e-5f,
+              "binary mask stage2 seeds keep region from pure canvas and edit region from lifted");
+    }
+  }
+
+  {
+    std::vector<float> soft_mask(vf, 1.f);
+    const std::size_t hw = std::size_t(lh) * lw;
+    for (int c = 0; c < model::latent_channels; ++c) {
+      std::fill_n(soft_mask.data() + (std::size_t(c) * g.video_t + 0) * hw, hw, 0.f);
+      std::fill_n(soft_mask.data() + (std::size_t(c) * g.video_t + 1) * hw, hw, 0.5f);
+    }
+
+    const engine::Encoded enc = make_encoded(soft_mask);
+    const model::Request req_auto = engine::pack(enc, in, pack_cfg);
+    require(req_auto.diff_diffusion, "soft mask enables diff_diffusion under auto");
+    require(req_auto.clean_video == canvas_lat,
+            "soft mask stage2 keeps clean_video == pure canvas (zero m(1-m) lifted contamination)");
+
+    engine::PackSettings pack_off = pack_cfg;
+    pack_off.diff_diffusion = engine::DiffDiffusion::off;
+    const model::Request req_off = engine::pack(enc, in, pack_off);
+    require(!req_off.diff_diffusion && req_off.clean_video == canvas_lat,
+            "soft mask stage2 with diff_diffusion=off keeps clean_video == pure canvas");
+
+    const float sigma0 = req_auto.sigmas.front();
+    const std::size_t soft_idx = hw;
+    require(soft_mask[soft_idx] == 0.5f, "probe cell has m == 0.5");
+    const float expected_init = 0.5f * lifted_lat[soft_idx] + 0.5f * canvas_lat[soft_idx];
+    const float expected_x = sigma0 * req_auto.noise_video[soft_idx] + (1.f - sigma0) * expected_init;
+    require(std::abs(req_auto.video[soft_idx] - expected_x) < 1e-5f,
+            "soft mask stage2 seeds initial r.video from 0.5*lifted + 0.5*canvas");
+    require(req_auto.clean_video[soft_idx] == canvas_lat[soft_idx] &&
+                std::abs(req_auto.clean_video[soft_idx] - expected_init) > 1.f,
+            "soft mask stage2 keep anchor is uncontaminated pure canvas, distinct from blended seed");
+
+    const float step0_thresh = model::diff_threshold_for_step(req_auto.sigmas, 0, req_auto.diff_diffusion, false);
+    require(step0_thresh > 0.5f, "diff_diffusion step 0 clamps m=0.5 cell to clean_video");
+    const float fake_denoised = 7.f;
+    const float final_blend = fake_denoised * soft_mask[soft_idx] + req_auto.clean_video[soft_idx] * (1.f - soft_mask[soft_idx]);
+    const float exact_target = 0.5f * fake_denoised + 0.5f * canvas_lat[soft_idx];
+    const float bandaid_contaminated = 0.5f * fake_denoised + 0.25f * lifted_lat[soft_idx] + 0.25f * canvas_lat[soft_idx];
+    require(std::abs(final_blend - exact_target) < 1e-5f && std::abs(final_blend - bandaid_contaminated) > 0.5f,
+            "soft mask output blend uses pure canvas with zero m(1-m) lifted contamination");
+
+    const engine::WindowPlan wplan = engine::plan_windows(g.video_t, 0, 0, 0, 0);
+    const engine::WindowPackContext wp = engine::pack_windows(enc, in, pack_cfg, wplan, true);
+    require(wp.base_request.clean_video == canvas_lat && wp.base_request.video == req_auto.video,
+            "pack_windows preserves separate pure clean_video and blended init_latent");
+  }
+
+  {
+    engine::Encoded bad = make_encoded(std::vector<float>(vf, 0.f));
+    bad.canvas.init_latent.pop_back();
+    require(!error_of([&] { (void)engine::pack(bad, in, pack_cfg); }).empty(),
+            "pack rejects canvas init_latent size mismatch");
+    engine::Encoded orphan{};
+    orphan.prompt = bad.prompt;
+    orphan.canvas.init_latent.assign(vf, 1.f);
+    require(!error_of([&] { (void)engine::pack(orphan, in, pack_cfg); }).empty(),
+            "pack rejects orphan canvas init_latent without canvas latent");
+  }
+}
+
 void test_vram_planner_and_c_api_null_guards() {
   model::LatentUpscalerConfig cfg{};
   cfg.in_channels = 24;
@@ -589,6 +770,226 @@ void test_vram_planner_and_c_api_null_guards() {
   require(eng.options.steps == 6 && eng.options.extra.empty(), "tela_set leaves prior engine options intact on failure");
 }
 
+void test_refvsr_probe_autodetect_and_schedule() {
+  TempDir td("refvsr");
+  const fs::path base_p = td.dir / "lbh_base.safetensors";
+  const fs::path sr_p = td.dir / "taomate_sr.safetensors";
+  const fs::path bad_sr_p = td.dir / "taomate_sr_bad.safetensors";
+  write_synthetic_upscaler(base_p, Dtype::f32, 64, 16, 5, false, false, false);
+  write_synthetic_upscaler(sr_p, Dtype::f32, 64, 16, 5, false, true, false);
+  write_synthetic_upscaler(bad_sr_p, Dtype::f32, 64, 16, 5, false, true, true);
+
+  {
+    const model::LatentUpscalerConfig base_cfg = model::LatentUpscaler::probe(base_p);
+    const model::LatentUpscalerConfig sr_cfg = model::LatentUpscaler::probe(sr_p);
+    require(!base_cfg.has_spatial_residual, "LBH base checkpoint has no spatial_residual");
+    require(sr_cfg.has_spatial_residual, "TaoMate checkpoint detects spatial_residual");
+    require(sr_cfg.resident_weight_bytes > base_cfg.resident_weight_bytes, "spatial_residual adds resident bytes");
+    require(sr_cfg.stream_weight_bytes > base_cfg.stream_weight_bytes, "spatial_residual adds stream bytes");
+    require(!error_of([&] { (void)model::LatentUpscaler::probe(bad_sr_p); }).empty(),
+            "partial spatial_residual missing bias rejected");
+  }
+
+  {
+    model::LatentUpscalerSpec s = model::parse_latent_upscaler_spec("latent-upscaler", "upsampler.safetensors:x2");
+    require(s.mode == model::LatentUpscaleMode::upscale_only && s.denoise == 0.f && s.refvsr_steps == 2 &&
+                !s.has_explicit_steps && std::abs(s.scale - 2.0f) < 1e-6f,
+            "plain :x2 defaults before checkpoint probe");
+    models::h3::resolve_latent_upscaler_mode(s, true);
+    require(s.mode == model::LatentUpscaleMode::refvsr && std::abs(s.denoise - 0.5f) < 1e-6f && s.refvsr_steps == 2,
+            "spatial_residual checkpoint auto-promotes :x2 to refvsr with denoise=0.5 steps=2");
+
+    model::LatentUpscalerSpec s1 = model::parse_latent_upscaler_spec(
+        "latent-upscaler", "upsampler.safetensors:denoise=0.4:steps=1:size=1440x2560");
+    models::h3::resolve_latent_upscaler_mode(s1, true);
+    require(s1.mode == model::LatentUpscaleMode::refvsr && std::abs(s1.denoise - 0.4f) < 1e-6f &&
+                s1.refvsr_steps == 1 && s1.width == 1440 && s1.height == 2560,
+            "refvsr respects explicit :denoise/:steps/:size");
+
+    model::LatentUpscalerSpec s_split =
+        model::parse_latent_upscaler_spec("latent-upscaler", "upsampler.safetensors:2+1");
+    require(!error_of([&] { models::h3::resolve_latent_upscaler_mode(s_split, true); }).empty(),
+            "spatial_residual upsampler rejects :<S1>+<S2> split mode");
+
+    model::LatentUpscalerSpec s_steps =
+        model::parse_latent_upscaler_spec("latent-upscaler", "lbh.safetensors:x2:steps=1");
+    require(!error_of([&] { models::h3::resolve_latent_upscaler_mode(s_steps, false); }).empty(),
+            "non-TaoMate upsampler rejects :steps=<1|2>");
+
+    for (std::string_view bad : {
+             "up.safetensors:refvsr:x2",
+             "up.safetensors:sigma=0.5",
+             "up.safetensors:2+1:steps=2",
+             "up.safetensors:steps=3",
+             "up.safetensors:denoise=0.0",
+             "up.safetensors:denoise=1.5",
+         }) {
+      require(!error_of([&] { (void)model::parse_latent_upscaler_spec("latent-upscaler", bad); }).empty(),
+              std::string("rejected bad latent-upscaler spec: ") + std::string(bad));
+    }
+    require(engine::find_option("hd-reference", &models::h3::family()) == nullptr,
+            "hd-reference option is not exposed");
+
+    auto check_err = [](std::initializer_list<std::string_view> pairs, const char* label) {
+      const std::vector<std::string_view> v(pairs);
+      require(!error_of([&] { models::h3::family().validate(engine::parse(v)); }).empty(), label);
+    };
+    auto check_ok = [](std::initializer_list<std::string_view> pairs, const char* label) {
+      const std::vector<std::string_view> v(pairs);
+      require(error_of([&] { models::h3::family().validate(engine::parse(v)); }).empty(), label);
+    };
+    const fs::path dummy_in = td.dir / "in.mp4";
+    std::ofstream(dummy_in, std::ios::binary) << "stub";
+    const std::string opt_canvas = "canvas=" + dummy_in.string();
+    const std::string opt_sr = "latent-upscaler=" + sr_p.string() + ":x2";
+    const std::string opt_sr_split = "latent-upscaler=" + sr_p.string() + ":2+1";
+    const std::string opt_base = "latent-upscaler=" + base_p.string() + ":x2";
+    const std::string opt_base_steps = "latent-upscaler=" + base_p.string() + ":x2:steps=1";
+    check_ok({opt_sr, opt_canvas}, "auto-detected TaoMate upsampler allows standalone --canvas");
+    check_err({opt_sr, opt_canvas, "mask=m.png"}, "auto-detected TaoMate upsampler rejects --mask");
+    check_err({opt_sr_split, "steps=3"}, "auto-detected TaoMate upsampler rejects :2+1 split");
+    check_err({opt_base, opt_canvas}, "non-TaoMate :x2 rejects standalone --canvas without --mask");
+    check_err({opt_base_steps}, "non-TaoMate upsampler rejects :steps=1");
+
+    const std::vector<float> sig2 = model::refvsr_sigma_schedule(0.5f, 2, 12.0f);
+    require(sig2.size() == 3 && std::abs(sig2[0] - 0.5f) < 1e-6f && std::abs(sig2[1] - (12.f / 37.f)) < 1e-6f &&
+                sig2[2] == 0.f,
+            "refvsr 2-step shift-12 schedule matches [0.5, 12/37, 0.0]");
+    const std::vector<float> sig1 = model::refvsr_sigma_schedule(0.5f, 1, 12.0f);
+    require(sig1.size() == 2 && std::abs(sig1[0] - 0.5f) < 1e-6f && sig1[1] == 0.f, "refvsr 1-step schedule");
+
+    require(models::h3::stage2_audio_mode(model::LatentUpscaleMode::refvsr, engine::AudioMode::generate, true) ==
+                engine::AudioMode::locked_latent,
+            "refvsr stage2 locks audio");
+  }
+
+  {
+    const std::string_view def_args[] = {"latent-upscaler=up.safetensors:x2", "spark=on"};
+    model::Options o_def = model::parse(def_args);
+    models::h3::resolve_latent_upscaler_mode(o_def.latent_upscaler, true);
+    const plan::Settings a2_def = models::h3::stage2_attention(o_def, o_def.attention);
+    require(a2_def.warmup == 0.f && plan::warmup_steps(a2_def, 2) == 0,
+            "refvsr denoise<=0.5 defaults stage2 spark-warmup to 0");
+    require(plan::spark::reuse_permutation(a2_def, {.step = 1, .steps = 2}, 0, true),
+            "refvsr warmup=0 unlocks Spark reblock_reuse on step 1");
+
+    const std::string_view exp_args[] = {"latent-upscaler=up.safetensors:x2", "spark=on", "spark-warmup=0.5"};
+    model::Options o_exp = model::parse(exp_args);
+    models::h3::resolve_latent_upscaler_mode(o_exp.latent_upscaler, true);
+    const plan::Settings a2_exp = models::h3::stage2_attention(o_exp, o_exp.attention);
+    require(o_exp.attention.warmup_explicit && std::abs(a2_exp.warmup - 0.5f) < 1e-6f,
+            "explicit --spark-warmup overrides refvsr default");
+  }
+
+  {
+    model::LatentUpscalerConfig cfg{};
+    cfg.in_channels = 24;
+    cfg.channels = 512;
+    cfg.emb_channels = 64;
+    cfg.temporal_kernel = 5;
+    cfg.groups = 32;
+    cfg.in_blocks.assign(18, model::UpscalerBlockKind::res_block);
+    cfg.out_blocks.assign(18, model::UpscalerBlockKind::res_block);
+    cfg.max_raw_conv_bytes = std::size_t(3) * 512 * 9 * 512 * 2;
+    cfg.resident_weight_bytes = std::size_t(660) << 20;
+    cfg.stream_weight_bytes = std::size_t(50) << 20;
+    constexpr std::size_t k_gib = std::size_t(1) << 30;
+    const auto p22 = model::plan_upscaler_memory(cfg, 22, 64, 40, 128, 80, 12 * k_gib, 20 * k_gib);
+    require(p22.tier == model::UpscalerMemPlan::Tier::resident_no_evict && p22.slab == 22,
+            "T=22 picks single-pass slab=22 when VRAM allows");
+  }
+}
+
+void test_refvsr_framing_and_ref_sizing() {
+  {
+    std::vector<std::uint8_t> r_small(std::size_t(512) * 512 * 3, 10);
+    std::vector<std::uint8_t> r_port(std::size_t(1536) * 2048 * 3, 20);
+    std::vector<std::uint8_t> r_land(std::size_t(1920) * 1080 * 3, 30);
+    tela_picture pics[3] = {
+        {r_small.data(), 512, 512, 0.0, 0},
+        {r_port.data(), 1536, 2048, 0.0, 0},
+        {r_land.data(), 1920, 1080, 0.0, 0},
+    };
+    tela_inputs in{};
+    in.width = 1280;
+    in.height = 2048;
+    in.frames = 22;
+    in.prompt = "multi-ref 768 test";
+    in.sheets = pics;
+    in.sheet_count = 3;
+    engine::PackSettings ps{};
+    ps.sheet_short_edge = model::k_refvsr_ref_short_edge;
+    const engine::Geometry g = engine::geometry(in, ps);
+    require(g.sheets.size() == 3, "3 sheets planned");
+    require(g.sheets[0].width == 768 && g.sheets[0].height == 768, "<768px square ref upscaled to 768x768");
+    require(g.sheets[1].width == 768 && g.sheets[1].height == 1024, "portrait ref sized to 768x1024");
+    require(g.sheets[2].width == 1376 && g.sheets[2].height == 768, "landscape ref sized to 1376x768");
+  }
+
+  {
+    model::LatentUpscalerSpec spec2x = model::parse_latent_upscaler_spec("latent-upscaler", "up.safetensors:x2");
+    models::h3::resolve_latent_upscaler_mode(spec2x, true);
+    const auto f73 = models::h3::plan_refvsr_framing(73, 576, 1024, 0, spec2x);
+    require(f73.active && f73.src_frames == 73 && f73.native_frames == 73 && f73.pad_width == 640 &&
+                f73.pad_height == 1024 && f73.pad_left == 32 && f73.pad_top == 0 && f73.stage2_width == 1280 &&
+                f73.stage2_height == 2048 && f73.crop_x == 64 && f73.crop_y == 0 && f73.out_width == 1152 &&
+                f73.out_height == 2048,
+            "576x1024 73f mult-128 edge-pad framing");
+
+    const auto f60 = models::h3::plan_refvsr_framing(60, 540, 960, 0, spec2x);
+    require(f60.src_frames == 60 && f60.native_frames == 73 && f60.pad_width == 640 && f60.pad_height == 1024 &&
+                f60.pad_left == 50 && f60.pad_top == 32 && f60.stage2_width == 1280 && f60.stage2_height == 2048 &&
+                f60.crop_x == 100 && f60.crop_y == 64 && f60.out_width == 1080 && f60.out_height == 1920,
+            "540x960 60f pads up to 73 frames and mult-128 without tail truncation");
+
+    const auto f_clamped = models::h3::plan_refvsr_framing(60, 540, 960, 120, spec2x);
+    require(f_clamped.src_frames == 60 && f_clamped.native_frames == 73,
+            "requested_frames > src_frames clamps to src_frames without fabricating tail frames");
+    const auto f_short = models::h3::plan_refvsr_framing(60, 540, 960, 30, spec2x);
+    require(f_short.src_frames == 30 && f_short.native_frames == 39,
+            "requested_frames < src_frames trims framing to requested count");
+
+    const auto f_tiny = models::h3::plan_refvsr_framing(6, 10, 8, 0, spec2x);
+    require(f_tiny.src_frames == 6 && f_tiny.native_frames == 22 && f_tiny.pad_width == 128 &&
+                f_tiny.pad_height == 128 && f_tiny.stage2_width == 256 && f_tiny.stage2_height == 256 &&
+                f_tiny.out_width == 20 && f_tiny.out_height == 16,
+            "tiny 6f 10x8 clip framing");
+    std::vector<std::uint8_t> src_rgb(std::size_t(6) * 8 * 10 * 3, 0);
+    for (int fi = 0; fi < 6; ++fi) {
+      for (int y = 0; y < 8; ++y) {
+        for (int x = 0; x < 10; ++x) {
+          const std::size_t idx = ((std::size_t(fi) * 8 + y) * 10 + x) * 3;
+          src_rgb[idx] = std::uint8_t(fi * 30 + 10);
+          src_rgb[idx + 1] = std::uint8_t(x * 20);
+          src_rgb[idx + 2] = std::uint8_t(y * 25);
+        }
+      }
+    }
+    const std::vector<std::uint8_t> padded = models::h3::edge_pad_video_rgb(src_rgb.data(), 6, 10, 8, f_tiny);
+    const std::size_t p_fbytes = std::size_t(f_tiny.pad_height) * f_tiny.pad_width * 3;
+    require(padded.size() == std::size_t(22) * p_fbytes, "edge_pad_video_rgb output size");
+    require(padded[0] == 10 && padded[1] == 0 && padded[2] == 0, "edge pad repeats border pixel");
+    require(std::equal(padded.begin() + 5 * p_fbytes, padded.begin() + 6 * p_fbytes, padded.begin() + 21 * p_fbytes),
+            "tail frames repeat last source frame");
+
+    engine::Decoded dec{};
+    dec.frame_count = f_tiny.native_frames;
+    dec.width = f_tiny.stage2_width;
+    dec.height = f_tiny.stage2_height;
+    dec.frames.assign(std::size_t(dec.frame_count) * dec.height * dec.width * 3, 77);
+    const std::size_t mark_px = ((std::size_t(f_tiny.crop_y) * dec.width) + f_tiny.crop_x) * 3;
+    dec.frames[mark_px] = 123;
+    dec.audio.assign(std::size_t(32000) * 2, 0.25f);
+    dec.audio_rate = 32000;
+    std::vector<float> orig_pcm(std::size_t(48000) * 2, 0.5f);
+    models::h3::crop_refvsr_decoded(f_tiny, orig_pcm, 48000, 48000, dec);
+    require(dec.frame_count == 6 && dec.width == 20 && dec.height == 16 && dec.frames[0] == 123,
+            "crop_refvsr_decoded crops spatial + trims frames");
+    require(dec.audio_rate == 48000 && dec.audio.size() == std::size_t(12000) * 2 && dec.audio[0] == 0.5f,
+            "crop_refvsr_decoded restores original PCM trimmed to orig_frames");
+  }
+}
+
 }
 
 int main() {
@@ -596,6 +997,9 @@ int main() {
   test_validation_guards_and_http_policy();
   test_probe_slab_schedule_and_audio_math();
   test_stage2_geometry_sheet_mp_and_audio_resolve();
+  test_stage2_canvas_lock_binary_and_soft_mask();
   test_vram_planner_and_c_api_null_guards();
+  test_refvsr_probe_autodetect_and_schedule();
+  test_refvsr_framing_and_ref_sizing();
   return 0;
 }

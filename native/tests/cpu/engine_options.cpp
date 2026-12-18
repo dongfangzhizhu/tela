@@ -11,6 +11,7 @@
 #include "models/h3/dit.h"
 #include "models/h3/options.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
@@ -343,8 +344,8 @@ TEST_NOINLINE void test_render_metadata(const fs::path& scratch, const fs::path&
   full.seed = 1489;
   full.refs = {"face.png:0.92mp", "guide.mp4"};
   full.options = {"spark=on", "steps=25", "quant=dit=int8"};
-  full.video_encode = {12, "yuv444p"};
-  full.has_crf = true;
+  full.video_encode = {12, "yuv444p", "h264_nvenc", "p4"};
+  full.video_flags = {.has_crf = true, .has_codec = true, .has_preset = true};
 
   const nlohmann::json full_json = cli::spec_to_json(full);
   require(full_json.at("tela_version") == TELA_VERSION,
@@ -357,8 +358,10 @@ TEST_NOINLINE void test_render_metadata(const fs::path& scratch, const fs::path&
               full_back.frames == full.frames && !full_back.seconds.has_value() &&
               std::abs(full_back.cfg - full.cfg) < 1e-6f && full_back.seed == full.seed &&
               full_back.refs == full.refs && full_back.options == full.options &&
-              full_back.has_crf && full_back.video_encode.crf == 12 &&
-              full_back.video_encode.pix_fmt == "yuv444p",
+              full_back.video_flags.has_crf && full_back.video_encode.crf == 12 &&
+              full_back.video_encode.pix_fmt == "yuv444p" &&
+              full_back.video_flags.has_codec && full_back.video_encode.codec == "h264_nvenc" &&
+              full_back.video_flags.has_preset && full_back.video_encode.preset == "p4",
           "render_spec_to_json full round-trip mismatch: " + full_json.dump());
 
   cli::RenderSpec mp_spec;
@@ -367,7 +370,8 @@ TEST_NOINLINE void test_render_metadata(const fs::path& scratch, const fs::path&
   mp_spec.seconds = 3.5;
   mp_spec.seed = 7;
   const nlohmann::json mp_json = cli::spec_to_json(mp_spec);
-  require(!mp_json.contains("crf") && !mp_json.contains("pix_fmt") && !mp_json.contains("width") &&
+  require(!mp_json.contains("crf") && !mp_json.contains("pix_fmt") && !mp_json.contains("video_codec") &&
+              !mp_json.contains("video_preset") && !mp_json.contains("width") &&
               mp_json.at("size") == "0.92mp" && mp_json.at("seconds") == 3.5,
           "megapixel RenderSpec JSON omits default video_encode and zero dims: " + mp_json.dump());
   cli::RenderSpec mp_back;
@@ -1124,34 +1128,70 @@ TEST_NOINLINE void test_text_int4_ux() {
 TEST_NOINLINE void test_spectral_trace() {
   namespace spec = tela::spectral;
   const model::Options defaults = parse({});
-  require(defaults.spectral.mode == spec::Mode::off && !defaults.spectral.active(), "spectral defaults off");
+  require(defaults.spectral.mode == spec::Mode::off && !defaults.spectral.active() && !defaults.spectral.shrink_refs,
+          "spectral defaults off");
   require(defaults.spectral.delta == 0.01f && defaults.spectral.min_scale == 0.f && defaults.spectral.schedule_spec.empty(),
           "spectral delta, min-scale and schedule defaults");
-  require(parse({"spectral=off"}).spectral.mode == spec::Mode::off, "spectral=off");
+  require(parse({"spectral=off"}).spectral.mode == spec::Mode::off && !parse({"spectral=off"}).spectral.shrink_refs,
+          "spectral=off");
   const model::Options on = parse({"spectral=on"});
-  require(on.spectral.mode == spec::Mode::online && on.spectral.delta == 0.01f && on.spectral.min_scale == 0.f,
-          "spectral=on maps to online with the default delta and auto min-scale");
-  require(parse({"spectral=ON"}).spectral.mode == spec::Mode::online && parse({"spectral= Off "}).spectral.mode == spec::Mode::off,
+  require(on.spectral.mode == spec::Mode::online && !on.spectral.shrink_refs && on.spectral.delta == 0.01f &&
+              on.spectral.min_scale == 0.f,
+          "spectral=on maps to online with shrink_refs=false, default delta, and auto min-scale");
+  const model::Options speed = parse({"spectral=speed"});
+  require(speed.spectral.mode == spec::Mode::online && speed.spectral.shrink_refs && speed.spectral.delta == 0.01f &&
+              speed.spectral.min_scale == 0.f,
+          "spectral=speed enables online spectral tracing with coarse ref shrinking");
+  require(parse({"spectral=ON"}).spectral.mode == spec::Mode::online && parse({"spectral= Off "}).spectral.mode == spec::Mode::off &&
+              parse({"spectral= Speed "}).spectral.mode == spec::Mode::online && parse({"spectral= Speed "}).spectral.shrink_refs,
           "spectral is case-insensitive and trimmed");
   require(parse({"spectral=on:0.005"}).spectral.delta == 0.005f && parse({"spectral=on:0.005"}).spectral.min_scale == 0.f,
           "spectral=on:<delta>");
   const model::Options both = parse({"spectral=on:0.01:0.5"});
-  require(both.spectral.delta == 0.01f && both.spectral.min_scale == 0.5f && parse({"spectral=on:0.02:1"}).spectral.min_scale == 1.f &&
+  require(both.spectral.delta == 0.01f && both.spectral.min_scale == 0.5f && !both.spectral.shrink_refs &&
+              parse({"spectral=on:0.01:0.65"}).spectral.min_scale == 0.65f &&
+              parse({"spectral=on:0.02:1"}).spectral.min_scale == 1.f &&
               parse({"spectral=on:0.02:0"}).spectral.min_scale == 0.f,
           "spectral=on:<delta>:<min_scale>");
-  const model::Options fixed = parse({"spectral=fixed:0.65@0,1.0@2"});
-  require(fixed.spectral.mode == spec::Mode::fixed && fixed.spectral.schedule_spec == "0.65@0,1.0@2",
-          "spectral=fixed:<schedule> keeps the schedule verbatim");
-  require(parse({"spectral=fixed:30x52@0,46x80@2"}).spectral.schedule_spec == "30x52@0,46x80@2", "spectral=fixed with HxW stages");
+  const model::Options on_sched = parse({"spectral=on:0.65@0,1.0@2"});
+  require(on_sched.spectral.mode == spec::Mode::fixed && !on_sched.spectral.shrink_refs &&
+              on_sched.spectral.schedule_spec == "0.65@0,1.0@2",
+          "spectral=on:<scale_schedule> maps to fixed mode with shrink_refs=false");
+  const model::Options on_hw = parse({"spectral=on:30x52@0,46x80@2"});
+  require(on_hw.spectral.mode == spec::Mode::fixed && !on_hw.spectral.shrink_refs &&
+              on_hw.spectral.schedule_spec == "30x52@0,46x80@2",
+          "spectral=on:<HxW_schedule> maps to fixed mode with shrink_refs=false");
+  const model::Options speed_tuned = parse({"spectral=speed:0.01:0.65"});
+  require(speed_tuned.spectral.mode == spec::Mode::online && speed_tuned.spectral.shrink_refs &&
+              speed_tuned.spectral.delta == 0.01f && speed_tuned.spectral.min_scale == 0.65f &&
+              speed_tuned.spectral.schedule_spec.empty(),
+          "spectral=speed:<delta>:<min_scale>");
+  const model::Options speed_sched = parse({"spectral=speed:0.65@0,1.0@2"});
+  require(speed_sched.spectral.mode == spec::Mode::fixed && speed_sched.spectral.shrink_refs &&
+              speed_sched.spectral.schedule_spec == "0.65@0,1.0@2",
+          "spectral=speed:<scale_schedule> maps to fixed mode with shrink_refs=true");
+  const model::Options speed_hw = parse({"spectral=speed:30x52@0,46x80@2"});
+  require(speed_hw.spectral.mode == spec::Mode::fixed && speed_hw.spectral.shrink_refs &&
+              speed_hw.spectral.schedule_spec == "30x52@0,46x80@2",
+          "spectral=speed:<HxW_schedule> maps to fixed mode with shrink_refs=true");
   require(parse({"spectral=off"}, parse({"spectral=on:0.05:0.5"})).spectral.mode == spec::Mode::off, "spectral=off overrides on");
-  const model::Options replaced = parse({"spectral=on"}, parse({"spectral=fixed:0.65@0,1.0@2"}));
+  require(!parse({"spectral=on"}, parse({"spectral=speed"})).spectral.shrink_refs &&
+              !parse({"spectral=off"}, parse({"spectral=speed"})).spectral.shrink_refs &&
+              !parse({"spectral=on:0.65@0,1.0@2"}, parse({"spectral=speed"})).spectral.shrink_refs &&
+              parse({"spectral=on"}, parse({"spectral=speed:0.65@0,1.0@2"})).spectral.schedule_spec.empty(),
+          "overriding spectral=speed clears shrink_refs and schedule atomically");
+  const model::Options replaced = parse({"spectral=on"}, parse({"spectral=on:0.65@0,1.0@2"}));
   require(replaced.spectral.mode == spec::Mode::online && replaced.spectral.schedule_spec.empty() && replaced.spectral.delta == 0.01f,
           "the last --spectral replaces an inherited fixed schedule atomically");
-  require(parse({"spectral=fixed:0.5@0,1.0@1", "spectral=on"}).spectral.mode == spec::Mode::online, "the last repeat wins");
-  for (const char* bad : {"spectral=maybe", "spectral=", "spectral=on:", "spectral=on: ", "spectral=on::0.5", "spectral=on:0.01:0.5:7", "spectral=off:0.01",
-                          "spectral=fixed", "spectral=fixed:", "spectral=fixed: ", "spectral=fixed:garbage", "spectral=fixed:0.65@0,", "spectral=fixed:,0.65@0", "spectral=fixed:0.65@0,,1.0@2",
-                          "spectral=fixed:0.65@4294967296", "spectral=fixed:4294967296x64@0", "spectral=fixed:0.65@-1", "spectral=fixed:0.65@1,1.0@2",
-                          "spectral=fixed:0.65@0,0.65@0", "spectral=fixed:1.0@0,0.5@2", "spectral=fixed:31x64@0", "spectral=fixed:1.5@0", "spectral=onx", "spectral=0.65@0,1.0@2"})
+  require(parse({"spectral=on:0.5@0,1.0@1", "spectral=on"}).spectral.mode == spec::Mode::online, "the last repeat wins");
+  for (const char* bad : {"spectral=maybe", "spectral=fast", "spectral=fidelity", "spectral=fidelity:0.01", "spectral=",
+                          "spectral=on:", "spectral=on: ", "spectral=on::0.5", "spectral=on:0.01:0.5:7", "spectral=on:garbage",
+                          "spectral=on:0.65@0,", "spectral=on:,0.65@0", "spectral=on:0.65@0,,1.0@2", "spectral=on:0.65@4294967296",
+                          "spectral=on:4294967296x64@0", "spectral=on:0.65@-1", "spectral=on:0.65@1,1.0@2", "spectral=on:0.65@0,0.65@0",
+                          "spectral=on:1.0@0,0.5@2", "spectral=on:31x52@0,46x80@2", "spectral=on:1.5@0", "spectral=off:0.01",
+                          "spectral=speed:", "spectral=speed: ", "spectral=speed:0", "spectral=speed:0.01:1.5", "spectral=speed:0.65@0,",
+                          "spectral=speed:0.65@1,1.0@2", "spectral=speed:31x52@0,46x80@2", "spectral=speed:garbage", "spectral=off:speed",
+                          "spectral=fixed", "spectral=fixed:", "spectral=fixed:0.65@0,1.0@2", "spectral=onx", "spectral=0.65@0,1.0@2"})
     expect_rejected(bad, "spectral");
   for (const char* bad : {"spectral=on:0", "spectral=on:1", "spectral=on:-0.1", "spectral=on:nan", "spectral=on:abc"})
     expect_rejected(bad, "spectral");
@@ -1161,8 +1201,13 @@ TEST_NOINLINE void test_spectral_trace() {
   const auto checked = [](std::vector<std::string_view> pairs) {
     return check::error_of([&] { model::check_spectral(parse(std::move(pairs))); });
   };
-  require(checked({}).empty() && checked({"spectral=on"}).empty() && checked({"spectral=on:0.02:0.5"}).empty(), "off and on pass the spectral check");
-  require(checked({"spectral=fixed:0.65@0,1.0@2"}).empty(), "fixed with a schedule passes");
+  require(checked({}).empty() && checked({"spectral=on"}).empty() && checked({"spectral=on:0.65@0,1.0@2"}).empty() &&
+              checked({"spectral=speed"}).empty() && checked({"spectral=speed:0.65@0,1.0@2"}).empty() &&
+              checked({"spectral=on:0.02:0.5"}).empty(),
+          "off, on, on:<schedule>, speed, and speed:<schedule> pass the spectral check");
+  require(checked({"spectral=speed", "window-frames=17"}).find("window-frames") != std::string::npos,
+          "spectral=speed enforces the same conflicts as spectral=on");
+  require(checked({"spectral=on:0.65@0,1.0@2"}).empty(), "on with a schedule passes");
   require(checked({"spectral=on", "window-frames=17"}).find("window-frames") != std::string::npos, "spectral + windowed is rejected");
   require(checked({"spectral=on", "dub=clip.mp4"}).find("dub") != std::string::npos, "spectral + dub is rejected");
   require(checked({"spectral=on", "extend=clip.mp4"}).find("extend") != std::string::npos, "spectral + extend is rejected");
@@ -1205,7 +1250,8 @@ TEST_NOINLINE void test_spectral_model_spec() {
   const auto validate = [](std::vector<std::string_view> pairs, const engine::ModelSpec& spec) {
     return check::error_of([&] { engine::validate_spectral_trace(engine::parse(pairs), spec); });
   };
-  for (const char* pair : {"spectral=on", "spectral=on:0.005:0.5", "spectral=fixed:0.65@0,1.0@2"}) {
+  for (const char* pair : {"spectral=on", "spectral=on:0.65@0,1.0@2", "spectral=speed", "spectral=speed:0.65@0,1.0@2",
+                           "spectral=on:0.005:0.5"}) {
     require(validate({pair}, unsupported).find("does not support --spectral") != std::string::npos,
             std::string(pair) + " is rejected on a model without spectral tracing");
     require(validate({pair}, video_model).empty(), std::string(pair) + " is accepted on a model with spectral tracing");
@@ -2171,11 +2217,16 @@ int main(int argc, char** argv) {
                     hlp.output.find("--knots") != std::string::npos &&
                     hlp.output.find("--crf") != std::string::npos &&
                     hlp.output.find("--pix-fmt") != std::string::npos &&
+                    hlp.output.find("--video-codec") != std::string::npos &&
+                    hlp.output.find("--video-preset") != std::string::npos &&
                     hlp.output.find("TELA_CRF") != std::string::npos,
                 "--help updated flags: " + hlp.output);
         expect_cli(h3_bin, {"render", "--prompt=hi", "--crf=-1", "-o", "out.mp4"}, {"0..51"});
         expect_cli(h3_bin, {"render", "--prompt=hi", "--crf=52", "-o", "out.mp4"}, {"0..51"});
         expect_cli(h3_bin, {"render", "--prompt=hi", "--pix-fmt=rgb24", "-o", "out.mp4"}, {"pix-fmt", "rgb24"});
+        expect_cli(h3_bin, {"render", "--prompt=hi", "--video-codec=vp9", "-o", "out.mp4"}, {"video-codec", "vp9"});
+        expect_cli(h3_bin, {"render", "--prompt=hi", "--video-codec=libx264", "--video-preset=p4", "-o", "out.mp4"},
+                   {"video-preset", "p4"});
         expect_cli(h3_bin, {"render", "--prompt=a sunset", "--cfg=3.5", "--steps=4", "--seed=-1", "--size=0.5mp",
                             "--output=" + (scratch / "eq.png").string(), "--unknown-opt=1"},
                    {"unknown option 'unknown-opt'"});
@@ -2711,6 +2762,98 @@ int main(int argc, char** argv) {
             require(eng_c.preset.empty() && !eng_c.is_auto_preset && engine::preset_label(eng_c).empty() &&
                         m_c.preset.empty() && !m_c.is_auto_preset,
                     "explicit --checkpoint skips auto-preset and leaves preset empty");
+
+            const std::string ckpt_arg = "checkpoint=Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors";
+            const std::vector<std::string_view> eq_args = {ckpt_arg};
+            const engine::Options eng_eq = engine::parse_with_auto_preset(eq_args, {}, true, def_preset);
+            const model::Options m_eq = model::parse(eng_eq);
+            require(eng_eq.is_auto_preset && engine::preset_label(eng_eq) == "default.txt (auto)" &&
+                        eng_eq.checkpoint == "Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors" &&
+                        eng_eq.loras.size() == 1 &&
+                        eng_eq.loras[0].path == "pika_h3_flex_ref2va_v1_bf16.safetensors" &&
+                        (m_eq.pack.knots ==
+                         std::vector<float>{1.0f, 0.972973f, 0.923077f, 0.8f, 0.571429f, 0.333333f, 0.0f}) &&
+                        m_eq.attention.variant == plan::Variant::spark && m_eq.loras.size() == 1 && m_eq.is_auto_preset,
+                    "explicit default checkpoint keeps the default preset LoRA/knots/Spark stack");
+
+            const std::string lower_ckpt = "checkpoint=minimax-h3_singularity_ref2va_pruned_v1.3_int8.safetensors";
+            const std::vector<std::string_view> lower_args = {lower_ckpt};
+            const engine::Options eng_lower = engine::parse_with_auto_preset(lower_args, {}, true, def_preset);
+            const model::Options m_lower = model::parse(eng_lower);
+            require(eng_lower.is_auto_preset && eng_lower.loras.size() == 1 &&
+                        m_lower.attention.variant == plan::Variant::spark,
+                    "explicit default checkpoint matches the preset checkpoint case-insensitively");
+
+            for (const char* ov : {"lora=none", "steps=6", "knots=1,0", "sampler=euler", "cfg=1", "shift=2"}) {
+              const std::vector<std::string_view> o_args = {ckpt_arg, ov};
+              const engine::Options eng_o = engine::parse_with_auto_preset(o_args, {}, true, def_preset);
+              const bool has_preset_lora =
+                  std::any_of(eng_o.loras.begin(), eng_o.loras.end(), [](const lora::File& f) {
+                    return f.path.filename() == "pika_h3_flex_ref2va_v1_bf16.safetensors";
+                  });
+              require(eng_o.preset.empty() && !eng_o.is_auto_preset && !has_preset_lora,
+                      std::string("explicit ") + ov + " with the default checkpoint skips auto-preset");
+            }
+
+            {
+              const std::vector<std::string_view> add_args = {ckpt_arg, "lora=style.safetensors:1"};
+              const engine::Options eng_add = engine::parse_with_auto_preset(add_args, {}, true, def_preset);
+              require(eng_add.is_auto_preset && eng_add.loras.size() == 2 &&
+                          eng_add.loras[0].path == "pika_h3_flex_ref2va_v1_bf16.safetensors" &&
+                          eng_add.loras[1].path == "style.safetensors" && eng_add.auto_preset_lora_count == 1,
+                      "an extra LoRA with the default checkpoint keeps the preset stack and appends to it");
+            }
+
+            {
+              const std::vector<std::string_view> repeat_args = {
+                  "checkpoint=C:/models/Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors"};
+              const engine::Options eng_first = engine::parse_with_auto_preset(eq_args, {}, true, def_preset);
+              const engine::Options eng_next =
+                  engine::parse_with_auto_preset(repeat_args, eng_first, true, def_preset);
+              const std::size_t preset_events =
+                  std::count_if(eng_next.history.begin(), eng_next.history.end(), [](const engine::OptionEvent& ev) {
+                    return ev.kind == engine::OptionEvent::Kind::auto_preset_begin;
+                  });
+              require(eng_next.is_auto_preset && eng_next.loras.size() == 1 && eng_next.auto_preset_lora_count == 1 &&
+                          preset_events == 1,
+                      "re-setting options on an engine that already carries the auto preset does not re-apply it");
+
+              const std::vector<std::string_view> reset_args = {"reset", ckpt_arg};
+              const engine::Options eng_reset = engine::parse_with_auto_preset(reset_args, eng_first, true, def_preset);
+              const model::Options m_reset = model::parse(eng_reset);
+              require(eng_reset.is_auto_preset && engine::preset_label(eng_reset) == "default.txt (auto)" &&
+                          eng_reset.checkpoint == "Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors" &&
+                          eng_reset.loras.size() == 1 && m_reset.attention.variant == plan::Variant::spark &&
+                          (m_reset.pack.knots ==
+                           std::vector<float>{1.0f, 0.972973f, 0.923077f, 0.8f, 0.571429f, 0.333333f, 0.0f}),
+                      "reset + explicit default checkpoint re-applies the auto preset on an engine that had one");
+            }
+
+            {
+              const std::vector<std::string_view> opt_out_args = {ckpt_arg, "steps=25"};
+              const engine::Options eng_opt_out = engine::parse_with_auto_preset(opt_out_args, {}, true, def_preset);
+              require(!eng_opt_out.is_auto_preset && eng_opt_out.preset.empty(),
+                      "explicit default checkpoint with --steps opts out of the auto preset");
+              const engine::Options eng_follow_up =
+                  engine::parse_with_auto_preset(eq_args, eng_opt_out, true, def_preset);
+              require(!eng_follow_up.is_auto_preset && eng_follow_up.preset.empty() && eng_follow_up.loras.empty() &&
+                          eng_follow_up.steps == 25,
+                      "non-reset follow-up with the default checkpoint keeps an earlier opt-out and its --steps");
+
+              const std::vector<std::string_view> other_args = {"checkpoint=other.safetensors"};
+              const engine::Options eng_other = engine::parse_with_auto_preset(other_args, {}, true, def_preset);
+              require(!eng_other.is_auto_preset && eng_other.preset.empty(), "other checkpoint skips the auto preset");
+              const engine::Options eng_switch =
+                  engine::parse_with_auto_preset(eq_args, eng_other, true, def_preset);
+              const std::size_t auto_events =
+                  std::count_if(eng_switch.history.begin(), eng_switch.history.end(), [](const engine::OptionEvent& ev) {
+                    return ev.kind == engine::OptionEvent::Kind::auto_preset_begin;
+                  });
+              require(!eng_switch.is_auto_preset && eng_switch.preset.empty() && eng_switch.loras.empty() &&
+                          eng_switch.checkpoint == "Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors" &&
+                          auto_events == 0,
+                      "non-reset follow-up switching to the default checkpoint does not half-apply the preset");
+            }
           }
 
           {

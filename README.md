@@ -55,10 +55,10 @@ Most open-source video and image generation still lives inside Python node graph
 
 What ships in the binary:
 
-- **Faster than ComfyUI 0.45 across every modality:** 2.7×–4.0× faster cold boot and 1.38×–1.60× faster dense **INT8** inference on RTX 4090 with default `--quant dit=int8 --quant text=int8`. Built-in speedups include [Spark](https://arxiv.org/abs/2611.24256) sparse attention, [TeaCache](https://arxiv.org/abs/2411.19108), and [Spectral Tracing](https://arxiv.org/abs/2612.12113) coarse-to-fine DCT diffusion via `--spectral on`.
+- **Faster than ComfyUI 0.45 across every modality:** 2.7×–4.0× faster cold boot and 1.38×–1.60× faster dense **INT8** inference on RTX 4090 with default `--quant dit=int8 --quant text=int8`. Built-in speedups include [Spark](https://arxiv.org/abs/2611.24256) sparse attention, [TeaCache](https://arxiv.org/abs/2411.19108), model-agnostic **LiteCa** step caching (`--step-cache liteca`, **`1.70×–1.88×` DiT** at **`32.6 dB`** parity on multi-step ODE schedules like `--sampler euler`), and [Spectral Tracing](https://arxiv.org/abs/2612.12113) coarse-to-fine DCT diffusion via `--spectral on|speed`.
 - **Zero-spill CUDA and PTX kernels:** [SageAttention](https://arxiv.org/abs/2410.02367) FP8/INT8, [FlashAttention-2](https://arxiv.org/abs/2307.08691), [SpargeAttn](https://arxiv.org/abs/2502.18137) PV-Skip, `W4A8` Tensor Core GEMMs, and native Blackwell `NVFP4`/`NVFP4A8` GEMMs + [SageAttention3](https://arxiv.org/abs/2505.11594)-style micro-scaled NVFP4 attention.
-- **Native Ideogram 4.6 dev (T2I & multi-ref image editing):** Text-to-image, crisp typography, and zero-mask photo editing with `--snapback` (locks untouched background pixels exact to your input photo). Runs on RTX 4090 in **`2.20 s`** DiT (`2.33 s` warm `tela serve`, `3.84 s` CLI) at 1K, **`4.05 s`** per edit, and **`11.98 s`** at native 2K — streaming down to **`3 GB` VRAM**.
-- **Native 2D/3D upscaling (`--upscaler`):** Built-in **RelayVSR** (`2.81–3.07 s` for 73f `1472×2624`, **`2.87×` faster than ComfyUI**, `0.88 s` 2D) and **SeedVR2** (`3B INT8-ConvRot` + `7B Sharp` with default on-the-fly ConvRot-256 `INT8` or `:quant=bf16`, **`1.75×–2.02×` faster than ComfyUI**). Defaults to **`×2` and `INT8-ConvRot`**; run standalone (`-i clip.mp4`, preserving audio & FPS) or chained down to `3 GB` VRAM.
+- **Native Ideogram 4.6 dev (T2I, multi-ref editing & masked inpainting):** Text-to-image, crisp typography, zero-mask editing with `--snapback`, and native pixel-masked inpainting / img2img (`--canvas`, `--mask`, `--denoise`, `--diff-diffusion`, `--facefix`, plus OpenAI `/v1/images/edits`). Runs on RTX 4090 in **`1.02 s`** DiT for masked inpainting, **`2.20 s`** at 1K T2I (`2.33 s` warm `tela serve`), **`4.05 s`** per `--ref` edit, and **`11.98 s`** at native 2K — streaming down to **`3 GB` VRAM**.
+- **Native 2D/3D upscaling (`--upscaler` & `--latent-upscaler`):** Built-in **RelayVSR** (`2.81–3.07 s` for 73f `1472×2624`, **`2.87×` faster than ComfyUI**, `0.88 s` 2D), **SeedVR2** (`3B INT8-ConvRot` + `7B Sharp` with default on-the-fly ConvRot-256 `INT8` or `:quant=bf16`, **`1.75×–2.02×` faster than ComfyUI**), and **TaoMate-RefVSR** (2-step H3 latent 2K video upscaler, **`32.6 s` total / `18.3 s` DiT on RTX 4090**, `73.1 s` on RTX 3090, fits in `12 GB` VRAM at `11.13 GiB` peak). Run standalone (`-i` / `--canvas`, preserving audio & FPS) or chained down to `3 GB` VRAM.
 - **Native Plato Keys (`--plato-key`) & dynamic encoder sizing:** Swap the `25.6 GB` `Qwen3-VL-32B` text encoder for any `Qwen3-VL` `8B`, `4B`, or `2B` checkpoint (`3.63 GB`, **−85.8% disk**) using a `41–81 MB` affine key (`tools/calibrate_plato_key.py`), cutting cold prompt encode **3.8–4.5×** (`8.1–9.7 s → 2.0–2.3 s`) while fitting Ref2VA and 16.82 MP stills inside **`2.51–2.83 GiB` VRAM**.
 - **3 GB VRAM and 8 GiB Host RAM scaling:** Roofline VRAM streaming and sharded NVMe `O_DIRECT` spillover run the full 54B stack under `2.82 GiB` VRAM and `3.57 GiB` host RAM with zero swap. Includes flat-VRAM [MultiDiffusion](https://arxiv.org/abs/2302.08113) up to 60 s+, localized inpainting, `--facefix`, lossless `--dub` video-to-audio dubbing, `--extend` video+audio continuation, composable `--guidance`/`--slg`, direct loading of unpruned Comfy-Org H3 checkpoints, reusable `--refmod` latents, `--shots` storyboards, decoder-free [pi-H3 1.5](https://huggingface.co/Lakonik/pi-H3) DWD, and native 16.82 MP stills via [Ostris 2D Image VAE](https://huggingface.co/ostris/ostris_h3_image_vae).
 - **Optional 4-bit low-VRAM quantization:** Universal `11.8 GB` [`MiniMax-H3-INT4`](https://huggingface.co/sfumato-ai/MiniMax-H3-INT4) / [`Viggle-Remake-INT4`](https://huggingface.co/sfumato-ai/Viggle-Remake-INT4) (`W4A8`, `34%–43%` less VRAM, Full-Hessian [HSVDQuant](https://arxiv.org/abs/2610.11315) + Hadamard-[GPTQ](https://arxiv.org/abs/2210.17323)), Blackwell `12.8 GB` [`MiniMax-H3-NVFP4`](https://huggingface.co/sfumato-ai/MiniMax-H3-NVFP4) / [`Viggle-Remake-NVFP4`](https://huggingface.co/sfumato-ai/Viggle-Remake-NVFP4) ([SmoothQuant](https://arxiv.org/abs/2211.10438), [AWQ](https://arxiv.org/abs/2306.00978), rank-32 [SVDQuant](https://arxiv.org/abs/2411.05007), [Four Over Six](https://arxiv.org/abs/2512.02010)), and optional 4-bit [Qwen3-VL](https://huggingface.co/Qwen) 32B text encoders.
@@ -72,7 +72,7 @@ The hero chart above compares `tela` against ComfyUI 0.45 in identical dense mod
 
 ### Ideogram 4.6 dev (T2I & Multi-Ref Image Editing)
 
-`tela` runs [**Ideogram 4.6 dev**](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-Comfy) natively in C++20/CUDA: 12-step text-to-image, zero-mask editing, multi-ref wardrobe transfers, LoRA `:fold`/`:branch`, and streaming down to `3 GB` VRAM. By default (`--snapback on`), untouched background pixels are locked directly to your input `--ref` photo so repeated edits stay sharp with zero VAE drift; pass `--snapback off` when you want to relight or replace the whole background.
+`tela` runs [**Ideogram 4.6 dev**](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-Comfy) natively in C++20/CUDA: text-to-image, zero-mask editing (`--snapback`), multi-ref wardrobe transfers, native masked inpainting & img2img (`--canvas`, `--mask`, `--denoise`, `--diff-diffusion`, `--facefix`, `/v1/images/edits`), LoRA `:fold`/`:branch`, and streaming down to `3 GB` VRAM. By default (`--snapback on`), untouched background pixels on `--ref` edits are locked directly to your input photo; pass `--snapback off` to relight or replace the whole background, or pass `--canvas` + `--mask` for strict pixel-masked inpainting (`1.02 s` DiT on RTX 4090).
 
 All examples below were rendered on an **RTX 4090 (`dit=int8 text=int8`)** — click any preview for the full lossless PNG ([HF dataset](https://huggingface.co/datasets/sfumato-ai/tela-showcase/tree/main/ideogram4-launch)):
 
@@ -92,6 +92,7 @@ All examples below were rendered on an **RTX 4090 (`dit=int8 text=int8`)** — c
 
 | Workload | GPU | DiT (`sample_ms`) | VAE (`decode_ms`) | CLI Render (`s=`) | True CLI Wall | Warm `tela serve` |
 |---|---|---:|---:|---:|---:|---:|
+| **`736×1024` Masked Inpaint** (`--canvas` + `--mask`, `denoise=0.90`) | **RTX 4090 (`sm_89`)** | **`1.02 s`** | **`144 ms`** | **`5.27 s`** | **`~5.5 s`** | **`~1.4 s`** |
 | **`1024×1024` T2I** (`TELA` 1K poster) | **RTX 4090 (`sm_89`)** | **`2.20–2.25 s`** | **`108 ms`** (`60 ms` warm) | **`3.52 s`** | **`3.84 s`** | **`2.33 s`** (`enc=0.03 s`) |
 | **`1024×1408` 1-Ref Edit** (`--snapback on`) | **RTX 4090 (`sm_89`)** | **`4.05 s`** | **`314 ms`** *(incl. snapback)* | **`5.68 s`** | **`~6.0 s`** | **`~4.4 s`** |
 | **`1024×1408` 1-Ref Relight** (`--snapback off`) | **RTX 4090 (`sm_89`)** | **`4.06 s`** | **`117 ms`** | **`5.47 s`** | **`~5.8 s`** | **`~4.2 s`** |
@@ -123,6 +124,12 @@ tela render --checkpoint ideogram_4.6_int8_convrot.safetensors --ref photo.png -
   --prompt "Change her denim jacket to a tailored charcoal wool blazer, keeping face, hair, and background unchanged." \
   -o edit_blazer.png
 
+# 3b. Native masked inpainting & img2img (1.02 s DiT on RTX 4090; works with --diff-diffusion & --facefix)
+tela render --checkpoint ideogram_4.6_int8_convrot.safetensors \
+  --canvas photo.png --mask mask.png:feather=20 --denoise 0.90 --seed 1489 \
+  --prompt "Candid film photograph of the woman holding a small fluffy orange tabby kitten matching the exact room lighting." \
+  -o inpaint_kitten.png
+
 # 4. Multi-ref fusion / outfit transfer (pass --snapback on to lock ref[0] scene, or --snapback off for new scene)
 tela render --checkpoint ideogram_4.6_int8_convrot.safetensors \
   --ref subject.png --ref outfit.png --ref courtyard.png --size 1024x1280 --snapback off --steps 12 --seed 42 \
@@ -148,6 +155,7 @@ See [`skills/tela/tasks/image-edit.md`](skills/tela/tasks/image-edit.md) for the
 
 - **RelayVSR (`--upscaler relayvsr` / `relayvsr-x4`):** 1-step keyframe `INT8-ConvRot` Wan2.2-5B DiT + per-frame Flash VAE using shared zero-spill WMMA 2D sliding-window attention (`kernels/attn/window2d.cu`). Runs at **`×2` or `×4`** from the matching checkpoint. Upscales 73 frames (`736×1312 → 1472×2624`) in **`3.07 s`** (`auto`, `5.97 GiB`) or **`2.81 s`** (`--vram-budget 3gb`, **`2.61 GiB`**, bit-exact) — **`2.63×–2.87×` faster than ComfyUI (`8.07 s`)** at `41.02 dB` / `0.983` SSIM, and **`0.88 s`** on 2D stills (`2244×2804`).
 - **SeedVR2 (`--upscaler seedvr2` / `seedvr2-7b`):** 1-step 3D shifted-window NaDiT + causal 3D EMA VAE + CIELAB/wavelet color matching. Defaults to **`×2` + `INT8-ConvRot`** (native pre-quantized 3B, or automatic on-the-fly ConvRot-256 INT8 on 7B Sharp FP16; pass `:quant=bf16` for BF16) — running **`1.75×–2.02×` faster than ComfyUI** (`62.7 s` 3B / `66.5 s` 7B INT8 / `76.8 s` 7B BF16 vs `116.9 s` / `134.5 s` on 73f `1472×2624`), and **`2.60–4.61 s`** on 2D stills.
+- **TaoMate-RefVSR (`--latent-upscaler upsampler.safetensors:x2`):** Native C++20/CUDA port of [`TaoLiveAIGC/TaoMate-RefVSR`](https://huggingface.co/TaoLiveAIGC/TaoMate-RefVSR), auto-detected from the upsampler checkpoint (`3D` spatial-residual latent upsampler + rank-128 Ref2VA LoRA + 2-step Euler refinement with locked audio). Upscales 73 frames (`576×1024 → 1152×2048` 2K) in **`32.6 s` total (`0.76 s` lift, `18.3 s` DiT) on RTX 4090**, **`73.1 s` on RTX 3090** (`1.83×` faster than SeedVR2 7B), and fits inside `--vram-budget 12gb` (`11.13 GiB` peak, zero DiT slowdown).
 
 All renders below ran on **RTX 4090 (`sm_89`)** with `0` hot register spills and `0.00 MiB` VRAM leak; click any preview for the full-resolution MP4 with audio (or PNG):
 
@@ -173,6 +181,14 @@ tela render --checkpoint minimax_h3_image_pruned_int8_convrot.safetensors \
   --quant dit=int8 --quant text=int8 --vram-budget 3gb \
   --frames 1 --size 1024x1376 --prompt @prompt.txt \
   --upscaler relayvsr -o out_2x.png
+
+# 3. TaoMate-RefVSR: 2K reference-guided H3 video upscaling (auto-detected from upsampler; 32.6 s on RTX 4090, fits in 12 GB VRAM)
+tela render --checkpoint minimax_h3_ref2va_pruned_int8_convrot.safetensors \
+  --quant dit=int8 --quant text=int8 \
+  --lora none --lora adapter.safetensors:1.0 \
+  --latent-upscaler upsampler.safetensors:x2 \
+  --canvas clip_576x1024.mp4 --ref sheet.png:0.92mp \
+  --spark on --prompt @prompt.txt -o clip_2k.mp4
 ```
 
 See [`docs/cli.md`](docs/cli.md) (`10d`) and [`skills/tela/tasks/upscale.md`](skills/tela/tasks/upscale.md) for explicit filepaths, modifiers (`:x<scale>`, `:quant=int8|bf16`, `:detail=`, `:interval=`, `:color-fix=`, `:batch=`, `:overlap=`, `:tile=`, `:vae=`), and `tela serve` HTTP `/v1/*` usage.
@@ -335,10 +351,14 @@ Turning on built-in Spark sparse attention adds a large speedup over dense atten
 
 ### Spectral Tracing (`--spectral`)
 
-`--spectral` implements [Spectral Tracing for Fast Diffusion](https://arxiv.org/abs/2612.12113) with [SPEED](https://arxiv.org/abs/2605.18736) DCT spectral noise expansion directly in C++20 and CUDA. Early noisy steps run at `0.65×` latent width and height, then lift cleanly to full resolution in 2D DCT frequency space before fine detail forms. It requires zero extra weights or calibration files, stacks directly on top of `--spark on`, and adds `+7` to `+9 MiB` VRAM.
+`--spectral off | on | speed` implements [Spectral Tracing for Fast Diffusion](https://arxiv.org/abs/2612.12113) with [SPEED](https://arxiv.org/abs/2605.18736) DCT spectral noise expansion directly in C++20 and CUDA. Early noisy steps run at `0.65×` latent width and height, then lift cleanly to full resolution in 2D DCT frequency space before fine detail forms. It requires zero extra weights or calibration files and stacks directly on top of `--spark on`.
+
+- **`--spectral on`:** Shrinks only the generated video on coarse steps while keeping `--ref` images and guide videos at full resolution on every step (`+7` to `+9 MiB` VRAM). Bare `--spectral` is equivalent to `--spectral on`. Accepts optional `:<delta>[:<min_scale>]` or explicit `:<schedule>` stages (`on:0.65@0,1.0@2`).
+- **`--spectral speed`:** On coarse steps, also shrinks dense `--ref` image and guide video latents via amplitude-preserving orthonormal 2D-DCT with aligned RoPE whenever dense references are `>= 10%` of total tokens (zero overhead on T2V and `--first-frame` I2V), then restores full resolution for all sharp detail steps. Accepts the same optional `:<delta>[:<min_scale>]` or explicit `:<schedule>` stages (`speed:0.65@0,1.0@2`). Measured on RTX 3090: **`−7.2%` to `−9.7%`** faster than `--spectral on` (**`−26%` to `−29%`** vs `--spectral off`), **`+0 B`** extra VRAM, and **`0.0 dB`** audio drift.
 
 ```bash
-tela render --prompt "..." --ref sheet.png --spark on --spectral -o out.mp4
+tela render --prompt "..." --ref sheet.png --spark on --spectral on -o out.mp4
+tela render --prompt "..." --ref sheet.png --ref guide.mp4 --spark on --spectral speed -o out_fast.mp4
 ```
 
 Measured on RTX 4090 with default INT8 DiT and INT8 text encoder, 6-step Pika `lcm`, `--spark on`, `73` frames, and warm prompt cache:
@@ -789,7 +809,7 @@ JOB_ID=$(curl -s -X POST http://127.0.0.1:8765/v1/videos \
 curl -s "http://127.0.0.1:8765/v1/videos/$JOB_ID/content" -o out.mp4
 ```
 
-For the full `/v1/*` API (`/v1/models`, `/v1/images/edits`, `/free`), see [`docs/cli.md`](docs/cli.md#persistent-server--tela-serve). For zero-dependency ComfyUI nodes talking to `tela serve`, see [`comfyui/README.md`](comfyui/README.md).
+For the full `/v1/*` API (`/v1/models`, `/v1/images/edits`, `/free`), see [`docs/cli.md`](docs/cli.md#persistent-server--tela-serve). For zero-dependency ComfyUI nodes talking to `tela serve`, see [`comfyui/README.md`](comfyui/README.md). Video `.mp4` output defaults to bit-exact `libx264`; add `--video-codec h264_nvenc --video-preset p4` for fast hardware NVENC encoding at `47.23 dB` PSNR vs `libx264`, or `--video-codec auto` to fall back to `libx264` automatically.
 
 #### API Key Authentication (`--api-key`)
 
@@ -819,6 +839,7 @@ curl -s http://127.0.0.1:8765/v1/models -H "Authorization: Bearer s3cret"   # or
 - [CLI Recipes, Context Windows, Server API, Flags & Env Vars](docs/cli.md)
 - [Native RefMods & Storyboards Guide](docs/refmod.md)
 - [Thin ComfyUI Custom Nodes (`comfyui/`)](comfyui/README.md)
+- [Tela Workspace](https://github.com/mangfufu/tela-workspace) is a community-maintained Windows WebUI for managing references, queuing video renders, and comparing upscaled clips.
 - [Performance Profiling (`nsys`, `[tela:perf]`, `perf_lint`)](docs/PERF_ENGINEERING.md)
 - [Contributing & Building from Source](CONTRIBUTING.md)
 - [Coding Style](docs/CODING_STYLE.md)
