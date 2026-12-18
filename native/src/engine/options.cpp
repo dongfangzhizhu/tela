@@ -616,6 +616,28 @@ std::filesystem::path preset_checkpoint(const std::filesystem::path& preset) {
   return {};
 }
 
+std::filesystem::path find_sibling_preset_for_checkpoint(const std::filesystem::path& default_preset_file,
+                                                         const std::filesystem::path& checkpoint) {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  const fs::path dir = default_preset_file.parent_path();
+  if (dir.empty() || !fs::is_directory(dir, ec) || ec) return {};
+  std::vector<fs::path> candidates;
+  for (const auto& entry : fs::directory_iterator(dir, ec)) {
+    if (ec) break;
+    std::error_code f_ec;
+    if (!fs::is_regular_file(entry.path(), f_ec) || f_ec) continue;
+    if (ascii_lower(entry.path().extension().string()) != ".txt") continue;
+    const fs::path canon = fs::weakly_canonical(entry.path(), f_ec);
+    if (!f_ec && canon == default_preset_file) continue;
+    candidates.push_back(canon.empty() ? entry.path() : canon);
+  }
+  std::sort(candidates.begin(), candidates.end());
+  for (const fs::path& candidate : candidates)
+    if (same_checkpoint(checkpoint, preset_checkpoint(candidate))) return candidate;
+  return {};
+}
+
 }
 
 Options parse_with_auto_preset(std::span<const std::string_view> pairs, Options base, bool allow_auto_preset,

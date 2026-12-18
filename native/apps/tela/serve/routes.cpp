@@ -1210,7 +1210,7 @@ void handle_get_route(serve_detail::ServerCore& s, const httplib::Request& req, 
     }
     return;
   }
-  if (handle_page(req, res)) return;
+  if (s.handle_page(req, res)) return;
   send_not_found_or_405(s, res, "GET", p);
 }
 
