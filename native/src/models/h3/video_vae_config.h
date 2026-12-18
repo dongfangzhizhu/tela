@@ -7,6 +7,8 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
+#include <filesystem>
 #include <type_traits>
 
 namespace tela::vae {
@@ -41,6 +43,29 @@ inline constexpr std::array<float, k_latent_channels> k_default_latents_std = {
     3.276226282119751f,   3.1627357006073f,     2.28168129920959475f, 2.6127843856811525f,
 };
 
+inline bool aligned16(const void* p) noexcept {
+  return p != nullptr && (reinterpret_cast<std::uintptr_t>(p) & 15u) == 0u;
+}
+
+struct VitFp16Layer {
+  __half *qkv_w = nullptr, *qkv_b = nullptr, *out_w = nullptr, *out_b = nullptr;
+  __half *w1_w = nullptr, *w1_b = nullptr, *w2_w = nullptr, *w2_b = nullptr;
+
+  static VitFp16Layer carve(Bump& b, int dim, int ff_dim) {
+    const int qkv_dim = dim * 3, ff_w1_dim = ff_dim * 2;
+    return {
+        .qkv_w = b.alloc<__half>(std::size_t(qkv_dim) * dim, 128),
+        .qkv_b = b.alloc<__half>(qkv_dim, 128),
+        .out_w = b.alloc<__half>(std::size_t(dim) * dim, 128),
+        .out_b = b.alloc<__half>(dim, 128),
+        .w1_w = b.alloc<__half>(std::size_t(ff_w1_dim) * dim, 128),
+        .w1_b = b.alloc<__half>(ff_w1_dim, 128),
+        .w2_w = b.alloc<__half>(std::size_t(dim) * ff_dim, 128),
+        .w2_b = b.alloc<__half>(dim, 128),
+    };
+  }
+};
+
 struct VitStaticDims {
   int layers = 0, dim = 0, reg_tokens = 0, proj_out_dim = 0;
   std::size_t align_f32 = 256, align_f16 = 256;
@@ -65,5 +90,7 @@ inline void carve_vit_static(Bump& b, StaticT& s, const VitStaticDims& d) {
   s.proj_out_w = b.alloc<__half>(std::size_t(d.proj_out_dim) * d.dim, d.align_f16);
   s.proj_out_b = b.alloc<ProjBiasT>(d.proj_out_dim, bias_align);
 }
+
+bool try_read_config_floats(const std::filesystem::path& config_dir, const char* key, int count, float* dst);
 
 }

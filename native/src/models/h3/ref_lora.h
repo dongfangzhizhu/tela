@@ -12,10 +12,24 @@
 #include <cstddef>
 #include <filesystem>
 #include <memory>
+#include <optional>
+#include <string>
 #include <string_view>
 #include <vector>
 
 namespace tela::model {
+
+// LoRA training metadata.
+struct RefLoraTraining {
+  std::string gazer;             // "" = undeclared, e.g. "codec"
+  std::optional<bool> vlm_drop;  // reference VLM dropping
+};
+
+// Reads LoRA metadata.
+RefLoraTraining read_ref_lora_training(const std::filesystem::path& file);
+
+// Needs codec gaze?
+bool ref_lora_needs_codec_gaze(const RefLoraTraining& training) noexcept;
 
 struct RefDims {
   int blocks = 0;
@@ -44,14 +58,14 @@ class RefLora {
   RefLora& operator=(const RefLora&) = delete;
 
   std::size_t scratch_bytes(int ref_rows) const;
-  bool has_block(int block) const noexcept { return block >= 0 && block < dims_.blocks && blocks_[block].bytes > 0; }
-  bool has_fc1(int block) const noexcept {
+  bool has_block(int block) const noexcept { return block >= 0 && block < dims_.blocks && blocks_[block].bytes > 0; }  bool has_fc1(int block) const noexcept {
     return block >= 0 && block < dims_.blocks && blocks_[block].slots[4].lora.rank > 0;
   }
   bool has_fc2(int block) const noexcept {
     return block >= 0 && block < dims_.blocks && blocks_[block].slots[5].lora.rank > 0;
   }
   std::size_t host_bytes() const noexcept { return pinned_ ? pinned_->size() : 0; }
+  const RefLoraTraining& training() const noexcept { return training_; }
 
   RefBlock acquire(int block, void* scratch, cudaStream_t compute);
   void release(int block, cudaStream_t compute);
@@ -84,6 +98,7 @@ class RefLora {
   };
 
   RefDims dims_{};
+  RefLoraTraining training_{};
   std::unique_ptr<Pinned> pinned_;
   std::vector<BlockMeta> blocks_;
   std::vector<int> piece_index_;

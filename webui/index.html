@@ -1,1215 +1,1231 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>tela WebUI</title>
 <style>
   :root {
-    --bg: #0e1014; --panel: #161a21; --panel-2: #1c2129; --line: #262c36;
-    --text: #dfe4ec; --dim: #8b95a5; --accent: #4ea1ff; --ok: #3ddc97;
-    --warn: #ffb454; --bad: #ff5f6d; --radius: 10px;
+    --bg: #0b0e14; --panel: #131822; --panel-2: #19202d; --line: #252e3f;
+    --text: #e6ebf4; --dim: #8b97ad; --accent: #56a8ff; --accent-2: #7cc0ff;
+    --ok: #3ddc97; --warn: #ffb454; --bad: #ff6470; --radius: 10px;
   }
   * { box-sizing: border-box; }
   body {
     margin: 0; background: var(--bg); color: var(--text);
-    font: 14px/1.55 "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+    font: 14px/1.55 "Inter", "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
     display: flex; min-height: 100vh;
   }
-  a { color: var(--accent); }
-  code, pre, .mono { font-family: "Cascadia Mono", Consolas, monospace; }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  code, pre, .mono { font-family: "Cascadia Mono", "JetBrains Mono", Consolas, monospace; }
 
-  nav { width: 200px; flex: 0 0 200px; background: var(--panel); border-right: 1px solid var(--line);
-        padding: 18px 12px; position: sticky; top: 0; height: 100vh; overflow-y: auto; }
-  nav h1 { font-size: 15px; margin: 0 0 4px 8px; letter-spacing: .5px; }
-  nav .sub { font-size: 11px; color: var(--dim); margin: 0 0 16px 8px; }
-  nav button { display: block; width: 100%; text-align: left; padding: 9px 12px; margin-bottom: 3px;
-               background: transparent; border: 0; border-radius: 8px; color: var(--dim);
-               font: inherit; cursor: pointer; }
-  nav button:hover { background: var(--panel-2); color: var(--text); }
-  nav button.on { background: rgba(78,161,255,.14); color: var(--accent); }
-  nav .dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--dim); margin-right: 8px; }
-  nav .dot.ok { background: var(--ok); } nav .dot.bad { background: var(--bad); }
+  nav {
+    width: 224px; flex: 0 0 224px; background: var(--panel); border-right: 1px solid var(--line);
+    padding: 18px 12px; position: sticky; top: 0; height: 100vh; overflow-y: auto;
+    display: flex; flex-direction: column;
+  }
+  .brand { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 0 8px 4px; }
+  .brand h1 { font-size: 16px; margin: 0; letter-spacing: .4px; font-weight: 700; }
+  .lang-btn {
+    background: var(--panel-2); border: 1px solid var(--line); color: var(--text);
+    border-radius: 6px; padding: 3px 8px; font-size: 11.5px; cursor: pointer;
+  }
+  .lang-btn:hover { border-color: var(--accent); color: var(--accent); }
+  nav .sub { font-size: 11.5px; color: var(--dim); margin: 0 0 14px 8px; display: flex; align-items: center; gap: 6px; }
+  nav button.tab {
+    display: block; width: 100%; text-align: left; padding: 9px 12px; margin-bottom: 3px;
+    background: transparent; border: 0; border-radius: 8px; color: var(--dim);
+    font: inherit; cursor: pointer; transition: background .15s, color .15s;
+  }
+  nav button.tab:hover { background: var(--panel-2); color: var(--text); }
+  nav button.tab.on { background: rgba(86,168,255,.15); color: var(--accent-2); font-weight: 600; }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--dim); flex: 0 0 8px; }
+  .dot.ok { background: var(--ok); } .dot.warn { background: var(--warn); } .dot.bad { background: var(--bad); }
   nav .sep { height: 1px; background: var(--line); margin: 10px 6px; }
+  .nav-foot { margin-top: auto; padding: 10px 8px 0; border-top: 1px solid var(--line); font-size: 11px; color: var(--dim); }
+  .nav-foot input { font-size: 11.5px; padding: 5px 7px; margin-top: 4px; }
 
-  main { flex: 1; padding: 22px 28px 70px; max-width: 1240px; }
+  main { flex: 1; padding: 24px 30px 72px; max-width: 1220px; min-width: 0; }
   section { display: none; } section.on { display: block; }
-  h2 { font-size: 17px; margin: 0 0 4px; }
-  .hint { color: var(--dim); font-size: 12.5px; margin: 0 0 14px; }
+  h2 { font-size: 18px; margin: 0 0 4px; font-weight: 650; }
+  h3 { font-size: 14px; margin: 0 0 10px; font-weight: 600; }
+  .hint { color: var(--dim); font-size: 12.5px; margin: 0 0 16px; }
 
-  .card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius);
-          padding: 14px 16px; margin-bottom: 14px; }
-  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(158px, 1fr)); gap: 10px 12px; }
+  .card {
+    background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius);
+    padding: 16px 18px; margin-bottom: 14px;
+  }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px 12px; }
   label { display: block; font-size: 12px; color: var(--dim); margin-bottom: 4px; }
   label .req { color: var(--bad); }
   input, select, textarea {
     width: 100%; background: var(--panel-2); border: 1px solid var(--line); color: var(--text);
-    border-radius: 8px; padding: 7px 9px; font: inherit; outline: none;
+    border-radius: 8px; padding: 7px 10px; font: inherit; outline: none;
   }
   input:focus, select:focus, textarea:focus { border-color: var(--accent); }
-  textarea { resize: vertical; min-height: 56px; }
+  textarea { resize: vertical; min-height: 58px; }
   input[type=file] { padding: 5px; font-size: 12px; }
-  .fhint { font-size: 11px; color: #6f7a8b; margin-top: 3px; }
+  .fhint { font-size: 11px; color: #75829a; margin-top: 3px; }
 
-  details.group { border: 1px solid var(--line); border-radius: 8px; margin-bottom: 8px; background: var(--panel-2); }
-  details.group > summary { cursor: pointer; padding: 8px 12px; font-size: 12.5px; color: var(--dim);
-                            user-select: none; list-style: none; display: flex; justify-content: space-between; }
+  details.group { border: 1px solid var(--line); border-radius: 8px; margin-bottom: 10px; background: rgba(25,32,45,.55); }
+  details.group > summary {
+    cursor: pointer; padding: 9px 12px; font-size: 12.5px; color: var(--text); font-weight: 500;
+    user-select: none; list-style: none; display: flex; justify-content: space-between; align-items: center;
+  }
   details.group > summary::-webkit-details-marker { display: none; }
-  details.group > summary::after { content: "展开"; font-size: 11px; color: #5a6373; }
-  details.group[open] > summary::after { content: "收起"; }
+  details.group > summary .chev { font-size: 11px; color: var(--dim); }
   details.group > .body { padding: 4px 12px 12px; }
 
-  button.act { background: var(--accent); color: #06121f; border: 0; border-radius: 8px;
-               padding: 9px 20px; font: inherit; font-weight: 600; cursor: pointer; }
+  button.act {
+    background: var(--accent); color: #05111f; border: 0; border-radius: 8px;
+    padding: 9px 22px; font: inherit; font-weight: 650; cursor: pointer;
+  }
   button.act:hover { filter: brightness(1.08); }
   button.act:disabled { opacity: .5; cursor: not-allowed; }
-  button.ghost { background: transparent; border: 1px solid var(--line); color: var(--text);
-                 border-radius: 8px; padding: 6px 12px; font: inherit; cursor: pointer; font-size: 12.5px; }
-  button.ghost:hover { border-color: var(--accent); color: var(--accent); }
+  button.ghost {
+    background: transparent; border: 1px solid var(--line); color: var(--text);
+    border-radius: 8px; padding: 6px 12px; font: inherit; cursor: pointer; font-size: 12.5px;
+  }
+  button.ghost:hover { border-color: var(--accent); color: var(--accent-2); }
+  button.danger:hover { border-color: var(--bad); color: var(--bad); }
   .actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
   .status { font-size: 12.5px; color: var(--dim); }
   .status.err { color: var(--bad); } .status.ok { color: var(--ok); } .status.warn { color: var(--warn); }
 
-  .kv { display: grid; grid-template-columns: 118px 1fr; gap: 6px 14px; font-size: 13px; }
+  .kv { display: grid; grid-template-columns: 150px 1fr; gap: 6px 14px; font-size: 13px; }
   .kv > div:nth-child(odd) { color: var(--dim); }
   table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
-  th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--line); }
+  th, td { text-align: left; padding: 8px; border-bottom: 1px solid var(--line); }
   th { color: var(--dim); font-weight: 500; }
-  td .mono { font-size: 12px; }
+  tr:hover td { background: rgba(86,168,255,.04); }
 
-  .out { margin-top: 14px; }
-  .out img, .out video { max-width: 100%; max-height: 62vh; border-radius: 8px;
-                         border: 1px solid var(--line); display: block; }
+  .out { margin-top: 16px; }
+  .out img, .out video {
+    max-width: 100%; max-height: 64vh; border-radius: 8px;
+    border: 1px solid var(--line); display: block; background: #000;
+  }
   .chips { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 10px; }
-  .chip { font-size: 11.5px; padding: 2px 9px; border-radius: 20px;
-          background: var(--panel-2); border: 1px solid var(--line); color: var(--dim); }
+  .chip {
+    font-size: 11.5px; padding: 2px 9px; border-radius: 20px;
+    background: var(--panel-2); border: 1px solid var(--line); color: var(--dim);
+  }
   .chip b { color: var(--text); font-weight: 600; }
-  .bar { height: 6px; background: var(--panel-2); border-radius: 4px; overflow: hidden; margin: 10px 0 6px; }
-  .bar > i { display: block; height: 100%; width: 0; background: var(--accent); transition: width .3s; }
-  .bar.indet > i { width: 35%; animation: slide 1.6s ease-in-out infinite; }
+  .bar { height: 7px; background: var(--panel-2); border-radius: 4px; overflow: hidden; margin: 10px 0 8px; }
+  .bar > i { display: block; height: 100%; width: 0; background: var(--accent); transition: width .25s; }
+  .bar.indet > i { width: 35%; animation: slide 1.5s ease-in-out infinite; }
   @keyframes slide { 0% { margin-left: -35%; } 100% { margin-left: 100%; } }
   .pill { display: inline-block; padding: 1px 8px; border-radius: 20px; font-size: 11px; border: 1px solid var(--line); }
   .pill.completed { color: var(--ok); border-color: rgba(61,220,151,.4); }
-  .pill.failed { color: var(--bad); border-color: rgba(255,95,109,.4); }
+  .pill.failed { color: var(--bad); border-color: rgba(255,100,112,.4); }
   .pill.in_progress, .pill.queued { color: var(--warn); border-color: rgba(255,180,84,.4); }
-  details.raw > summary { cursor: pointer; font-size: 12px; color: var(--dim); margin-top: 10px; }
-  .cmd { margin-top: 12px; border: 1px solid rgba(78,161,255,.35); border-radius: 8px;
-         background: rgba(78,161,255,.06); padding: 10px 12px; }
+
+  .cmd {
+    margin-top: 12px; border: 1px solid rgba(86,168,255,.3); border-radius: 8px;
+    background: rgba(86,168,255,.06); padding: 10px 12px;
+  }
   .cmd-head { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
-  .cmd-head .title { font-size: 12px; color: var(--accent); flex: 1; }
-  .cmd pre { margin: 0; max-height: 160px; background: #0b0d11; border-color: #1e242e;
-             white-space: pre-wrap; word-break: normal; overflow-wrap: anywhere; color: #cfe3ff; }
-  .cmd .note { font-size: 11px; color: #6f7a8b; margin-top: 6px; }
-  pre { background: var(--panel-2); border: 1px solid var(--line); border-radius: 8px;
-        padding: 10px; font-size: 11.5px; overflow: auto; max-height: 300px; margin: 8px 0 0; }
-  #docs pre { max-height: none; white-space: pre-wrap; word-break: break-word; }
-  .hist { display: flex; gap: 8px; overflow-x: auto; padding-bottom: 4px; }
-  .hist img { height: 76px; border-radius: 6px; border: 1px solid var(--line); display: block; }
+  .cmd-head .title { font-size: 12px; color: var(--accent-2); flex: 1; font-weight: 600; }
+  pre {
+    background: #0a0d12; border: 1px solid var(--line); border-radius: 8px;
+    padding: 10px; font-size: 11.5px; overflow: auto; max-height: 280px; margin: 6px 0 0;
+    white-space: pre-wrap; overflow-wrap: anywhere; color: #cfe3ff;
+  }
+  details.raw > summary { cursor: pointer; font-size: 12px; color: var(--dim); margin-top: 10px; }
+  .thumbs { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 6px; }
+  .thumbs img { height: 52px; border-radius: 6px; border: 1px solid var(--line); object-fit: cover; }
+
+  @media (max-width: 820px) {
+    body { flex-direction: column; }
+    nav { width: 100%; flex: none; height: auto; position: static; border-right: 0; border-bottom: 1px solid var(--line); }
+    main { padding: 16px; }
+  }
 </style>
 </head>
 <body>
 
 <nav>
-  <h1>tela WebUI</h1>
-  <p class="sub"><span id="navDot" class="dot"></span><span id="navState">连接中…</span></p>
-  <button data-tab="status" class="on">服务状态</button>
+  <div class="brand">
+    <h1>tela WebUI</h1>
+    <button class="lang-btn" id="btnLang" type="button">中文</button>
+  </div>
+  <p class="sub"><span id="navDot" class="dot"></span><span id="navState">Connecting...</span></p>
+  <button class="tab on" data-tab="status" data-i18n="tab_status"></button>
   <div class="sep"></div>
-  <button data-tab="t2i">文生图</button>
-  <button data-tab="edit">图生图 / 编辑</button>
-  <button data-tab="t2v">文生视频</button>
-  <button data-tab="i2v">图生视频</button>
+  <button class="tab" data-tab="t2i" data-i18n="tab_t2i"></button>
+  <button class="tab" data-tab="edit" data-i18n="tab_edit"></button>
+  <button class="tab" data-tab="t2v" data-i18n="tab_t2v"></button>
+  <button class="tab" data-tab="i2v" data-i18n="tab_i2v"></button>
   <div class="sep"></div>
-  <button data-tab="jobs">任务列表</button>
-  <button data-tab="docs">参数速查</button>
+  <button class="tab" data-tab="jobs" data-i18n="tab_jobs"></button>
+  <div class="nav-foot">
+    <label for="apiKeyInput" data-i18n="api_key_label"></label>
+    <input id="apiKeyInput" type="password" autocomplete="off" />
+  </div>
 </nav>
 
 <main>
-
-<section id="status" class="on">
-  <h2>服务状态</h2>
-  <p class="hint"><span class="mono">GET /health</span> · <span class="mono">GET /v1/models</span> · <span class="mono">POST /free</span></p>
-  <div class="card">
-    <div class="actions" style="margin-bottom:12px">
-      <button class="ghost" id="btnHealth">刷新</button>
-      <button class="ghost" id="btnFree">释放显存</button>
-      <span class="status" id="healthMsg"></span>
+  <section id="status" class="on">
+    <h2 data-i18n="tab_status"></h2>
+    <p class="hint" data-i18n="status_hint"></p>
+    <div class="card">
+      <div class="actions" style="margin-bottom:12px">
+        <button class="ghost" id="btnHealth" type="button" data-i18n="btn_refresh"></button>
+        <button class="ghost" id="btnFree" type="button" data-i18n="btn_free_vram"></button>
+        <span class="status" id="healthMsg"></span>
+      </div>
+      <div class="bar"><i id="vramBar"></i></div>
+      <div class="kv" id="healthKv"></div>
     </div>
-    <div class="bar"><i id="vramBar"></i></div>
-    <div class="kv" id="healthKv"><div>状态</div><div>—</div></div>
-  </div>
-  <div class="card">
-    <h2 style="font-size:14px;margin-bottom:10px">可用 checkpoint</h2>
-    <table>
-      <thead><tr><th>id</th><th>格式</th><th>大小</th></tr></thead>
-      <tbody id="modelsBody"><tr><td colspan="3" class="status">加载中…</td></tr></tbody>
-    </table>
-  </div>
-</section>
-
-<section id="t2i">
-  <h2>文生图</h2>
-  <p class="hint"><span class="mono">POST /v1/images/generations</span> · 同步返回；挂参考图即为图生图。</p>
-  <div class="card"><div class="form" data-mode="t2i"></div><div class="out" data-out="t2i"></div></div>
-</section>
-
-<section id="edit">
-  <h2>图生图 / 编辑</h2>
-  <p class="hint"><span class="mono">POST /v1/images/edits</span> · 必须带参考图，可选 mask（白色为编辑区域）。</p>
-  <div class="card"><div class="form" data-mode="edit"></div><div class="out" data-out="edit"></div></div>
-</section>
-
-<section id="t2v">
-  <h2>文生视频</h2>
-  <p class="hint"><span class="mono">POST /v1/videos</span> → 202 异步任务，前端轮询 <span class="mono">GET /v1/videos/&lt;id&gt;</span>。24 fps。</p>
-  <div class="card"><div class="form" data-mode="t2v"></div><div class="out" data-out="t2v"></div></div>
-</section>
-
-<section id="i2v">
-  <h2>图生视频</h2>
-  <p class="hint">首帧走 <span class="mono">input_reference</span>，末帧走 <span class="mono">ref</span>；也可直接填服务器本地路径（<span class="mono">first_frame</span> / <span class="mono">last_frame</span>）。</p>
-  <div class="card"><div class="form" data-mode="i2v"></div><div class="out" data-out="i2v"></div></div>
-</section>
-
-<section id="jobs">
-  <h2>任务列表</h2>
-  <p class="hint"><span class="mono">GET /v1/videos</span> · 每 3 秒刷新 · <span class="mono">DELETE /v1/videos/&lt;id&gt;</span>
-    · 只列出本浏览器提交的任务（局域网多人共用时互不可见）</p>
-  <div class="card">
-    <div class="actions" style="margin-bottom:12px">
-      <button class="ghost" id="btnJobs">刷新</button>
-      <button class="ghost" id="btnPurge">清理已完成</button>
-      <span class="status" id="jobsMsg"></span>
+    <div class="card">
+      <h3 data-i18n="models_title"></h3>
+      <table>
+        <thead>
+          <tr>
+            <th data-i18n="col_model_id"></th>
+            <th data-i18n="col_object"></th>
+            <th data-i18n="col_action"></th>
+          </tr>
+        </thead>
+        <tbody id="modelsBody"></tbody>
+      </table>
     </div>
-    <table>
-      <thead><tr><th>id</th><th>状态</th><th>进度</th><th>尺寸</th><th>帧</th><th>耗时</th><th></th></tr></thead>
-      <tbody id="jobsBody"><tr><td colspan="7" class="status">加载中…</td></tr></tbody>
-    </table>
-  </div>
-</section>
+  </section>
 
-<section id="docs">
-  <h2>参数速查</h2>
-  <p class="hint">表单覆盖引擎 HTTP 层的全部字段；<span class="mono">options</span> 通道还能直接传 CLI 键值对。</p>
-  <div class="card">
-    <h2 style="font-size:14px">一、HTTP 一等字段</h2>
-    <pre id="docsHttp"></pre>
-  </div>
-  <div class="card">
-    <h2 style="font-size:14px">二、options 可传的 CLI 键</h2>
-    <pre id="docsCli"></pre>
-  </div>
-  <div class="card">
-    <h2 style="font-size:14px">三、终端复现</h2>
-    <pre>每条生成命令下方都会给出等价的 tela render 命令行，可直接复制或下载 .bat 运行。
+  <section id="t2i">
+    <h2 data-i18n="tab_t2i"></h2>
+    <p class="hint" data-i18n="t2i_hint"></p>
+    <div class="card"><div class="form" data-mode="t2i"></div><div class="out" data-out="t2i"></div></div>
+  </section>
 
-  非 ASCII 提示词   自动落盘为 UTF-8 文件，命令里是 --prompt @&lt;file&gt;。
-                    把中文内联进命令行（手敲或批处理）会被 cmd 的 ANSI 代码页
-                    破坏，且不报错——画面会跑偏。
-  .bat 编码         服务端按 GBK 生成并写死项目绝对路径。cmd 按控制台代码页
-                    读批处理，UTF-8 会读坏；批处理里加 chcp 65001 会让 cmd
-                    的文件偏移错位，把后面几行读乱。
-  显存独占          引擎一次要占 21 GB / 25.8 GB。CLI 渲染和 tela serve 不能
-                    同时跑，会把先起的那个挤掉（表现为 /health 连不上）。
-  输出路径          -o 的扩展名决定格式（.png / .mp4），与 response_format 无关。</pre>
-  </div>
-</section>
+  <section id="edit">
+    <h2 data-i18n="tab_edit"></h2>
+    <p class="hint" data-i18n="edit_hint"></p>
+    <div class="card"><div class="form" data-mode="edit"></div><div class="out" data-out="edit"></div></div>
+  </section>
 
+  <section id="t2v">
+    <h2 data-i18n="tab_t2v"></h2>
+    <p class="hint" data-i18n="t2v_hint"></p>
+    <div class="card"><div class="form" data-mode="t2v"></div><div class="out" data-out="t2v"></div></div>
+  </section>
+
+  <section id="i2v">
+    <h2 data-i18n="tab_i2v"></h2>
+    <p class="hint" data-i18n="i2v_hint"></p>
+    <div class="card"><div class="form" data-mode="i2v"></div><div class="out" data-out="i2v"></div></div>
+  </section>
+
+  <section id="jobs">
+    <h2 data-i18n="tab_jobs"></h2>
+    <p class="hint" data-i18n="jobs_hint"></p>
+    <div class="card">
+      <div class="actions" style="margin-bottom:12px">
+        <button class="ghost" id="btnJobs" type="button" data-i18n="btn_refresh"></button>
+        <button class="ghost danger" id="btnPurge" type="button" data-i18n="btn_purge"></button>
+        <span class="status" id="jobsMsg"></span>
+      </div>
+      <table>
+        <thead>
+          <tr>
+            <th>ID</th>
+            <th data-i18n="col_status"></th>
+            <th data-i18n="col_progress"></th>
+            <th data-i18n="col_size"></th>
+            <th data-i18n="col_frames"></th>
+            <th data-i18n="col_elapsed"></th>
+            <th></th>
+          </tr>
+        </thead>
+        <tbody id="jobsBody"></tbody>
+      </table>
+      <div class="out" id="jobsPreview"></div>
+    </div>
+  </section>
 </main>
+
+<datalist id="dl_sizes">
+  <option value="512x512"></option><option value="736x1024"></option><option value="1024x736"></option>
+  <option value="1024x1024"></option><option value="1280x736"></option><option value="736x1280"></option>
+  <option value="0.92mp"></option><option value="1.5mp"></option><option value="auto"></option>
+</datalist>
+<datalist id="dl_refCache">
+  <option value="off"></option><option value="auto"></option><option value="dna"></option><option value="dna:0,3"></option>
+</datalist>
 
 <script>
 "use strict";
 
-/* ============================================================================
-   参数 schema：一处定义，四个页面共用，字段名与 serve.h 的解析严格对应。
-   t: textarea | text | number | select | models | lines
-   modes: 缺省 = 所有页面
-   ========================================================================== */
+const I18N = {
+  en: {
+    lang_toggle: "中文",
+    connecting: "Connecting...",
+    connected: "Online",
+    loading: "Loading weights...",
+    disconnected: "Offline",
+    tab_status: "Service Status",
+    tab_t2i: "Text to Image",
+    tab_edit: "Image Edit / Inpaint",
+    tab_t2v: "Text to Video",
+    tab_i2v: "Image / Video to Video",
+    tab_jobs: "Video Jobs",
+    api_key_label: "API Key (optional)",
+    api_key_ph: "Bearer token if --api-key is set",
+    status_hint: "GET /health · GET /v1/models · POST /free — Drop any custom index.html into webui/ to replace this UI.",
+    t2i_hint: "POST /v1/images/generations — Synchronous image generation; attach reference images for Ref2I.",
+    edit_hint: "POST /v1/images/edits — Reference-conditioned edit or localized inpainting with mask.",
+    t2v_hint: "POST /v1/videos — Async 24 fps video+audio generation with live progress. Separate context-window beats with ||.",
+    i2v_hint: "POST /v1/videos — First-frame (input_reference), optional last-frame, guide video, or audio reference.",
+    jobs_hint: "GET /v1/videos — Scoped to this browser's X-Tela-Client ID. Auto-refreshes every 3s while open.",
+    btn_refresh: "Refresh",
+    btn_free_vram: "Free VRAM",
+    btn_purge: "Clear Finished",
+    btn_generate: "Generate",
+    btn_running: "Running...",
+    btn_reset: "Reset",
+    btn_copy: "Copy",
+    btn_copied: "Copied",
+    btn_download: "Download",
+    btn_view: "View",
+    btn_delete: "Delete",
+    btn_use_model: "Use",
+    models_title: "Installed Checkpoints",
+    col_model_id: "Model ID",
+    col_object: "Type",
+    col_action: "Action",
+    col_status: "Status",
+    col_progress: "Progress",
+    col_size: "Size",
+    col_frames: "Frames",
+    col_elapsed: "Elapsed",
+    kv_status: "Status",
+    kv_version: "Version",
+    kv_gpu: "GPU",
+    kv_vram: "VRAM",
+    kv_residency: "Residency",
+    kv_renders: "Renders",
+    kv_jobs: "Queue / Active",
+    opt_default: "Default",
+    expand: "Expand",
+    collapse: "Collapse",
+    grp_files: "Media Uploads",
+    grp_prompt: "Prompt",
+    grp_model: "Model & Size",
+    grp_sample: "Sampling",
+    grp_img_out: "Image Output",
+    grp_vid_out: "Video & Audio Output",
+    grp_inpaint: "Inpaint & Mask",
+    grp_perf: "Acceleration & Caching",
+    grp_window: "Context Windows",
+    grp_control: "ControlNet, Upscaler, Dial & RefMod",
+    grp_extra: "Extra CLI Options",
+    f_prompt: "Prompt",
+    f_prompt_ph: "Describe scene, subject, lighting, camera motion, or sound...",
+    f_neg: "Negative Prompt (prompt_neg)",
+    f_neg_ph: "blurry, low quality, watermark, deformed hands",
+    f_model: "Model (checkpoint)",
+    f_model_hint: "Matches /v1/models ID; empty uses server default",
+    f_size: "Size",
+    f_size_hint: "WxH (multiple of 32), <float>mp, or auto",
+    f_width: "Width",
+    f_height: "Height",
+    f_steps: "Steps",
+    f_seed: "Seed (-1 = random)",
+    f_cfg: "CFG Scale",
+    f_sampler: "Sampler",
+    f_out_fmt: "Output Format",
+    f_resp_fmt: "Response Format",
+    f_seconds: "Seconds",
+    f_seconds_hint: "frames = seconds * 24 (overridden if Frames is set)",
+    f_frames: "Frames",
+    f_frames_ph: ">= 5 (overrides seconds)",
+    f_audio: "Audio Mode",
+    f_audio_win: "Audio Window (ms)",
+    f_audio_win_ph: "e.g. 500-2000 (with forced audio)",
+    f_crf: "CRF (0-51)",
+    f_pix_fmt: "Pixel Format",
+    f_kf_until: "keyframe_until (0-1)",
+    f_pins: "Pins (frame indices)",
+    f_pins_ph: "e.g. 0,45",
+    f_remake: "Remake Mode",
+    f_denoise: "Denoise (0-1)",
+    f_diff_diff: "Differential Diffusion",
+    f_facefix: "FaceFix",
+    f_mask_invert: "Mask Invert",
+    f_mask_grow: "Mask Grow (px)",
+    f_mask_feather: "Mask Feather (px)",
+    f_spark: "Spark Attention",
+    f_step_cache: "Step Cache",
+    f_ref_tokens: "Ref Tokens",
+    f_ref_cache: "Ref Cache",
+    f_win_frames: "Window Frames",
+    f_win_overlap: "Window Overlap",
+    f_win_rope: "Window RoPE",
+    f_win_blend: "Window Blend",
+    f_controlnet: "ControlNet",
+    f_controlnet_ph: "name.safetensors[:strength[:start[:end]]]",
+    f_upscaler: "Upscaler",
+    f_upscaler_ph: "name.safetensors[:scale] or off",
+    f_dial: "Dial Steering",
+    f_dial_ph: "dial_name[:strength]",
+    f_refmod: "RefMod",
+    f_refmod_ph: "refmod_name[:strength]",
+    f_options: "Extra options (one key=value per line)",
+    f_options_ph: "spark-topk=0.15\nknots=1,0.5,0",
+    up_refs: "Reference Images (optional, multi-select)",
+    up_edit_img: "Source / Reference Images (required)",
+    up_mask: "Inpaint Mask (optional, white = edit)",
+    up_first: "First Frame / Reference Images (required)",
+    up_last: "Last Frame (optional)",
+    up_control: "Control Image / Video (optional)",
+    up_audio: "Audio Reference (optional)",
+    msg_no_models: "No checkpoints found.",
+    msg_no_jobs: "No video jobs yet.",
+    msg_need_prompt: "Please enter a prompt.",
+    msg_need_file: "Please upload the required image.",
+    msg_freed: "VRAM freed",
+    msg_submitting: "Submitting request...",
+    msg_rendering: "Rendering...",
+    msg_queued: "Queued",
+    msg_done: "Completed",
+    cli_title: "Equivalent CLI Command",
+    raw_json: "Raw JSON Response",
+    selected_files: (n, names) => `${n} selected: ${names}`,
+  },
+  zh: {
+    lang_toggle: "EN",
+    connecting: "连接中...",
+    connected: "在线",
+    loading: "加载权重中...",
+    disconnected: "离线",
+    tab_status: "服务状态",
+    tab_t2i: "文生图",
+    tab_edit: "图生图 / 局部重绘",
+    tab_t2v: "文生视频",
+    tab_i2v: "图 / 视频生视频",
+    tab_jobs: "视频任务",
+    api_key_label: "API Key（可选）",
+    api_key_ph: "启用 --api-key 时填写",
+    status_hint: "GET /health · GET /v1/models · POST /free — 将任意自定义 index.html 放入 webui/ 目录即可替换本页面。",
+    t2i_hint: "POST /v1/images/generations — 同步生成图片；上传参考图即支持多图参考生图。",
+    edit_hint: "POST /v1/images/edits — 参考图编辑或结合蒙版（Mask）的局部重绘。",
+    t2v_hint: "POST /v1/videos — 异步 24fps 音视频联合生成，支持实时进度；长视频分窗提示词可用 || 分隔。",
+    i2v_hint: "POST /v1/videos — 支持首帧（input_reference）、末帧、参考视频与音频参考。",
+    jobs_hint: "GET /v1/videos — 按浏览器 X-Tela-Client 隔离，停留本页每 3 秒自动刷新。",
+    btn_refresh: "刷新",
+    btn_free_vram: "释放显存",
+    btn_purge: "清理已完成",
+    btn_generate: "开始生成",
+    btn_running: "生成中...",
+    btn_reset: "重置",
+    btn_copy: "复制",
+    btn_copied: "已复制",
+    btn_download: "下载",
+    btn_view: "查看",
+    btn_delete: "删除",
+    btn_use_model: "选用",
+    models_title: "已安装模型（Checkpoints）",
+    col_model_id: "模型 ID",
+    col_object: "类型",
+    col_action: "操作",
+    col_status: "状态",
+    col_progress: "进度",
+    col_size: "尺寸",
+    col_frames: "帧数",
+    col_elapsed: "耗时",
+    kv_status: "状态",
+    kv_version: "版本",
+    kv_gpu: "GPU",
+    kv_vram: "显存",
+    kv_residency: "驻留层",
+    kv_renders: "累计渲染",
+    kv_jobs: "排队 / 进行中",
+    opt_default: "默认",
+    expand: "展开",
+    collapse: "收起",
+    grp_files: "媒体上传",
+    grp_prompt: "提示词",
+    grp_model: "模型与尺寸",
+    grp_sample: "采样参数",
+    grp_img_out: "图像输出",
+    grp_vid_out: "视频与音频输出",
+    grp_inpaint: "重绘与蒙版",
+    grp_perf: "加速与缓存",
+    grp_window: "上下文分窗",
+    grp_control: "ControlNet / 超分 / Dial / RefMod",
+    grp_extra: "扩展 CLI 参数",
+    f_prompt: "提示词（Prompt）",
+    f_prompt_ph: "描述画面主体、光影、镜头运动与声音...",
+    f_neg: "负提示词（prompt_neg）",
+    f_neg_ph: "blurry, low quality, watermark, deformed hands",
+    f_model: "模型（Checkpoint）",
+    f_model_hint: "对应 /v1/models 的 ID，留空使用服务端默认模型",
+    f_size: "尺寸（Size）",
+    f_size_hint: "WxH（32 的倍数）、<浮点>mp 或 auto",
+    f_width: "宽度",
+    f_height: "高度",
+    f_steps: "步数（Steps）",
+    f_seed: "随机种子（-1 = 随机）",
+    f_cfg: "CFG 强度",
+    f_sampler: "采样器（Sampler）",
+    f_out_fmt: "输出格式",
+    f_resp_fmt: "返回方式",
+    f_seconds: "时长（秒）",
+    f_seconds_hint: "帧数 = 秒数 × 24（若填写帧数则以帧数为准）",
+    f_frames: "帧数（Frames）",
+    f_frames_ph: ">= 5，覆盖时长",
+    f_audio: "音频模式",
+    f_audio_win: "音频锁定窗口（ms）",
+    f_audio_win_ph: "如 500-2000（配合 forced）",
+    f_crf: "CRF（0-51）",
+    f_pix_fmt: "像素格式",
+    f_kf_until: "keyframe_until（0-1）",
+    f_pins: "参考帧钉选（pins）",
+    f_pins_ph: "如 0,45",
+    f_remake: "Remake 模式",
+    f_denoise: "重绘幅度（denoise）",
+    f_diff_diff: "差分扩散（diff-diffusion）",
+    f_facefix: "人脸精修（facefix）",
+    f_mask_invert: "蒙版反转",
+    f_mask_grow: "蒙版膨胀（px）",
+    f_mask_feather: "蒙版羽化（px）",
+    f_spark: "Spark 稀疏注意力",
+    f_step_cache: "步间缓存（step-cache）",
+    f_ref_tokens: "参考 Token 策略",
+    f_ref_cache: "参考缓存（ref-cache）",
+    f_win_frames: "分窗帧数",
+    f_win_overlap: "分窗重叠帧",
+    f_win_rope: "分窗 RoPE",
+    f_win_blend: "分窗融合策略",
+    f_controlnet: "ControlNet",
+    f_controlnet_ph: "name.safetensors[:强度[:起[:止]]]",
+    f_upscaler: "超分模型（Upscaler）",
+    f_upscaler_ph: "name.safetensors[:倍率] 或 off",
+    f_dial: "Dial 引导向量",
+    f_dial_ph: "dial_name[:强度]",
+    f_refmod: "RefMod 概念包",
+    f_refmod_ph: "refmod_name[:强度]",
+    f_options: "附加 options（每行一条 key=value）",
+    f_options_ph: "spark-topk=0.15\nknots=1,0.5,0",
+    up_refs: "参考图（可选，支持多选）",
+    up_edit_img: "原图 / 参考图（必填）",
+    up_mask: "局部重绘蒙版（可选，白色为重绘区）",
+    up_first: "首帧 / 参考图（必填）",
+    up_last: "末帧（可选）",
+    up_control: "控制图 / 控制视频（可选）",
+    up_audio: "参考音频（可选）",
+    msg_no_models: "未发现可用模型。",
+    msg_no_jobs: "暂无视频任务。",
+    msg_need_prompt: "请输入提示词。",
+    msg_need_file: "请先上传必填图片。",
+    msg_freed: "显存已释放",
+    msg_submitting: "正在提交任务...",
+    msg_rendering: "渲染中...",
+    msg_queued: "排队中",
+    msg_done: "已完成",
+    cli_title: "等价终端命令",
+    raw_json: "原始 JSON 响应",
+    selected_files: (n, names) => `已选 ${n} 个：${names}`,
+  },
+};
 
-const QUANT_DIT = ["", "bf16", "int8", "w4a4", "w4a8", "nvfp4", "nvfp4a8"];
+function detectInitialLang() {
+  const saved = localStorage.getItem("tela_webui_lang");
+  if (saved === "en" || saved === "zh") return saved;
+  const nav = (navigator.language || navigator.userLanguage || "en").toLowerCase();
+  return nav.startsWith("zh") ? "zh" : "en";
+}
+
+function getClientId() {
+  let id = localStorage.getItem("tela_client_id");
+  if (!id) {
+    id = "ui_" + Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
+    localStorage.setItem("tela_client_id", id);
+  }
+  return id;
+}
+
+const state = {
+  lang: detectInitialLang(),
+  clientId: getClientId(),
+  models: [],
+  tab: "status",
+  jobsTimer: null,
+};
+
+const t = (key, ...args) => {
+  const val = (I18N[state.lang] && I18N[state.lang][key]) ?? I18N.en[key] ?? key;
+  return typeof val === "function" ? val(...args) : val;
+};
+
+const SAMPLERS = ["", "lcm", "euler", "piflow", "res_multistep", "res_2s", "er_sde", "euler_ancestral", "dpmpp_2m", "dpmpp_2m_sde", "dpmpp_3m_sde"];
 
 const SCHEMA = [
   {
-    name: "提示词", open: true, fields: [
-      { k: "prompt", t: "textarea", label: "prompt", rows: 3, req: true,
-        ph: "描述画面内容 / 镜头运动" },
-      { k: "negative_prompt", t: "textarea", label: "negative_prompt（负提示词）", rows: 2,
-        ph: "blurry, low quality, watermark, extra fingers",
-        hint: "服务端同时接受别名 prompt_neg；留空则用引擎默认" },
+    id: "prompt", nameKey: "grp_prompt", open: true, fields: [
+      { k: "prompt", t: "textarea", labelKey: "f_prompt", phKey: "f_prompt_ph", rows: 3, req: true },
+      { k: "prompt_neg", t: "textarea", labelKey: "f_neg", phKey: "f_neg_ph", rows: 2 },
     ],
   },
   {
-    name: "模型与尺寸", open: true, fields: [
-      { k: "model", t: "models", label: "model（checkpoint）",
-        hint: "对应 /v1/models 的 id，留空走预设默认" },
-      { k: "size", t: "text", label: "size", list: "sizes", ph: "1024x1024 / 0.92mp / auto",
-        hint: "宽高须为 32 的倍数；填了 width+height 时 size 不再生效" },
-      { k: "width", t: "number", label: "width", ph: "覆盖 size", hint: "需与 height 同时填写" },
-      { k: "height", t: "number", label: "height", ph: "覆盖 size", hint: "需与 width 同时填写" },
+    id: "model", nameKey: "grp_model", open: true, fields: [
+      { k: "model", t: "models", labelKey: "f_model", hintKey: "f_model_hint" },
+      { k: "size", t: "text", labelKey: "f_size", hintKey: "f_size_hint", list: "sizes", ph: "736x1024 / 0.92mp / auto" },
+      { k: "width", t: "number", labelKey: "f_width", ph: "736" },
+      { k: "height", t: "number", labelKey: "f_height", ph: "1024" },
     ],
   },
   {
-    name: "采样", open: true, fields: [
-      { k: "steps", t: "number", label: "steps", val: 8, min: 1 },
-      { k: "seed", t: "number", label: "seed（-1 = 随机）", val: 42 },
-      { k: "cfg", t: "number", label: "cfg / guidance_scale", step: "0.1", ph: "默认" },
-      { k: "sampler", t: "select", label: "sampler", opts: ["", "lcm", "euler", "piflow"] },
+    id: "sample", nameKey: "grp_sample", open: true, fields: [
+      { k: "steps", t: "number", labelKey: "f_steps", val: 8, min: 1 },
+      { k: "seed", t: "number", labelKey: "f_seed", val: 42 },
+      { k: "cfg", t: "number", labelKey: "f_cfg", step: "0.1", min: 0, ph: "1.0" },
+      { k: "sampler", t: "select", labelKey: "f_sampler", opts: SAMPLERS },
     ],
   },
   {
-    name: "量化 quant（7 个部件）", open: false, fields: [
-      { k: "q:dit", t: "select", label: "dit", opts: QUANT_DIT },
-      { k: "q:vae-video-dec", t: "select", label: "vae-video-dec", opts: ["", "int8", "int8:bf16", "int4"] },
-      { k: "q:vae-video-enc", t: "select", label: "vae-video-enc", opts: ["", "int8", "fp16"] },
-      { k: "q:text", t: "select", label: "text", opts: ["", "int8", "int4"] },
-      { k: "q:attn", t: "select", label: "attn", opts: ["", "fp4", "fp8", "int8"] },
-      { k: "q:attn-dense", t: "select", label: "attn-dense", opts: ["", "f16", "fp4", "fp8", "int8"] },
-      { k: "q:attn-sparse", t: "select", label: "attn-sparse", opts: ["", "fp4", "fp8", "int8"] },
-    ],
-    note: "多项合并成 quant 数组，例如 [\"dit=int8\",\"vae-video-dec=int8\"]；全空则由权重元数据自动判定。",
-  },
-  {
-    name: "图像输出", open: true, modes: ["t2i", "edit"], fields: [
-      { k: "output_format", t: "select", label: "output_format", opts: ["", "png", "jpeg", "webp"] },
-      { k: "response_format", t: "select", label: "response_format", opts: ["b64_json", "url"],
-        hint: "url 模式返回 /v1/images/<id>/content，已由本代理转发" },
-      { k: "n", t: "number", label: "n", val: 1, min: 1, max: 1, hint: "引擎只支持 1，其他值返回 400" },
-      { k: "image_vae", t: "text", label: "image_vae", list: "imageVae", ph: "auto / off / 路径",
-        hint: "静帧解码器选择" },
+    id: "img_out", nameKey: "grp_img_out", open: true, modes: ["t2i", "edit"], fields: [
+      { k: "output_format", t: "select", labelKey: "f_out_fmt", opts: ["", "png", "jpeg", "webp"] },
+      { k: "response_format", t: "select", labelKey: "f_resp_fmt", opts: ["b64_json", "url"] },
     ],
   },
   {
-    name: "视频输出", open: true, modes: ["t2v", "i2v"], fields: [
-      { k: "seconds", t: "number", label: "seconds", step: "0.5", val: 1.5,
-        hint: "帧数 = seconds × 24；与 frames 同时给时以 frames 为准" },
-      { k: "frames", t: "number", label: "frames", min: 5, ph: "≥ 5，覆盖 seconds" },
-      { k: "audio", t: "select", label: "audio", opts: ["", "generate", "forced", "none"] },
-      { k: "crf", t: "number", label: "crf", min: 0, max: 51, ph: "0–51，越小越清晰" },
-      { k: "pix_fmt", t: "select", label: "pix_fmt", opts: ["", "yuv420p", "yuv444p"] },
-      { k: "keyframe_until", t: "number", label: "keyframe_until", step: "0.05", min: 0, max: 1,
-        hint: "0–1，参考帧作用区间" },
-      { k: "pins", t: "text", label: "pins", ph: "0,45", hint: "钉住的帧索引；每个参考图一个，多图时数量必须一致" },
-      { k: "remake", t: "select", label: "remake", opts: ["", "on", "off"] },
+    id: "vid_out", nameKey: "grp_vid_out", open: true, modes: ["t2v", "i2v"], fields: [
+      { k: "seconds", t: "number", labelKey: "f_seconds", hintKey: "f_seconds_hint", step: "0.5", val: 3 },
+      { k: "frames", t: "number", labelKey: "f_frames", phKey: "f_frames_ph", min: 5 },
+      { k: "audio", t: "select", labelKey: "f_audio", opts: ["", "generate", "forced", "none"] },
+      { k: "audio_window", t: "text", labelKey: "f_audio_win", phKey: "f_audio_win_ph" },
+      { k: "crf", t: "number", labelKey: "f_crf", min: 0, max: 51, ph: "16" },
+      { k: "pix_fmt", t: "select", labelKey: "f_pix_fmt", opts: ["", "yuv420p", "yuv444p"] },
+      { k: "keyframe_until", t: "number", labelKey: "f_kf_until", step: "0.05", min: 0, max: 1, modes: ["i2v"] },
+      { k: "pins", t: "text", labelKey: "f_pins", phKey: "f_pins_ph", modes: ["i2v"] },
+      { k: "remake", t: "select", labelKey: "f_remake", opts: ["", "on", "off"], modes: ["i2v"] },
     ],
   },
   {
-    name: "参考与控制", open: false, fields: [
-      { k: "refs", t: "lines", label: "refs（服务器本地路径，每行一个；可带 :0.92mp / :640x768）",
-        ph: "D:/AI/convert/minimaxnative/output/a.png:0.92mp\nD:/AI/convert/minimaxnative/output/b.png",
-        hint: "多图参考的另一条通道：顺序即引擎的 refs 顺序，与 pins 一一对应；上传框里的图排在它们之后" },
-      { k: "ref_mask", t: "text", label: "ref_mask（路径）", ph: "D:/.../mask.png" },
-      { k: "ref_cache", t: "text", label: "ref_cache", list: "refCache", ph: "off / auto / dna / dna:0,3" },
-      { k: "first_frame", t: "text", label: "first_frame（路径）", ph: "D:/.../a.png", modes: ["t2v", "i2v"] },
-      { k: "last_frame", t: "text", label: "last_frame（路径）", ph: "D:/.../b.png", modes: ["t2v", "i2v"] },
-      { k: "dwd_adapter", t: "text", label: "dwd_adapter（路径）" },
+    id: "inpaint", nameKey: "grp_inpaint", open: true, modes: ["edit"], fields: [
+      { k: "denoise", t: "number", labelKey: "f_denoise", step: "0.05", min: 0, max: 1, ph: "1.0" },
+      { k: "diff_diffusion", t: "select", labelKey: "f_diff_diff", opts: ["", "auto", "on", "off"] },
+      { k: "facefix", t: "select", labelKey: "f_facefix", opts: ["", "on", "off"] },
+      { k: "mask_invert", t: "select", labelKey: "f_mask_invert", opts: ["", "on", "off"] },
+      { k: "mask_grow", t: "number", labelKey: "f_mask_grow", min: 0, max: 256, ph: "0" },
+      { k: "mask_feather", t: "number", labelKey: "f_mask_feather", min: 0, max: 256, ph: "0" },
     ],
   },
   {
-    name: "显存与窗口", open: false, fields: [
-      { k: "vram_budget", t: "text", label: "vram_budget", list: "vram", ph: "8gb / auto" },
-      { k: "window_frames", t: "number", label: "window_frames", min: 0 },
-      { k: "window_overlap", t: "number", label: "window_overlap", min: 0 },
-      { k: "window_rope", t: "select", label: "window_rope", opts: ["", "local", "global"] },
-      { k: "window_blend", t: "select", label: "window_blend", opts: ["", "auto", "average", "pin"] },
+    id: "perf", nameKey: "grp_perf", open: false, fields: [
+      { k: "spark", t: "select", labelKey: "f_spark", opts: ["", "on", "off"] },
+      { k: "step_cache", t: "select", labelKey: "f_step_cache", opts: ["", "off", "reuse", "tea", "taylor", "reuse+tea", "reuse+taylor"] },
+      { k: "ref_tokens", t: "select", labelKey: "f_ref_tokens", opts: ["", "full", "codec", "pcrg"], modes: ["t2v", "i2v"] },
+      { k: "ref_cache", t: "text", labelKey: "f_ref_cache", list: "refCache", ph: "auto / off / dna" },
     ],
   },
   {
-    name: "扩展（options / preset）", open: false, fields: [
-      { k: "options", t: "lines", label: "options（每行一个 key=value）",
-        ph: "lora=none\nspark=off\nknots=1,0.5,0", hint: "直接透传给引擎 CLI 解析，见「参数速查」" },
-      { k: "preset", t: "text", label: "preset", ph: "viggle-remake / 路径",
-        hint: "会重置 knots 等预设项，一般留空" },
+    id: "window", nameKey: "grp_window", open: false, modes: ["t2v", "i2v"], fields: [
+      { k: "window_frames", t: "number", labelKey: "f_win_frames", min: 0 },
+      { k: "window_overlap", t: "number", labelKey: "f_win_overlap", min: 0 },
+      { k: "window_rope", t: "select", labelKey: "f_win_rope", opts: ["", "local", "global"] },
+      { k: "window_blend", t: "select", labelKey: "f_win_blend", opts: ["", "auto", "average", "pin", "warmup"] },
+    ],
+  },
+  {
+    id: "control", nameKey: "grp_control", open: false, fields: [
+      { k: "controlnet", t: "text", labelKey: "f_controlnet", phKey: "f_controlnet_ph" },
+      { k: "upscaler", t: "text", labelKey: "f_upscaler", phKey: "f_upscaler_ph" },
+      { k: "dial", t: "text", labelKey: "f_dial", phKey: "f_dial_ph" },
+      { k: "refmod", t: "text", labelKey: "f_refmod", phKey: "f_refmod_ph" },
+    ],
+  },
+  {
+    id: "extra", nameKey: "grp_extra", open: false, fields: [
+      { k: "options", t: "lines", labelKey: "f_options", phKey: "f_options_ph", rows: 2 },
     ],
   },
 ];
 
-/* 每个页面额外允许的参考图上传；field 即 multipart 字段名。
-   multiple: 可多选 —— 1 张仍是单图参考，多张走 images[]（JSON）/ 多个同名部件（multipart），
-   顺序即引擎的 refs 顺序，也就是 pins 的顺序。 */
 const MODES = {
-  t2i: { endpoint: "/api/image", kind: "image", defaults: { size: "1024x1024" }, files: [
-    { key: "image", field: "image", label: "参考图（可选，1 张=图生图，多张=多图参考）", multiple: true },
-    { key: "mask", field: "mask", label: "mask（可选）" },
-  ]},
-  edit: { endpoint: "/api/edit", kind: "image", files: [
-    { key: "image", field: "image", label: "参考图（必填，可多选）", required: true, multiple: true },
-    { key: "mask", field: "mask", label: "mask（可选，白色为编辑区）" },
-  ]},
-  t2v: { endpoint: "/api/video", kind: "video", files: [
-    { key: "image", field: "image", label: "参考图（可选，可多选）", multiple: true },
-  ], defaults: { size: "512x512" } },
-  i2v: { endpoint: "/api/video", kind: "video", defaults: { size: "512x512" }, files: [
-    { key: "image", field: "input_reference", label: "首帧 / 参考图（必填，可多选，第一张当首帧）", required: true, multiple: true },
-    { key: "ref", field: "ref", label: "末帧（可选）" },
-    { key: "mask", field: "mask", label: "mask（可选）" },
-  ]},
+  t2i: {
+    endpoint: "/v1/images/generations", kind: "image", defaults: { size: "736x1024" },
+    files: [
+      { key: "refs", labelKey: "up_refs", accept: "image/*", multiple: true },
+      { key: "control", labelKey: "up_control", accept: "image/*" },
+    ],
+  },
+  edit: {
+    endpoint: "/v1/images/edits", kind: "image", defaults: {},
+    files: [
+      { key: "image", labelKey: "up_edit_img", accept: "image/*", required: true, multiple: true },
+      { key: "mask", labelKey: "up_mask", accept: "image/*" },
+      { key: "control", labelKey: "up_control", accept: "image/*" },
+    ],
+  },
+  t2v: {
+    endpoint: "/v1/videos", kind: "video", defaults: { size: "736x1024" },
+    files: [
+      { key: "refs", labelKey: "up_refs", accept: "image/*,video/*", multiple: true },
+      { key: "audio_ref", labelKey: "up_audio", accept: "audio/*" },
+      { key: "control", labelKey: "up_control", accept: "image/*,video/*" },
+    ],
+  },
+  i2v: {
+    endpoint: "/v1/videos", kind: "video", defaults: { size: "736x1024" },
+    files: [
+      { key: "first", labelKey: "up_first", accept: "image/*,video/*", required: true, multiple: true },
+      { key: "last", labelKey: "up_last", accept: "image/*" },
+      { key: "audio_ref", labelKey: "up_audio", accept: "audio/*" },
+      { key: "control", labelKey: "up_control", accept: "image/*,video/*" },
+    ],
+  },
 };
-
-const DATALISTS = {
-  sizes: ["512x512", "768x768", "1024x1024", "1024x768", "1280x736", "736x1280", "0.92mp", "1.5mp", "auto"],
-  imageVae: ["auto", "off"],
-  refCache: ["off", "auto", "dna", "dna:0,3"],
-  vram: ["auto", "8gb", "12gb", "16gb"],
-};
-
-/* options 通道能传的全部 CLI 键（engine/options.cpp + plan/make.cpp） */
-const CLI_KEYS = [
-  "act-scales", "audio", "audio-vae", "canvas", "capture-hessians", "checkpoint", "cfg",
-  "denoise", "device", "diff-diffusion", "dwd-adapter", "encode-cache", "facefix",
-  "first-frame", "format", "guide-megapixels", "hadamard", "hessians", "image-vae",
-  "keyframe-until", "knots", "last-frame", "lora", "mask", "megapixels", "models", "pins",
-  "preload-codecs", "preset", "preview", "prompt-neg", "quant", "ref-mask", "ref-tokens",
-  "ref-vlm-drop", "refmod", "remake", "residency", "sampler", "sheet-megapixels", "shift",
-  "spark", "steps", "text-encoder", "tokenizer", "video-vae", "video-vae-decode",
-  "vram-budget", "window-blend", "window-frames", "window-overlap", "window-rope",
-];
-
-const HTTP_FIELDS = [
-  ["prompt", "string", "必填，画面描述"],
-  ["negative_prompt / prompt_neg", "string", "负提示词"],
-  ["model", "string", "/v1/models 的 id；空 = 预设默认"],
-  ["size", "string", "\"1024x1024\" / \"0.92mp\" / \"auto\""],
-  ["width, height", "int", "32 的倍数，覆盖 size"],
-  ["steps", "int >= 1", "采样步数"],
-  ["seed", "int", ">= 0，或 -1 随机"],
-  ["cfg / guidance_scale", "number >= 0", "CFG 强度"],
-  ["sampler", "enum", "lcm | euler | piflow"],
-  ["quant", "string | string[]", "dit|attn|attn-dense|attn-sparse|vae-video-enc|vae-video-dec|text"],
-  ["options", "string[]", "任意 CLI key=value（reset/device 除外）"],
-  ["frames", "int", "视频帧数，>= 5"],
-  ["seconds", "number", "(0, 120]，帧数 = seconds × 24"],
-  ["audio", "enum", "forced | generate | none"],
-  ["output_format", "enum", "png | jpeg | webp（图像）"],
-  ["response_format", "enum", "b64_json | url（图像）"],
-  ["n", "int", "仅支持 1"],
-  ["image_vae", "string", "\"auto\" | \"off\" | 路径"],
-  ["refs", "string[]", "参考图路径（可带 :mp / :WxH），顺序即 pins 顺序"],
-  ["image / ref / input_reference", "string | 文件", "单张参考图：路径、data: URI 或上传"],
-  ["images", "string[]", "多张参考图（等价于多个 --ref），顺序即 pins 顺序"],
-  ["mask", "string | 文件", "编辑区域"],
-  ["ref_mask", "string", "mask 路径（转发给 options）"],
-  ["ref_cache", "string", "off | auto | dna | dna:<steps>"],
-  ["first_frame / last_frame", "string", "首/末帧路径"],
-  ["dwd_adapter", "string", "适配器路径"],
-  ["remake", "bool | string", "on | off"],
-  ["pins", "string", "钉住的帧索引，如 \"0,45\""],
-  ["keyframe_until", "number", "0-1"],
-  ["vram_budget", "string", "\"8gb\" | \"auto\""],
-  ["window_frames / window_overlap", "int", "分窗长度 / 重叠"],
-  ["window_rope", "enum", "local | global"],
-  ["window_blend", "enum", "auto | average | pin"],
-  ["crf", "int", "0-51（视频）"],
-  ["pix_fmt", "enum", "yuv420p | yuv444p"],
-  ["preset", "string", "预设名或路径"],
-];
-
-/* ---------------------------------------------------------------- 工具函数 */
 
 const $ = (id) => document.getElementById(id);
-const state = { models: [], tab: "status" };
-
-const idOf = (key) => key.replace(/[^a-zA-Z0-9]/g, "_");
 const el = (tag, props = {}, children = []) => {
   const node = Object.assign(document.createElement(tag), props);
-  for (const child of [].concat(children)) if (child) node.append(child);
+  for (const child of [].concat(children)) if (child != null) node.append(child);
   return node;
 };
+const fieldId = (mode, k) => `f_${mode}_${k}`;
+const fileId = (mode, k) => `up_${mode}_${k}`;
+const visible = (f, mode) => !f.modes || f.modes.includes(mode);
 
-const visible = (field, mode) => !field.modes || field.modes.includes(mode);
-const fmtBytes = (n) => (n ? (n / 1e9).toFixed(2) + " GB" : "—");
-
-function elapsed(start) {
-  const s = (Date.now() - start) / 1000;
-  return s < 60 ? `${s.toFixed(0)}s` : `${Math.floor(s / 60)}m${String(Math.round(s % 60)).padStart(2, "0")}s`;
+function authHeaders(extra = {}) {
+  const headers = { "X-Tela-Client": state.clientId, ...extra };
+  const key = $("apiKeyInput").value.trim();
+  if (key) headers["Authorization"] = `Bearer ${key}`;
+  return headers;
 }
 
-async function api(path, options = {}) {
-  const response = await fetch(path, options);
-  const text = await response.text();
+async function api(path, opts = {}) {
+  const headers = authHeaders(opts.headers || {});
+  const res = await fetch(path, { ...opts, headers });
+  const text = await res.text();
   let body = null;
   try { body = text ? JSON.parse(text) : null; } catch { body = { raw: text }; }
-  if (!response.ok) {
-    const error = body?.error ?? {};
-    const message = typeof error === "string" ? error : (error.message || body?.raw || `HTTP ${response.status}`);
-    const detail = [error.type, error.code].filter((v) => v != null).join(" / ");
-    throw new Error(detail ? `${message}  [${detail}]` : message);
+  if (!res.ok) {
+    const err = body?.error ?? {};
+    const msg = typeof err === "string" ? err : (err.message || body?.raw || `HTTP ${res.status}`);
+    throw new Error(msg);
   }
   return body;
 }
 
-/* ------------------------------------------------------------ 表单渲染器 */
+function fileToDataUri(file) {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(r.result);
+    r.onerror = () => reject(new Error("Failed to read file: " + file.name));
+    r.readAsDataURL(file);
+  });
+}
 
-function buildField(mode, field) {
-  const id = `f_${mode}_${idOf(field.k)}`;
-  const wrap = el("div");
-  const label = el("label", { htmlFor: id });
-  label.append(field.label || field.k);
-  if (field.req) label.append(el("span", { className: "req", textContent: " *" }));
-  wrap.append(label);
-
-  let input;
-  if (field.t === "textarea" || field.t === "lines") {
-    input = el("textarea", { id, rows: field.rows || 2, placeholder: field.ph || "" });
-  } else if (field.t === "select") {
-    input = el("select", { id });
-    for (const option of field.opts) input.append(new Option(option === "" ? "默认" : option, option));
-  } else if (field.t === "models") {
-    input = el("select", { id });
-  } else {
-    input = el("input", { id, type: field.t === "number" ? "number" : "text", placeholder: field.ph || "" });
-    if (field.t === "number") {
-      if (field.step) input.step = field.step;
-      if (field.min != null) input.min = field.min;
-      if (field.max != null) input.max = field.max;
-    }
-    if (field.list) {
-      input.setAttribute("list", `dl_${field.list}`);
-      input.autocomplete = "off";
+function snapshotValues(mode) {
+  const snap = {};
+  for (const grp of SCHEMA) {
+    for (const f of grp.fields) {
+      const node = $(fieldId(mode, f.k));
+      if (node) snap[f.k] = node.value;
     }
   }
-  if (field.val != null) input.value = String(field.val);
-  wrap.append(input);
-  if (field.hint) wrap.append(el("div", { className: "fhint", textContent: field.hint }));
+  return snap;
+}
+
+function buildField(mode, f, prevVal) {
+  const id = fieldId(mode, f.k);
+  const wrap = el("div");
+  const lbl = el("label", { htmlFor: id });
+  lbl.append(t(f.labelKey));
+  if (f.req) lbl.append(el("span", { className: "req", textContent: " *" }));
+  wrap.append(lbl);
+
+  let inp;
+  const ph = f.phKey ? t(f.phKey) : (f.ph || "");
+  if (f.t === "textarea" || f.t === "lines") {
+    inp = el("textarea", { id, rows: f.rows || 2, placeholder: ph });
+  } else if (f.t === "select") {
+    inp = el("select", { id });
+    for (const o of f.opts) inp.append(new Option(o === "" ? t("opt_default") : o, o));
+  } else if (f.t === "models") {
+    inp = el("select", { id });
+    fillModelSelect(inp);
+  } else {
+    inp = el("input", { id, type: f.t === "number" ? "number" : "text", placeholder: ph });
+    if (f.step) inp.step = f.step;
+    if (f.min != null) inp.min = f.min;
+    if (f.max != null) inp.max = f.max;
+    if (f.list) { inp.setAttribute("list", `dl_${f.list}`); inp.autocomplete = "off"; }
+  }
+  if (prevVal !== undefined) inp.value = prevVal;
+  else if (MODES[mode].defaults[f.k] != null) inp.value = String(MODES[mode].defaults[f.k]);
+  else if (f.val != null) inp.value = String(f.val);
+  wrap.append(inp);
+  if (f.hintKey) wrap.append(el("div", { className: "fhint", textContent: t(f.hintKey) }));
   return wrap;
 }
 
-function buildForm(mode) {
+function fillModelSelect(sel) {
+  const cur = sel.value;
+  sel.innerHTML = "";
+  sel.append(new Option(t("opt_default"), ""));
+  for (const m of state.models) sel.append(new Option(m.id, m.id));
+  if (cur && [...sel.options].some((o) => o.value === cur)) sel.value = cur;
+}
+
+function buildForm(mode, preserve = false) {
+  const prev = preserve ? snapshotValues(mode) : {};
   const host = document.querySelector(`.form[data-mode="${mode}"]`);
   host.innerHTML = "";
 
-  if (MODES[mode].files.length) {
-    const group = el("details", { className: "group", open: true });
-    group.append(el("summary", { textContent: "参考图上传" }));
+  const m = MODES[mode];
+  if (m.files.length) {
+    const det = el("details", { className: "group", open: true });
+    const sum = el("summary", {}, [el("span", { textContent: t("grp_files") }), el("span", { className: "chev", textContent: t("collapse") })]);
+    det.addEventListener("toggle", () => { sum.querySelector(".chev").textContent = det.open ? t("collapse") : t("expand"); });
     const body = el("div", { className: "body grid" });
-    for (const spec of MODES[mode].files) {
-      const id = `file_${mode}_${spec.key}`;
+    for (const fs of m.files) {
+      const id = fileId(mode, fs.key);
       const wrap = el("div");
-      const label = el("label", { htmlFor: id, textContent: spec.label });
-      if (spec.required) label.append(el("span", { className: "req", textContent: " *" }));
-      const input = el("input", { id, type: "file", accept: "image/*", multiple: !!spec.multiple });
-      wrap.append(label, input);
-      if (spec.multiple) {
-        const tip = "可多选；顺序即参考顺序（多图 + pins 时数量要对上）";
-        const note = el("div", { className: "fhint", textContent: tip });
-        input.onchange = () => {
-          const names = [...input.files].map((file) => file.name);
-          note.textContent = names.length ? `已选 ${names.length} 张：${names.join(" → ")}` : tip;
-        };
-        wrap.append(note);
-      }
-      body.append(wrap);
-    }
-    group.append(body);
-    host.append(group);
-  }
-
-  for (const group of SCHEMA) {
-    if (group.modes && !group.modes.includes(mode)) continue;
-    const fields = group.fields.filter((field) => visible(field, mode));
-    if (!fields.length) continue;
-    const details = el("details", { className: "group", open: group.open !== false });
-    details.append(el("summary", { textContent: group.name }));
-    const body = el("div", { className: "body" });
-    if (group.note) body.append(el("div", { className: "fhint", textContent: group.note }));
-    const grid = el("div", { className: "grid" });
-    for (const field of fields) {
-      const node = buildField(mode, field);
-      if (field.t === "textarea" || field.t === "lines") node.style.gridColumn = "1 / -1";
-      grid.append(node);
-    }
-    body.append(grid);
-    details.append(body);
-    host.append(details);
-  }
-
-  const footer = el("div", { className: "actions", style: "margin-top:12px" });
-  const transport = el("select", { id: `tr_${mode}`, style: "width:auto" });
-  transport.append(new Option("JSON + data-URI（参数完整）", "json"));
-  transport.append(new Option("multipart 上传（测上传通道）", "multipart"));
-  const transportWrap = el("div");
-  transportWrap.append(el("label", { textContent: "参考图传输方式" }), transport);
-
-  const submit = el("button", { className: "act", id: `go_${mode}`,
-    textContent: MODES[mode].kind === "video" ? "排队生成" : "生成" });
-  const reset = el("button", { className: "ghost", id: `rst_${mode}`, textContent: "恢复默认" });
-  const preview = el("button", { className: "ghost", id: `pv_${mode}`, textContent: "预览请求" });
-  const msg = el("span", { className: "status", id: `msg_${mode}` });
-
-  footer.append(transportWrap, submit, reset, preview, msg);
-  host.append(footer);
-
-  const bar = el("div", { className: "bar", id: `bar_${mode}` }, el("i"));
-  host.append(bar);
-
-  const cmdHost = el("div", { id: `cmd_${mode}` });
-  host.append(cmdHost);
-
-  const raw = el("details", { className: "raw" }, [
-    el("summary", { textContent: "请求 / 响应 JSON" }),
-    el("pre", { id: `json_${mode}` }),
-  ]);
-  host.append(raw);
-
-  submit.onclick = () => submitForm(mode);
-  reset.onclick = () => { localStorage.removeItem(storageKey(mode)); buildForm(mode); };
-  preview.onclick = () => {
-    const { payload, files, transport: mode2 } = collect(mode);
-    $("json_" + mode).textContent = JSON.stringify(
-      { endpoint: MODES[mode].endpoint, transport: mode2, files: files.map((f) => f.file.name), payload },
-      null, 2);
-    raw.open = true;
-  };
-  host.addEventListener("keydown", (event) => {
-    if ((event.ctrlKey || event.metaKey) && event.key === "Enter") submitForm(mode);
-  });
-
-  restore(mode);
-  for (const [key, value] of Object.entries(MODES[mode].defaults || {})) {
-    const input = $(`f_${mode}_${idOf(key)}`);
-    if (input && !input.value) input.value = value;
-  }
-}
-
-const storageKey = (mode) => `tela.webui.${mode}`;
-
-function restore(mode) {
-  let saved = null;
-  try { saved = JSON.parse(localStorage.getItem(storageKey(mode)) || "null"); } catch { saved = null; }
-  if (!saved) return;
-  if (Array.isArray(saved.quant)) {
-    for (const spec of saved.quant) {
-      const [part, type] = String(spec).split("=");
-      const input = $(`f_${mode}_q_${idOf(part)}`);
-      if (input) input.value = type;
-    }
-    delete saved.quant;
-  }
-  for (const [key, value] of Object.entries(saved)) {
-    const input = $(`f_${mode}_${idOf(key)}`);
-    if (!input) continue;
-    input.value = Array.isArray(value) ? value.join("\n") : String(value);
-  }
-}
-
-function persist(mode, payload) {
-  try { localStorage.setItem(storageKey(mode), JSON.stringify(payload)); } catch { /* quota */ }
-}
-
-function savedField(mode, key) {
-  try {
-    const saved = JSON.parse(localStorage.getItem(storageKey(mode)) || "null");
-    return saved && saved[key] != null ? String(saved[key]) : "";
-  } catch { return ""; }
-}
-
-/* -------------------------------------------------------------- 收集参数 */
-
-function collect(mode) {
-  const payload = {};
-  const quant = [];
-  for (const group of SCHEMA) {
-    if (group.modes && !group.modes.includes(mode)) continue;
-    for (const field of group.fields) {
-      if (!visible(field, mode)) continue;
-      const input = $(`f_${mode}_${idOf(field.k)}`);
-      if (!input) continue;
-      const raw = input.value.trim();
-      if (field.k.startsWith("q:")) {
-        if (raw) quant.push(`${field.k.slice(2)}=${raw}`);
-        continue;
-      }
-      if (raw === "") continue;
-      if (field.t === "number") {
-        const value = Number(raw);
-        if (Number.isFinite(value)) payload[field.k] = value;
-      } else if (field.t === "lines") {
-        const list = raw.split("\n").map((s) => s.trim()).filter(Boolean);
-        if (list.length) payload[field.k] = list;
-      } else {
-        payload[field.k] = raw;
-      }
-    }
-  }
-  if (quant.length) payload.quant = quant;
-
-  // width+height are the authoritative canvas: drop `size` so a leftover
-  // default (1024x1024 / 512x512) can never override the custom numbers.
-  if (payload.width > 0 && payload.height > 0) delete payload.size;
-
-  const files = [];
-  for (const spec of MODES[mode].files) {
-    const input = $(`file_${mode}_${spec.key}`);
-    for (const file of [...(input?.files ?? [])]) files.push({ field: spec.field, file, key: spec.key });
-  }
-  return { payload, files, transport: $(`tr_${mode}`).value };
-}
-
-function readAsDataUrl(file) {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(reader.result);
-    reader.onerror = () => reject(new Error(`读取 ${file.name} 失败`));
-    reader.readAsDataURL(file);
-  });
-}
-
-/* ------------------------------------------------------- 终端复现命令 */
-
-/* HTTP 字段 -> tela render 的 flag；未列出的（response_format/n/output_format/seconds）
-   是 HTTP 层专有或由 -o 扩展名/帧数换算体现，不进命令行。 */
-const CLI_FLAGS = {
-  model: "--checkpoint", size: "--size", width: "--width", height: "--height",
-  steps: "--steps", seed: "--seed", cfg: "--cfg", sampler: "--sampler",
-  frames: "--frames", audio: "--audio", crf: "--crf", pix_fmt: "--pix-fmt",
-  keyframe_until: "--keyframe-until", pins: "--pins", remake: "--remake",
-  ref_cache: "--ref-cache", ref_mask: "--mask",
-  first_frame: "--first-frame", last_frame: "--last-frame",
-  dwd_adapter: "--dwd-adapter", vram_budget: "--vram-budget",
-  window_frames: "--window-frames", window_overlap: "--window-overlap",
-  window_rope: "--window-rope", window_blend: "--window-blend",
-  image_vae: "--image-vae", preset: "--preset",
-};
-
-function quoteArg(value) {
-  // 换行会把 cmd 拆成两条命令，先压成单行
-  const text = String(value).replace(/\s+/g, " ").trim();
-  return /^[A-Za-z0-9_\-.:/\\=,@]+$/.test(text) ? text : `"${text.replace(/"/g, '\\"')}"`;
-}
-
-function toCli(mode, payload, outPath) {
-  const args = ["render"];
-  const push = (flag, value) => {
-    if (value === "" || value == null) return;
-    args.push(flag, quoteArg(value));
-  };
-
-  push("--prompt", payload.prompt);
-  if (payload.negative_prompt) push("--prompt-neg", payload.negative_prompt);
-  for (const [key, flag] of Object.entries(CLI_FLAGS)) push(flag, payload[key]);
-  if (payload.seconds && payload.frames == null) {
-    push("--frames", Math.max(5, Math.round(Number(payload.seconds) * 24)));
-  }
-  for (const spec of payload.quant || []) push("--quant", spec);
-  for (const ref of payload.refs || []) push("--ref", ref);
-  for (const option of payload.options || []) {
-    const eq = option.indexOf("=");
-    if (eq > 0) push("--" + option.slice(0, eq), option.slice(eq + 1));
-    else push("--" + option, "on");
-  }
-  if (MODES[mode].kind === "image" && payload.frames == null) push("--frames", 1);
-  args.push("-o", quoteArg(outPath));
-  return "tela.bat " + args.join(" ");
-}
-
-async function saveFile(file) {
-  const response = await fetch("/api/savefile", {
-    method: "POST",
-    headers: {
-      "Content-Type": file.type || "application/octet-stream",
-      "X-Filename": encodeURIComponent(file.name),
-    },
-    body: file,
-  });
-  if (!response.ok) throw new Error(`保存 ${file.name} 失败`);
-  return (await response.json()).path;
-}
-
-/* 非 ASCII 提示词不能直接写进命令行：cmd 会按 ANSI 代码页转码，模型收到的是乱码。
-   落成 UTF-8 文件后用 --prompt @file 传入，引擎按字节读，内容原样保留。 */
-async function saveText(text, stem) {
-  const response = await fetch("/api/savefile", {
-    method: "POST",
-    headers: {
-      "Content-Type": "text/plain; charset=utf-8",
-      "X-Filename": encodeURIComponent(`${stem}.txt`),
-    },
-    body: new Blob([text], { type: "text/plain; charset=utf-8" }),
-  });
-  if (!response.ok) throw new Error(`保存 ${stem}.txt 失败`);
-  return (await response.json()).path;
-}
-
-async function copyText(text) {
-  try {
-    await navigator.clipboard.writeText(text);
-    return true;
-  } catch {
-    const area = el("textarea", { style: "position:fixed;left:-9999px" });
-    area.value = text;
-    document.body.append(area);
-    area.select();
-    const ok = document.execCommand("copy");
-    area.remove();
-    return ok;
-  }
-}
-
-async function downloadBat(command, name) {
-  // 交给服务端编码：cmd 按控制台 ANSI 代码页读 .bat，UTF-8 中文 prompt 会被读坏
-  try {
-    const response = await fetch("/api/reprobat", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ command }),
-    });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    const url = URL.createObjectURL(await response.blob());
-    const link = el("a", { href: url, download: name });
-    document.body.append(link);
-    link.click();
-    link.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 4000);
-  } catch (error) {
-    // 服务端不可用时退回纯文本，至少命令还在
-    const url = URL.createObjectURL(new Blob([command], { type: "text/plain" }));
-    window.open(url, "_blank");
-    console.warn(error);
-  }
-}
-
-function renderCommand(host, command, outPath, extra) {
-  host.innerHTML = "";
-  const card = el("div", { className: "cmd" });
-  const head = el("div", { className: "cmd-head" });
-  head.append(el("span", { className: "title", textContent: "终端复现" }));
-
-  const copy = el("button", { className: "ghost", textContent: "复制" });
-  copy.onclick = async () => {
-    copy.textContent = (await copyText(command)) ? "已复制" : "复制失败";
-    setTimeout(() => { copy.textContent = "复制"; }, 1500);
-  };
-  const bat = el("button", { className: "ghost", textContent: "下载 .bat" });
-  bat.onclick = () => downloadBat(command, "repro.bat");
-  head.append(copy, bat);
-
-  const note = `在项目根目录执行（tela.bat 已设好 TELA_MODELS / TELA_OUTPUT_DIR），输出到 ${outPath}`;
-  card.append(head, el("pre", { textContent: command }),
-             el("div", { className: "note", textContent: extra ? `${note}。${extra}` : note }));
-  host.append(card);
-}
-
-async function buildRequest(mode) {
-  const { payload, files, transport } = collect(mode);
-
-  for (const spec of MODES[mode].files) {
-    if (spec.required && !files.some((f) => f.field === spec.field)) {
-      throw new Error(`缺少必填文件：${spec.label}`);
-    }
-  }
-  if (!payload.prompt) throw new Error("prompt 不能为空");
-  if ((payload.width == null) !== (payload.height == null))
-    throw new Error("width 与 height 需要同时填写（或只填 size）");
-
-  const snapshot = JSON.parse(JSON.stringify(payload));   // 持久化用，不含文件内容
-  const cli = JSON.parse(JSON.stringify(snapshot));       // 命令行用：参考图换成真实路径
-
-  // 同一个字段可能有多张图：先按字段分组，顺序即用户选择顺序 = 引擎的 refs 顺序
-  const groups = new Map();
-  for (const item of files) {
-    const list = groups.get(item.field) ?? [];
-    list.push(item);
-    groups.set(item.field, list);
-  }
-  const refPaths = Array.isArray(cli.refs) ? [...cli.refs] : [];
-  for (const [field, list] of groups) {
-    const paths = [];
-    for (const item of list) {
-      try {
-        paths.push(await saveFile(item.file));
-      } catch (error) {
-        paths.push(`<${item.file.name}>`);
-        console.warn(error);
-      }
-    }
-    // 引擎把 mask 转成 options 里的 ref_mask，命令行对应 --mask
-    if (field === "mask") cli.ref_mask = paths[0];
-    else refPaths.push(...paths);
-  }
-  if (refPaths.length) cli.refs = refPaths;
-
-  for (const key of ["prompt", "negative_prompt"]) {
-    if (typeof cli[key] === "string" && /[^\x00-\x7F]/.test(cli[key])) {
-      try {
-        cli[key] = "@" + await saveText(cli[key], key === "prompt" ? "prompt" : "prompt-neg");
-      } catch (error) {
-        console.warn(error);
-      }
-    }
-  }
-
-  if (files.length && transport === "multipart") {
-    // multipart 里同名标量会被引擎按“后写覆盖”处理，数组字段只剩最后一个值
-    for (const [key, value] of Object.entries(payload)) {
-      if (Array.isArray(value) && key !== "quant") {
-        throw new Error(`multipart 下 '${key}' 会退化成单值（引擎按同名覆盖），请改用 JSON + data-URI`);
-      }
-    }
-    const form = new FormData();
-    for (const [key, value] of Object.entries(payload)) {
-      if (Array.isArray(value)) form.append(key, value.join(","));  // quant 支持逗号合并
-      else form.append(key, String(value));
-    }
-    for (const item of files) form.append(item.field, item.file, item.file.name);
-    return { body: form, headers: {}, payload, snapshot, cli };
-  }
-
-  // 多张同字段：JSON 走 images[]（引擎逐张 materialize，顺序 = 追加顺序）
-  const extra = [];
-  for (const [field, list] of groups) {
-    if (field === "mask") { payload.mask = await readAsDataUrl(list[0].file); continue; }
-    if (list.length === 1) payload[field] = await readAsDataUrl(list[0].file);
-    else extra.push(...await Promise.all(list.map((item) => readAsDataUrl(item.file))));
-  }
-  if (extra.length) payload.images = extra;
-  return { body: JSON.stringify(payload), headers: { "Content-Type": "application/json" }, payload, snapshot, cli };
-}
-
-/* ------------------------------------------------------------------ 提交 */
-
-async function submitForm(mode) {
-  const kind = MODES[mode].kind;
-  const msg = $(`msg_${mode}`);
-  const button = $(`go_${mode}`);
-  const bar = $(`bar_${mode}`);
-  const out = document.querySelector(`.out[data-out="${mode}"]`);
-  const jsonBox = $(`json_${mode}`);
-
-  let request;
-  try {
-    request = await buildRequest(mode);
-  } catch (error) {
-    msg.className = "status err";
-    msg.textContent = error.message;
-    return;
-  }
-
-  persist(mode, request.snapshot);
-  jsonBox.textContent = JSON.stringify(
-    { endpoint: MODES[mode].endpoint, transport: request.headers["Content-Type"] ? "json" : "multipart",
-      payload: request.snapshot }, null, 2);
-
-  const now = new Date();
-  const pad = (value) => String(value).padStart(2, "0");
-  const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}` +
-                `-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
-  const rawFormat = String(request.cli.output_format || "png").toLowerCase();
-  const ext = kind === "image" ? (rawFormat === "jpeg" || rawFormat === "jpg" ? "jpg" : rawFormat) : "mp4";
-  const showCommand = (outPath, jobId) => {
-    const command = toCli(mode, request.cli, outPath);
-    const hint = request.cli.prompt?.startsWith("@")
-      ? "提示词含非 ASCII 字符，已落盘成 UTF-8 文件并用 --prompt @file 传入（命令行直传会被 ANSI 代码页破坏）"
-      : "";
-    renderCommand($(`cmd_${mode}`), command, outPath, hint);
-    if (jobId) {
-      try { localStorage.setItem("tela.webui.cmd." + jobId, command); } catch { /* quota */ }
-    }
-    return command;
-  };
-  // 先给一条按时间戳命名的命令，视频拿到 job id 后再换成实际输出路径
-  showCommand(`output/repro_${stamp}.${ext}`);
-
-  button.disabled = true;
-  bar.className = "bar indet";
-  out.innerHTML = "";
-  const started = Date.now();
-  const ticker = setInterval(() => {
-    msg.className = "status";
-    msg.textContent = `${kind === "video" ? "排队中" : "生成中"}… ${elapsed(started)}`;
-  }, 1000);
-  msg.className = "status";
-  msg.textContent = "请求中…";
-
-  try {
-    const body = await api(MODES[mode].endpoint, {
-      method: "POST", headers: request.headers, body: request.body,
-    });
-    if (kind === "image") {
-      renderImage(out, body, mode);
-      msg.className = "status ok";
-      msg.textContent = `完成 · ${elapsed(started)}`;
-    } else {
-      showCommand(`output/${body.id}.mp4`, body.id);
-      bar.className = "bar";
-      await pollJob(body.id, bar, out, msg, started);
-    }
-  } catch (error) {
-    msg.className = "status err";
-    msg.textContent = error.message;
-  } finally {
-    clearInterval(ticker);
-    button.disabled = false;
-    if (kind === "image") bar.className = "bar";
-  }
-}
-
-function chips(tela) {
-  const box = el("div", { className: "chips" });
-  const add = (label, value) => {
-    if (value == null || value === "") return;
-    const chip = el("span", { className: "chip" });
-    chip.append(`${label} `, el("b", { textContent: String(value) }));
-    box.append(chip);
-  };
-  if (tela) {
-    add("wall", tela.wall_ms != null ? (tela.wall_ms / 1000).toFixed(1) + "s" : null);
-    add("encode", tela.encode_ms != null ? (tela.encode_ms / 1000).toFixed(1) + "s" : null);
-    add("dit", tela.dit_ms != null ? (tela.dit_ms / 1000).toFixed(1) + "s" : null);
-    add("decode", tela.decode_ms != null ? (tela.decode_ms / 1000).toFixed(1) + "s" : null);
-    add("io", tela.io_ms != null ? (tela.io_ms / 1000).toFixed(1) + "s" : null);
-    add("size", tela.width ? `${tela.width}x${tela.height}` : null);
-    add("seed", tela.seed);
-    if (tela.cache_hit) add("cache", "hit");
-  }
-  return box;
-}
-
-function renderImage(out, body, mode) {
-  const item = (body.data || [])[0] || {};
-  let src = null;
-  if (item.b64_json) {
-    const format = ($(`f_${mode}_output_format`)?.value || "png").toLowerCase();
-    src = `data:image/${format === "jpg" ? "jpeg" : format};base64,${item.b64_json}`;
-  } else if (item.url) {
-    // /v1/images/<id>/content -> /api/image/<id>/content
-    src = item.url.replace(/^https?:\/\/[^/]+/, "").replace("/v1/images/", "/api/image/");
-  }
-  if (!src) { out.textContent = "响应里没有图片数据"; return; }
-
-  const image = el("img", { src, alt: "result" });
-  const link = el("a", { href: src, download: `tela-${Date.now()}.png`,
-                         textContent: "下载", style: "font-size:12.5px" });
-  out.append(image, chips(body.tela), el("div", { className: "actions", style: "margin-top:8px" }, link));
-  pushHistory(src);
-}
-
-function pushHistory(src) {
-  const strip = $("histStrip");
-  if (!strip) return;
-  const figure = el("figure", {}, el("img", { src, alt: "history" }));
-  strip.prepend(figure);
-  while (strip.children.length > 8) strip.lastChild.remove();
-}
-
-const jobPct = (job) => Math.max(0, Math.min(100, Math.round(Number(job.progress) || 0)));
-
-async function pollJob(id, bar, out, msg, started) {
-  let lastPct = -1;
-  while (true) {
-    const job = await api("/api/video/" + encodeURIComponent(id));
-    const pct = jobPct(job);
-    bar.className = "bar";
-    bar.firstChild.style.width = pct + "%";
-    if (pct !== lastPct || job.status !== "in_progress") {
-      lastPct = pct;
-      msg.className = "status";
-      msg.textContent = `${job.status} ${pct}%  ·  ${job.size}  ·  ${job.frames}f  ·  ${Number(job.elapsed_s || 0).toFixed(1)}s`;
-    }
-    if (job.status === "completed") {
-      const url = `/api/video/${encodeURIComponent(id)}/content`;
-      out.innerHTML = "";
-      out.append(el("video", { controls: true, src: url }),
-                 chips(job.tela),
-                 el("div", { className: "actions", style: "margin-top:8px" }, [
-                   el("a", { href: url, download: `${id}.mp4`, textContent: "下载 mp4", style: "font-size:12.5px" }),
-                   el("span", { className: "status mono", textContent: id }),
-                 ]));
-      msg.className = "status ok";
-      msg.textContent = `完成 · ${elapsed(started)}`;
-      return job;
-    }
-    if (job.status === "failed") throw new Error((job.error || {}).message || "渲染失败");
-    await new Promise((resolve) => setTimeout(resolve, 2000));
-  }
-}
-
-/* ------------------------------------------------------------------ 状态 */
-
-async function loadHealth() {
-  const msg = $("healthMsg");
-  msg.className = "status";
-  msg.textContent = "查询中…";
-  try {
-    const health = await api("/api/health");
-    $("navDot").className = "dot ok";
-    $("navState").textContent = "在线";
-
-    const used = (health.vram_total_mb || 0) - (health.vram_free_mb || 0);
-    const ratio = health.vram_total_mb ? used / health.vram_total_mb : 0;
-    const bar = $("vramBar");
-    bar.style.width = (ratio * 100).toFixed(1) + "%";
-    bar.style.background = ratio > 0.92 ? "var(--bad)" : ratio > 0.75 ? "var(--warn)" : "var(--accent)";
-
-    const rows = [
-      ["状态", `${health.status}  ready=${health.ready}`],
-      ["版本", `${health.version}  abi=${health.abi_version}`],
-      ["GPU", health.gpu || "—"],
-      ["显存", `${used} MB 已用 / ${health.vram_total_mb} MB（空闲 ${health.vram_free_mb}）`],
-      ["渲染次数", health.renders],
-      ["队列", `排队 ${health.jobs_queued} · 运行中 ${health.jobs_in_progress}`],
-      ["预载 codec", String(health.preload_codecs)],
-    ];
-    $("healthKv").innerHTML = rows.map(([k, v]) => `<div>${k}</div><div class="mono">${v}</div>`).join("");
-    msg.className = "status ok";
-    msg.textContent = "正常";
-  } catch (error) {
-    $("navDot").className = "dot bad";
-    $("navState").textContent = "离线";
-    msg.className = "status err";
-    msg.textContent = error.message;
-  }
-}
-
-async function loadModels() {
-  try {
-    state.models = (await api("/api/models"))?.data || [];
-    $("modelsBody").innerHTML = state.models.map((m) =>
-      `<tr><td class="mono">${m.id}</td><td>${m.format || "—"}</td><td>${fmtBytes(m.bytes)}</td></tr>`).join("")
-      || `<tr><td colspan="3" class="status">无 checkpoint</td></tr>`;
-    for (const mode of Object.keys(MODES)) {
-      const select = $(`f_${mode}_model`);
-      if (!select) continue;
-      // 选项还没渲染时 restore() 赋不上值，这里用存档兜一次
-      const keep = select.value || savedField(mode, "model");
-      select.innerHTML = "";
-      select.append(new Option("默认（预设）", ""));
-      for (const model of state.models) select.append(new Option(`${model.id} · ${model.format}`, model.id));
-      select.value = [...select.options].some((option) => option.value === keep) ? keep : "";
-    }
-  } catch (error) {
-    $("modelsBody").innerHTML = `<tr><td colspan="3" class="status err">${error.message}</td></tr>`;
-  }
-}
-
-/* ------------------------------------------------------------------ 任务 */
-
-async function loadJobs() {
-  const body = $("jobsBody");
-  try {
-    const jobs = (await api("/api/videos"))?.data || [];
-    if (!jobs.length) {
-      body.innerHTML = `<tr><td colspan="7" class="status">还没有任务</td></tr>`;
-      return;
-    }
-    body.innerHTML = jobs.slice().reverse().map((job) => {
-      const error = (job.error || {}).message;
-      const hasCmd = !!localStorage.getItem("tela.webui.cmd." + job.id);
-      return `<tr>
-        <td class="mono">${job.id}</td>
-        <td><span class="pill ${job.status}">${job.status}</span></td>
-        <td>${jobPct(job)}%</td>
-        <td>${job.size || "—"}</td>
-        <td>${job.frames ?? "—"}</td>
-        <td>${Number(job.elapsed_s || 0).toFixed(1)}s${error ? `<div class="status err">${error}</div>` : ""}</td>
-        <td style="white-space:nowrap">
-          ${job.status === "completed" ? `<a href="/api/video/${encodeURIComponent(job.id)}/content" download="${job.id}.mp4">下载</a> · ` : ""}
-          ${hasCmd ? `<a href="#" data-copy="${job.id}">命令</a> · ` : ""}
-          <a href="#" data-del="${job.id}">删除</a>
-        </td></tr>`;
-    }).join("");
-    for (const link of body.querySelectorAll("[data-copy]")) {
-      link.onclick = async (event) => {
-        event.preventDefault();
-        const command = localStorage.getItem("tela.webui.cmd." + link.dataset.copy) || "";
-        link.textContent = (await copyText(command)) ? "已复制" : "失败";
-        setTimeout(() => { link.textContent = "命令"; }, 1500);
-      };
-    }
-    for (const link of body.querySelectorAll("[data-del]")) {
-      link.onclick = async (event) => {
-        event.preventDefault();
-        try {
-          await api("/api/video/" + encodeURIComponent(link.dataset.del), { method: "DELETE" });
-          loadJobs();
-        } catch (error) {
-          $("jobsMsg").className = "status err";
-          $("jobsMsg").textContent = error.message;
+      const lbl = el("label", { htmlFor: id, textContent: t(fs.labelKey) });
+      if (fs.required) lbl.append(el("span", { className: "req", textContent: " *" }));
+      const inp = el("input", { id, type: "file", accept: fs.accept || "*/*", multiple: !!fs.multiple });
+      const info = el("div", { className: "fhint" });
+      const thumbs = el("div", { className: "thumbs" });
+      inp.onchange = () => {
+        thumbs.innerHTML = "";
+        const files = [...inp.files];
+        info.textContent = files.length ? t("selected_files", files.length, files.map((x) => x.name).join(", ")) : "";
+        for (const f of files.slice(0, 4)) {
+          if (f.type.startsWith("image/")) {
+            const img = el("img", { src: URL.createObjectURL(f), alt: f.name });
+            img.onload = () => URL.revokeObjectURL(img.src);
+            thumbs.append(img);
+          }
         }
       };
+      wrap.append(lbl, inp, info, thumbs);
+      body.append(wrap);
     }
-    const active = jobs.filter((j) => j.status === "queued" || j.status === "in_progress").length;
-    $("jobsMsg").className = "status";
-    $("jobsMsg").textContent = `${jobs.length} 个任务${active ? `（${active} 个进行中）` : ""}`;
-  } catch (error) {
-    body.innerHTML = `<tr><td colspan="7" class="status err">${error.message}</td></tr>`;
+    det.append(sum, body);
+    host.append(det);
+  }
+
+  for (const grp of SCHEMA) {
+    if (grp.modes && !grp.modes.includes(mode)) continue;
+    const fields = grp.fields.filter((f) => visible(f, mode));
+    if (!fields.length) continue;
+    const det = el("details", { className: "group", open: grp.open !== false });
+    const sum = el("summary", {}, [el("span", { textContent: t(grp.nameKey) }), el("span", { className: "chev", textContent: det.open ? t("collapse") : t("expand") })]);
+    det.addEventListener("toggle", () => { sum.querySelector(".chev").textContent = det.open ? t("collapse") : t("expand"); });
+    const grid = el("div", { className: "grid" });
+    for (const f of fields) {
+      const node = buildField(mode, f, prev[f.k]);
+      if (f.t === "textarea" || f.t === "lines") node.style.gridColumn = "1 / -1";
+      grid.append(node);
+    }
+    det.append(sum, el("div", { className: "body" }, [grid]));
+    host.append(det);
+  }
+
+  const btnRun = el("button", { className: "act", type: "button", textContent: t("btn_generate") });
+  const btnReset = el("button", { className: "ghost", type: "button", textContent: t("btn_reset") });
+  const msg = el("span", { className: "status", id: `msg_${mode}` });
+  btnRun.onclick = () => runMode(mode, btnRun, msg);
+  btnReset.onclick = () => buildForm(mode, false);
+  host.append(el("div", { className: "actions", style: "margin-top:12px" }, [btnRun, btnReset, msg]));
+}
+
+function buildCliPreview(mode, payload, cliOpts) {
+  const parts = ["tela render"];
+  if (payload.model) parts.push("--checkpoint", payload.model);
+  if (payload.prompt) parts.push("--prompt", JSON.stringify(payload.prompt));
+  if (payload.prompt_neg) parts.push("--prompt-neg", JSON.stringify(payload.prompt_neg));
+  if (payload.size) parts.push("--size", payload.size);
+  if (payload.width && payload.height) parts.push("--width", payload.width, "--height", payload.height);
+  if (payload.steps) parts.push("--steps", payload.steps);
+  if (payload.seed != null) parts.push("--seed", payload.seed);
+  if (payload.cfg) parts.push("--cfg", payload.cfg);
+  if (payload.sampler) parts.push("--sampler", payload.sampler);
+  if (payload.frames) parts.push("--frames", payload.frames);
+  else if (payload.seconds) parts.push("--seconds", payload.seconds);
+  for (const o of cliOpts) {
+    const eq = o.indexOf("=");
+    if (eq > 0) parts.push(`--${o.slice(0, eq)}`, o.slice(eq + 1));
+  }
+  parts.push("-o", MODES[mode].kind === "video" ? "out.mp4" : "out.png");
+  return parts.join(" ");
+}
+
+function renderCliBox(out, cmdText) {
+  const btn = el("button", { className: "ghost", type: "button", textContent: t("btn_copy") });
+  btn.onclick = async () => {
+    try { await navigator.clipboard.writeText(cmdText); btn.textContent = t("btn_copied"); setTimeout(() => { btn.textContent = t("btn_copy"); }, 1200); } catch {}
+  };
+  out.append(el("div", { className: "cmd" }, [
+    el("div", { className: "cmd-head" }, [el("span", { className: "title", textContent: t("cli_title") }), btn]),
+    el("pre", { textContent: cmdText }),
+  ]));
+}
+
+async function runMode(mode, btn, msg) {
+  const get = (k) => ($(fieldId(mode, k))?.value ?? "").trim();
+  const prompt = get("prompt");
+  if (!prompt) { msg.className = "status err"; msg.textContent = t("msg_need_prompt"); return; }
+
+  const m = MODES[mode];
+  const payload = { prompt };
+  const cliOpts = [];
+  const putStr = (k, apiKey = k) => { const v = get(k); if (v) payload[apiKey] = v; };
+  const putNum = (k, apiKey = k) => { const v = get(k); if (v !== "") payload[apiKey] = Number(v); };
+
+  putStr("prompt_neg");
+  putStr("model");
+  const w = get("width"), h = get("height");
+  if (w && h) { payload.width = Number(w); payload.height = Number(h); } else putStr("size");
+  putNum("steps");
+  const seedRaw = get("seed");
+  if (seedRaw !== "") {
+    const s = Number(seedRaw);
+    payload.seed = s < 0 ? Math.floor(Math.random() * 2147483647) + 1 : s;
+  }
+  putNum("cfg");
+  putStr("sampler");
+
+  if (m.kind === "image") {
+    putStr("output_format");
+    putStr("response_format");
+  } else {
+    if (get("frames")) putNum("frames"); else putNum("seconds");
+    const aud = get("audio"), aw = get("audio_window");
+    if (aud) cliOpts.push(`audio=${aw && aud === "forced" ? `forced:${aw}` : aud}`);
+    putNum("crf");
+    putStr("pix_fmt");
+    if (get("keyframe_until")) cliOpts.push(`keyframe-until=${get("keyframe_until")}`);
+    if (get("pins")) cliOpts.push(`pins=${get("pins")}`);
+    if (get("remake")) cliOpts.push(`remake=${get("remake")}`);
+    if (get("window_frames")) cliOpts.push(`window-frames=${get("window_frames")}`);
+    if (get("window_overlap")) cliOpts.push(`window-overlap=${get("window_overlap")}`);
+    if (get("window_rope")) cliOpts.push(`window-rope=${get("window_rope")}`);
+    if (get("window_blend")) cliOpts.push(`window-blend=${get("window_blend")}`);
+    if (get("ref_tokens")) cliOpts.push(`ref-tokens=${get("ref_tokens")}`);
+  }
+
+  if (mode === "edit") {
+    if (get("denoise")) cliOpts.push(`denoise=${get("denoise")}`);
+    if (get("diff_diffusion")) cliOpts.push(`diff-diffusion=${get("diff_diffusion")}`);
+    if (get("facefix")) cliOpts.push(`facefix=${get("facefix")}`);
+  }
+  if (get("spark")) cliOpts.push(`spark=${get("spark")}`);
+  if (get("step_cache")) cliOpts.push(`step-cache=${get("step_cache")}`);
+  if (get("ref_cache")) cliOpts.push(`ref-cache=${get("ref_cache")}`);
+  if (get("controlnet")) cliOpts.push(`controlnet=${get("controlnet")}`);
+  if (get("upscaler")) cliOpts.push(`upscaler=${get("upscaler")}`);
+  if (get("dial")) cliOpts.push(`dial=${get("dial")}`);
+  if (get("refmod")) cliOpts.push(`refmod=${get("refmod")}`);
+  for (const line of get("options").split(/\r?\n/)) {
+    const s = line.trim();
+    if (s) cliOpts.push(s);
+  }
+
+  const filesOf = (k) => [...($(fileId(mode, k))?.files || [])];
+  try {
+    if (mode === "t2i") {
+      const refs = filesOf("refs");
+      if (refs.length) payload.refs = await Promise.all(refs.map(fileToDataUri));
+    } else if (mode === "edit") {
+      const imgs = filesOf("image");
+      if (!imgs.length) { msg.className = "status err"; msg.textContent = t("msg_need_file"); return; }
+      payload.images = await Promise.all(imgs.map(fileToDataUri));
+      const masks = filesOf("mask");
+      if (masks.length) {
+        const maskUri = await fileToDataUri(masks[0]);
+        const mods = [];
+        if (get("mask_invert") === "on") mods.push("invert");
+        if (Number(get("mask_grow")) > 0) mods.push(`grow=${Number(get("mask_grow"))}`);
+        if (Number(get("mask_feather")) > 0) mods.push(`feather=${Number(get("mask_feather"))}`);
+        if (mods.length) {
+          payload.canvas = payload.images.shift();
+          if (!payload.images.length) delete payload.images;
+          cliOpts.push(`mask=${maskUri}:${mods.join(":")}`);
+        } else {
+          payload.mask = maskUri;
+        }
+      }
+    } else if (mode === "t2v") {
+      const refs = filesOf("refs");
+      if (refs.length) payload.refs = await Promise.all(refs.map(fileToDataUri));
+      const auds = filesOf("audio_ref");
+      if (auds.length) payload.refs = (payload.refs || []).concat(await Promise.all(auds.map(fileToDataUri)));
+    } else if (mode === "i2v") {
+      const first = filesOf("first");
+      if (!first.length) { msg.className = "status err"; msg.textContent = t("msg_need_file"); return; }
+      const firstUris = await Promise.all(first.map(fileToDataUri));
+      payload.input_reference = firstUris[0];
+      const extraRefs = firstUris.slice(1);
+      const last = filesOf("last");
+      if (last.length) payload["last-frame"] = await fileToDataUri(last[0]);
+      const auds = filesOf("audio_ref");
+      if (auds.length) extraRefs.push(...await Promise.all(auds.map(fileToDataUri)));
+      if (extraRefs.length) payload.refs = extraRefs;
+    }
+    const ctrl = filesOf("control");
+    if (ctrl.length) payload.control = await fileToDataUri(ctrl[0]);
+  } catch (err) {
+    msg.className = "status err"; msg.textContent = err.message; return;
+  }
+  if (cliOpts.length) payload.options = cliOpts;
+
+  const out = document.querySelector(`.out[data-out="${mode}"]`);
+  out.innerHTML = "";
+  btn.disabled = true;
+  btn.textContent = t("btn_running");
+  msg.className = "status warn";
+  msg.textContent = t("msg_submitting");
+  const started = Date.now();
+  const cliCmd = buildCliPreview(mode, payload, cliOpts);
+
+  try {
+    if (m.kind === "image") {
+      msg.textContent = t("msg_rendering");
+      const res = await api(m.endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const item = res.data?.[0] || {};
+      const fmt = res.output_format || "png";
+      let src = item.b64_json ? `data:image/${fmt};base64,${item.b64_json}` : item.url;
+      if (!item.b64_json && item.url && $("apiKeyInput").value.trim()) {
+        const r = await fetch(item.url, { headers: authHeaders() });
+        src = URL.createObjectURL(await r.blob());
+      }
+      const img = el("img", { src, alt: prompt });
+      const dl = el("a", { href: src, download: `tela_${Date.now()}.${fmt}`, className: "ghost", textContent: t("btn_download") });
+      const secs = ((Date.now() - started) / 1000).toFixed(1);
+      out.append(img, el("div", { className: "chips" }, [
+        el("span", { className: "chip" }, [document.createTextNode(`${t("col_size")}: `), el("b", { textContent: res.size || "—" })]),
+        el("span", { className: "chip" }, [document.createTextNode(`${t("col_elapsed")}: `), el("b", { textContent: `${secs}s` })]),
+        dl,
+      ]));
+      renderCliBox(out, cliCmd);
+      out.append(el("details", { className: "raw" }, [el("summary", { textContent: t("raw_json") }), el("pre", { textContent: JSON.stringify({ ...res, data: "[omitted]" }, null, 2) })]));
+      msg.className = "status ok";
+      msg.textContent = `${t("msg_done")} (${secs}s)`;
+    } else {
+      const job = await api(m.endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const bar = el("div", { className: "bar indet" }, [el("i")]);
+      const fill = bar.firstChild;
+      const meta = el("div", { className: "status", textContent: `${job.id} · ${t("msg_queued")}` });
+      out.append(bar, meta);
+      let cur = job;
+      while (cur.status === "queued" || cur.status === "in_progress") {
+        await new Promise((r) => setTimeout(r, 1000));
+        cur = await api(`/v1/videos/${encodeURIComponent(job.id)}`);
+        const pct = Number(cur.progress || 0);
+        if (pct > 0) { bar.classList.remove("indet"); fill.style.width = `${Math.min(100, pct)}%`; }
+        meta.textContent = `${cur.id} · ${cur.status} · ${pct}% · ${((Date.now() - started) / 1000).toFixed(0)}s`;
+      }
+      bar.remove();
+      if (cur.status !== "completed") throw new Error(cur.error?.message || cur.error || `Job ${cur.status}`);
+      const videoUrl = `/v1/videos/${encodeURIComponent(cur.id)}/content`;
+      const vRes = await fetch(videoUrl, { headers: authHeaders() });
+      if (!vRes.ok) throw new Error(`Download failed: HTTP ${vRes.status}`);
+      const blobUrl = URL.createObjectURL(await vRes.blob());
+      const vid = el("video", { src: blobUrl, controls: true, autoplay: true, loop: true });
+      const dl = el("a", { href: blobUrl, download: `${cur.id}.mp4`, className: "ghost", textContent: t("btn_download") });
+      const secs = ((Date.now() - started) / 1000).toFixed(1);
+      out.append(vid, el("div", { className: "chips" }, [
+        el("span", { className: "chip" }, [document.createTextNode("ID: "), el("b", { textContent: cur.id })]),
+        el("span", { className: "chip" }, [document.createTextNode(`${t("col_size")}: `), el("b", { textContent: cur.size || "—" })]),
+        el("span", { className: "chip" }, [document.createTextNode(`${t("col_elapsed")}: `), el("b", { textContent: `${secs}s` })]),
+        dl,
+      ]));
+      renderCliBox(out, cliCmd);
+      out.append(el("details", { className: "raw" }, [el("summary", { textContent: t("raw_json") }), el("pre", { textContent: JSON.stringify(cur, null, 2) })]));
+      msg.className = "status ok";
+      msg.textContent = `${t("msg_done")} (${secs}s)`;
+    }
+  } catch (err) {
+    msg.className = "status err";
+    msg.textContent = err.message;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = t("btn_generate");
   }
 }
 
-/* ------------------------------------------------------------------ 导航 */
+async function refreshHealth() {
+  const msg = $("healthMsg");
+  try {
+    const h = await api("/health");
+    const ready = !!h.ready;
+    $("navDot").className = "dot " + (ready ? "ok" : "warn");
+    $("navState").textContent = ready ? t("connected") : t("loading");
+    const free = Number(h.vram_free_mb || 0), total = Number(h.vram_total_mb || 0);
+    const used = Math.max(0, total - free);
+    $("vramBar").style.width = total > 0 ? `${Math.min(100, (used / total) * 100).toFixed(1)}%` : "0%";
+    const rs = h.residency || {};
+    const hostGb = rs.host_resident_bytes ? (rs.host_resident_bytes / 1073741824).toFixed(2) + " GiB" : "0 GiB";
+    const spillGb = rs.spill_bytes ? (rs.spill_bytes / 1073741824).toFixed(2) + " GiB" : "0 GiB";
+    const rows = [
+      [t("kv_status"), `${h.status || "ok"} (ready=${ready})`],
+      [t("kv_version"), `${h.version || "—"} (ABI v${h.abi_version ?? "—"})`],
+      [t("kv_gpu"), h.gpu || "—"],
+      [t("kv_vram"), total > 0 ? `${(used / 1024).toFixed(2)} / ${(total / 1024).toFixed(2)} GiB (${(free / 1024).toFixed(2)} GiB free)` : "—"],
+      [t("kv_residency"), `${rs.aux_tier || "—"} · host=${hostGb} · spill=${spillGb}`],
+      [t("kv_renders"), String(h.renders ?? 0)],
+      [t("kv_jobs"), `${h.jobs_queued ?? 0} / ${h.jobs_in_progress ?? 0}`],
+    ];
+    $("healthKv").innerHTML = "";
+    for (const [k, v] of rows) $("healthKv").append(el("div", { textContent: k }), el("div", { className: "mono", textContent: v }));
+    msg.className = "status ok";
+    msg.textContent = new Date().toLocaleTimeString();
+  } catch (err) {
+    $("navDot").className = "dot bad";
+    $("navState").textContent = t("disconnected");
+    msg.className = "status err";
+    msg.textContent = err.message;
+  }
+}
 
-function activate(tab) {
-  const button = document.querySelector(`nav button[data-tab="${tab}"]`);
-  const section = $(tab);
-  if (!button || !section) return false;
-  for (const other of document.querySelectorAll("nav button")) other.classList.remove("on");
-  for (const other of document.querySelectorAll("main > section")) other.classList.remove("on");
-  button.classList.add("on");
-  section.classList.add("on");
+async function refreshModels() {
+  const tbody = $("modelsBody");
+  try {
+    const res = await api("/v1/models");
+    state.models = res.data || [];
+    for (const mode of Object.keys(MODES)) {
+      const sel = $(fieldId(mode, "model"));
+      if (sel) fillModelSelect(sel);
+    }
+    tbody.innerHTML = "";
+    if (!state.models.length) {
+      tbody.append(el("tr", {}, [el("td", { colSpan: 3, className: "status", textContent: t("msg_no_models") })]));
+      return;
+    }
+    for (const m of state.models) {
+      const useBtn = el("button", { className: "ghost", type: "button", textContent: t("btn_use_model") });
+      useBtn.onclick = () => {
+        for (const mode of Object.keys(MODES)) {
+          const sel = $(fieldId(mode, "model"));
+          if (sel) sel.value = m.id;
+        }
+        switchTab("t2i");
+      };
+      tbody.append(el("tr", {}, [
+        el("td", { className: "mono", textContent: m.id }),
+        el("td", { textContent: m.owned_by || m.object || "model" }),
+        el("td", {}, [useBtn]),
+      ]));
+    }
+  } catch (err) {
+    tbody.innerHTML = "";
+    tbody.append(el("tr", {}, [el("td", { colSpan: 3, className: "status err", textContent: err.message })]));
+  }
+}
+
+async function refreshJobs() {
+  const tbody = $("jobsBody");
+  const msg = $("jobsMsg");
+  try {
+    const res = await api("/v1/videos");
+    const items = res.data || [];
+    tbody.innerHTML = "";
+    if (!items.length) {
+      tbody.append(el("tr", {}, [el("td", { colSpan: 7, className: "status", textContent: t("msg_no_jobs") })]));
+      return;
+    }
+    for (const j of items) {
+      const act = el("div", { className: "actions" });
+      if (j.status === "completed") {
+        const viewBtn = el("button", { className: "ghost", type: "button", textContent: t("btn_view") });
+        viewBtn.onclick = async () => {
+          const r = await fetch(`/v1/videos/${encodeURIComponent(j.id)}/content`, { headers: authHeaders() });
+          if (!r.ok) return;
+          const url = URL.createObjectURL(await r.blob());
+          $("jobsPreview").innerHTML = "";
+          $("jobsPreview").append(el("video", { src: url, controls: true, autoplay: true, loop: true }));
+        };
+        act.append(viewBtn);
+      }
+      if (j.status !== "in_progress") {
+        const delBtn = el("button", { className: "ghost danger", type: "button", textContent: t("btn_delete") });
+        delBtn.onclick = async () => {
+          await api(`/v1/videos/${encodeURIComponent(j.id)}`, { method: "DELETE" });
+          refreshJobs();
+        };
+        act.append(delBtn);
+      }
+      tbody.append(el("tr", {}, [
+        el("td", { className: "mono", textContent: j.id }),
+        el("td", {}, [el("span", { className: `pill ${j.status}`, textContent: j.status })]),
+        el("td", { textContent: `${j.progress ?? 0}%` }),
+        el("td", { textContent: j.size || "—" }),
+        el("td", { textContent: j.frames ?? "—" }),
+        el("td", { textContent: j.elapsed_s != null ? `${Number(j.elapsed_s).toFixed(1)}s` : "—" }),
+        el("td", {}, [act]),
+      ]));
+    }
+    msg.textContent = "";
+  } catch (err) {
+    msg.className = "status err";
+    msg.textContent = err.message;
+  }
+}
+
+function applyI18n(preserveForms = true) {
+  document.documentElement.lang = state.lang === "zh" ? "zh-CN" : "en";
+  $("btnLang").textContent = t("lang_toggle");
+  $("apiKeyInput").placeholder = t("api_key_ph");
+  for (const node of document.querySelectorAll("[data-i18n]")) node.textContent = t(node.dataset.i18n);
+  for (const mode of Object.keys(MODES)) buildForm(mode, preserveForms);
+  refreshHealth();
+  refreshModels();
+  if (state.tab === "jobs") refreshJobs();
+}
+
+function switchTab(tab) {
   state.tab = tab;
-  if (location.hash.slice(1) !== tab) history.replaceState(null, "", "#" + tab);
-  if (tab === "jobs") loadJobs();
-  if (tab === "status") { loadHealth(); loadModels(); }
-  return true;
+  for (const b of document.querySelectorAll("nav button.tab")) b.classList.toggle("on", b.dataset.tab === tab);
+  for (const s of document.querySelectorAll("main > section")) s.classList.toggle("on", s.id === tab);
+  if (state.jobsTimer) { clearInterval(state.jobsTimer); state.jobsTimer = null; }
+  if (tab === "jobs") {
+    refreshJobs();
+    state.jobsTimer = setInterval(refreshJobs, 3000);
+  }
 }
 
-for (const button of document.querySelectorAll("nav button[data-tab]")) {
-  button.onclick = () => activate(button.dataset.tab);
-}
-
-/* ------------------------------------------------------------------ 启动 */
-
-for (const mode of Object.keys(MODES)) buildForm(mode);
-
-for (const [list, values] of Object.entries(DATALISTS)) {
-  const datalist = el("datalist", { id: `dl_${list}` });
-  for (const value of values) datalist.append(new Option(value, value));
-  document.body.append(datalist);
-}
-
-/* 本次会话的结果条：挂在生成页下方，切页不丢 */
-const stripCard = el("div", { className: "card", style: "margin-top:4px" }, [
-  el("div", { className: "hint", style: "margin:0 0 8px", textContent: "本次会话的生成结果" }),
-  el("div", { className: "hist", id: "histStrip" }),
-]);
-document.querySelector("main").append(stripCard);
-
-$("docsHttp").textContent = HTTP_FIELDS
-  .map(([name, type, note]) => `${name.padEnd(30)} ${type.padEnd(16)} ${note}`).join("\n");
-$("docsCli").textContent = CLI_KEYS.join("  ");
-
-$("btnHealth").onclick = loadHealth;
+$("btnLang").onclick = () => {
+  state.lang = state.lang === "en" ? "zh" : "en";
+  localStorage.setItem("tela_webui_lang", state.lang);
+  applyI18n(true);
+};
+$("apiKeyInput").value = sessionStorage.getItem("tela_api_key") || "";
+$("apiKeyInput").oninput = () => { sessionStorage.setItem("tela_api_key", $("apiKeyInput").value); };
+$("btnHealth").onclick = () => { refreshHealth(); refreshModels(); };
 $("btnFree").onclick = async () => {
   const msg = $("healthMsg");
-  msg.className = "status";
-  msg.textContent = "释放中…";
   try {
-    const result = await api("/api/free", { method: "POST" });
-    msg.className = "status ok";
-    msg.textContent = `已释放，空闲 ${result.vram_free_mb} MB`;
-    loadHealth();
-  } catch (error) {
-    msg.className = "status err";
-    msg.textContent = error.message;
-  }
+    await api("/free", { method: "POST" });
+    msg.className = "status ok"; msg.textContent = t("msg_freed");
+    refreshHealth();
+  } catch (err) { msg.className = "status err"; msg.textContent = err.message; }
 };
-
-$("btnJobs").onclick = loadJobs;
+$("btnJobs").onclick = refreshJobs;
 $("btnPurge").onclick = async () => {
-  const jobs = (await api("/api/videos"))?.data || [];
-  let removed = 0;
-  for (const job of jobs) {
-    if (job.status === "completed" || job.status === "failed") {
-      try { await api("/api/video/" + encodeURIComponent(job.id), { method: "DELETE" }); removed++; } catch {}
+  try {
+    const res = await api("/v1/videos");
+    for (const j of (res.data || [])) {
+      if (j.status === "completed" || j.status === "failed")
+        await api(`/v1/videos/${encodeURIComponent(j.id)}`, { method: "DELETE" });
     }
-  }
-  $("jobsMsg").textContent = `已清理 ${removed} 个`;
-  loadJobs();
+    refreshJobs();
+  } catch (err) { $("jobsMsg").className = "status err"; $("jobsMsg").textContent = err.message; }
 };
+for (const b of document.querySelectorAll("nav button.tab")) b.onclick = () => switchTab(b.dataset.tab);
 
-loadHealth();
-loadModels();
-if (location.hash.length > 1) activate(location.hash.slice(1));
-window.addEventListener("hashchange", () => { if (location.hash.length > 1) activate(location.hash.slice(1)); });
-setInterval(() => { if (state.tab === "jobs") loadJobs(); }, 3000);
-setInterval(() => { if (state.tab === "status") loadHealth(); }, 15000);
+applyI18n(false);
 </script>
 </body>
 </html>

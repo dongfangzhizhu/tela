@@ -1,12 +1,16 @@
 #include "models/h3/audio_vae.h"
 
 #include "core/check.h"
+#include "core/cuda_raii.h"
 #include "core/math.h"
 #include "core/pinned_uploader.h"
 #include "core/safetensors.h"
 
+#include <nlohmann/json.hpp>
+
 #include <cmath>
 #include <cstring>
+#include <fstream>
 #include <initializer_list>
 #include <span>
 #include <string>
@@ -47,6 +51,50 @@ void transform_anti_alias_act(float* dst_f32, Offset alpha, Offset inv_beta, int
   }
 }
 
+bool try_read_config_vec(const Safetensors& st, const std::string& key, int count, float* dst) {
+  const std::filesystem::path cfg_path = st.config_dir() / "config.json";
+  std::ifstream ifs(cfg_path);
+  if (!ifs) return false;
+  const nlohmann::json doc = nlohmann::json::parse(ifs);
+  if (!doc.contains(key) || !doc.at(key).is_array()) return false;
+  const auto& arr = doc.at(key);
+  if (static_cast<int>(arr.size()) != count) {
+    throw std::runtime_error("audio_vae: config.json " + key + " length mismatch");
+  }
+  for (int i = 0; i < count; ++i) dst[i] = arr[static_cast<std::size_t>(i)].get<float>();
+  return true;
+}
+
+void read_weight_norm(const Safetensors& st, const std::string& prefix, std::span<const std::int64_t> shape,
+                      float* dst) {
+  const std::string g_name = prefix + ".weight_g";
+  const std::string v_name = prefix + ".weight_v";
+  const TensorView& tv_v = expect_float(st, v_name, shape);
+  const std::int64_t rows = shape[0];
+  std::size_t row_elems = 1;
+  for (std::size_t i = 1; i < shape.size(); ++i) row_elems *= static_cast<std::size_t>(shape[i]);
+  const std::size_t total = static_cast<std::size_t>(rows) * row_elems;
+  read_into(st, v_name, dst, total);
+
+  std::vector<float> g(static_cast<std::size_t>(rows));
+  const TensorView& tv_g = st.at(g_name);
+  std::size_t g_elems = 1;
+  for (std::int64_t d : tv_g.shape) g_elems *= static_cast<std::size_t>(d);
+  if (g_elems != static_cast<std::size_t>(rows)) {
+    throw std::runtime_error("audio_vae: unexpected weight_g shape for " + g_name);
+  }
+  read_into(st, g_name, g.data(), g_elems);
+
+  for (std::int64_t r = 0; r < rows; ++r) {
+    float* row = dst + static_cast<std::size_t>(r) * row_elems;
+    double norm_sq = 0.0;
+    for (std::size_t k = 0; k < row_elems; ++k) norm_sq += double(row[k]) * double(row[k]);
+    const float scale = g[static_cast<std::size_t>(r)] / static_cast<float>(std::sqrt(norm_sq) + 1e-12);
+    for (std::size_t k = 0; k < row_elems; ++k) row[k] *= scale;
+  }
+  (void)tv_v;
+}
+
 class Packer {
  public:
   explicit Packer(const std::filesystem::path& file) : file_(file) {}
@@ -55,6 +103,16 @@ class Packer {
   std::vector<float> take() { return std::move(host_); }
 
   void read_float(const std::string& name, std::span<const std::int64_t> shape, float* dst) {
+    if (!file_.has(name) && name.size() > 7 && name.ends_with(".weight")) {
+      const std::string pfx = name.substr(0, name.size() - 7);
+      if (file_.has(pfx + ".weight_g") && file_.has(pfx + ".weight_v")) {
+        read_weight_norm(file_, pfx, shape, dst);
+        return;
+      }
+    }
+    if (!file_.has(name) && shape.size() == 1 && (name == "latents_mean" || name == "latents_std")) {
+      if (try_read_config_vec(file_, name, static_cast<int>(shape[0]), dst)) return;
+    }
     const TensorView& v = expect_float(file_, name, shape);
     std::size_t count = 1;
     for (std::int64_t d : v.shape) count *= static_cast<std::size_t>(d);
@@ -218,16 +276,22 @@ bool load_decoder_host_into(DecoderHostModel& out, const std::filesystem::path& 
 
   auto queue_conv = [&](const std::string& prefix, const Layer& layer, bool transposed) {
     const std::int64_t w_shape[3] = {transposed ? layer.in : layer.out, transposed ? layer.out : layer.in, layer.taps};
+    const bool has_wn = !st.has(prefix + ".weight") && st.has(prefix + ".weight_g") && st.has(prefix + ".weight_v");
     if (!transposed && layer.taps == 1) {
-      queue_or_convert(st, prefix + ".weight", w_shape, dst_f32 + layer.weight, batch);
+      if (has_wn) read_weight_norm(st, prefix, w_shape, dst_f32 + layer.weight);
+      else queue_or_convert(st, prefix + ".weight", w_shape, dst_f32 + layer.weight, batch);
     } else {
-      const TensorView& v = expect_float(st, prefix + ".weight", w_shape);
       const std::size_t count = static_cast<std::size_t>(layer.out) * static_cast<std::size_t>(layer.in) *
                                 static_cast<std::size_t>(layer.taps);
       const std::size_t off = raw_3d.size();
       raw_3d.resize(off + count);
-      if (v.dtype == Dtype::f32) raw_batch.push_back({off, st.slice(v)});
-      else read_into(st, prefix + ".weight", raw_3d.data() + off, count);
+      if (has_wn) {
+        read_weight_norm(st, prefix, w_shape, raw_3d.data() + off);
+      } else {
+        const TensorView& v = expect_float(st, prefix + ".weight", w_shape);
+        if (v.dtype == Dtype::f32) raw_batch.push_back({off, st.slice(v)});
+        else read_into(st, prefix + ".weight", raw_3d.data() + off, count);
+      }
       transposes.push_back({off, layer.weight, layer.out, layer.in, layer.taps, transposed});
     }
     queue_or_convert(st, prefix + ".bias", {layer.out}, dst_f32 + layer.bias, batch);
@@ -271,9 +335,21 @@ bool load_decoder_host_into(DecoderHostModel& out, const std::filesystem::path& 
   }
 
   queue_act("decoder.activation_post", out.act_post, ch);
-  queue_or_convert(st, "decoder.conv_post.weight", {1, ch, 7}, dst_f32 + out.conv_post_weight, batch);
-  queue_or_convert(st, "latents_mean", {k_channels}, dst_f32 + out.latents_mean, batch);
-  queue_or_convert(st, "latents_std", {k_channels}, dst_f32 + out.latents_std, batch);
+  if (!st.has("decoder.conv_post.weight") && st.has("decoder.conv_post.weight_g") &&
+      st.has("decoder.conv_post.weight_v")) {
+    const std::int64_t post_shape[3] = {1, ch, 7};
+    read_weight_norm(st, "decoder.conv_post", post_shape, dst_f32 + out.conv_post_weight);
+  } else {
+    queue_or_convert(st, "decoder.conv_post.weight", {1, ch, 7}, dst_f32 + out.conv_post_weight, batch);
+  }
+  if (!st.has("latents_mean") && try_read_config_vec(st, "latents_mean", k_channels, dst_f32 + out.latents_mean)) {
+  } else {
+    queue_or_convert(st, "latents_mean", {k_channels}, dst_f32 + out.latents_mean, batch);
+  }
+  if (!st.has("latents_std") && try_read_config_vec(st, "latents_std", k_channels, dst_f32 + out.latents_std)) {
+  } else {
+    queue_or_convert(st, "latents_std", {k_channels}, dst_f32 + out.latents_std, batch);
+  }
   return flush();
 }
 
@@ -334,7 +410,9 @@ std::size_t decode_weight_bytes() noexcept { return measure_decoder_layout().wei
 Model::Model(const std::filesystem::path& checkpoint, Math math_mode) {
   const std::vector<float> host = pack_layout(checkpoint, *this, math_mode);
   device_arena_.resize(weight_bytes);
-  CUDA_CHECK(cudaMemcpy(device_arena_.at(0), host.data(), weight_bytes, cudaMemcpyHostToDevice));
+  gpu::Stream stream = gpu::Stream::create(true);
+  CUDA_CHECK(cudaMemcpyAsync(device_arena_.at(0), host.data(), weight_bytes, cudaMemcpyHostToDevice, stream));
+  gpu::sync_setup(stream);
 }
 
 std::unique_ptr<Model> Model::load(const std::filesystem::path& checkpoint, Math math_mode) {

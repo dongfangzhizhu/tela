@@ -3,6 +3,7 @@
 #include "core/bump.h"
 #include "core/check.h"
 #include "core/math.h"
+#include "core/safetensors.h"
 #include "kernels/norm/norm.h"
 
 #include <algorithm>
@@ -13,6 +14,21 @@
 #include <vector>
 
 namespace tela::model {
+RefLoraTraining read_ref_lora_training(const std::filesystem::path& file) {
+  const Safetensors st(file);
+  const auto& md = st.metadata();
+  RefLoraTraining out;
+  if (const auto it = md.find("gazer"); it != md.end()) out.gazer = it->second;
+  if (const auto it = md.find("vlm_drop"); it != md.end()) {
+    const std::string& v = it->second;
+    if (v == "true" || v == "1") out.vlm_drop = true;
+    else if (v == "false" || v == "0") out.vlm_drop = false;
+  }
+  return out;
+}
+
+bool ref_lora_needs_codec_gaze(const RefLoraTraining& training) noexcept { return training.gazer == "codec"; }
+
 namespace {
 
 constexpr std::size_t k_align = 256;
@@ -96,6 +112,7 @@ std::unique_ptr<RefLora> RefLora::open(const std::filesystem::path& file, const 
 
   auto rb = std::unique_ptr<RefLora>(new RefLora());
   rb->dims_ = dims;
+  rb->training_ = read_ref_lora_training(file);
   rb->blocks_.resize(std::size_t(dims.blocks));
   rb->piece_index_.assign(std::size_t(dims.blocks), -1);
 

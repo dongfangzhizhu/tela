@@ -2,13 +2,14 @@
 
 #include "models/common/tokenizer.h"
 #include "models/qwen3vl/qwen3vl.h"
-#include "models/qwen3vl/qwen3vl_tokens.h"
+#include "models/qwen3vl/tokens.h"
 
 #include <cuda_runtime.h>
 
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 #include <utility>
 
@@ -21,6 +22,8 @@ inline constexpr std::string_view k_audio_tag = "<Audio {}>: ";
 inline constexpr std::string_view k_seconds_tag = "<{:.1f} seconds>";
 
 std::span<const std::pair<std::string_view, std::int32_t>> added_tokens();
+
+std::string strip_weights(std::string_view text);
 
 text_encoder::Tokens format_sheets(const text_encoder::Tokenizer& tok, std::span<const text_encoder::Picture> sheets,
                                    const text_encoder::Config& cfg,

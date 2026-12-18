@@ -147,6 +147,7 @@ struct Host {
   int nvfp4_hadamard = 0;
   bool nvfp4_scales_packed = true;
   bool nvfp4_has_pre_scale = false;
+  const char* unpinned_reason = nullptr;
   std::vector<__nv_bfloat16> final_norm;
 
   bool is_pinned() const { return (region && region->is_pinned()) || store.is_pinned(); }
@@ -320,6 +321,7 @@ struct TokenBatch {
   std::span<const Grid> grids = {};
   std::span<const std::pair<int, int>> vision_spans = {};
   bool apply_final_norm = true;
+  int layer_limit = 0;
 };
 
 struct TapBatch {
