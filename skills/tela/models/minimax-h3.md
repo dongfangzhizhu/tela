@@ -233,6 +233,27 @@ Candid 35mm documentary portrait of the young woman from <Picture 1>, keeping he
     --size 1280x704 --frames 73 --audio generate --seed 42 \
     --prompt @/abs/t2v_prompt.txt -o /abs/t2v_guided.mp4
   ```
+- **Spectral Tracing with `--spectral`:** Coarse-to-fine latent resolution (`off | on[:<delta>[:<min_scale>]|:<schedule>] | speed[:<delta>[:<min_scale>]|:<schedule>]`) for single-stage samplers `lcm`, `euler`, `piflow`, `res_multistep`, and `dpmpp_2m`. `--spectral on` starts the generated video at `0.65` latent scale and grows to full size online while keeping `--ref` images and guide videos full-res on every step (bare `--spectral` equals `on`). `--spectral speed` additionally shrinks dense `--ref` latents via amplitude-preserving orthonormal 2D-DCT with aligned RoPE on coarse steps when dense references are `>= 10%` of total tokens (zero overhead on T2V / `--first-frame` I2V), then restores full resolution for all detail steps (`−7.2%` to `−9.7%` faster than `on`, `−26%` to `−29%` vs `off` on RTX 3090, `+0 B` VRAM, `0.0 dB` audio drift). Both `on` and `speed` accept optional `:<delta>[:<min_scale>]` or explicit `:<schedule>` stages such as `on:0.65@0,1.0@2` or `speed:0.65@0,1.0@2`. Rejected with `--window-frames`, `--remake`, `--dub`, `--extend`, `--canvas`, `--mask`, `--facefix`, `--controlnet`, `--latent-upscaler`, `--keyframe-until > 0`, `--denoise < 1`, `--stop-after-step`, `--resume-step`, `--guidance` stages, and `--slg`:
+  ```bash
+  tela render --sampler euler --steps 28 --size 1536x2048 --frames 1 --spectral on \
+    --prompt @/abs/still_prompt.txt -o /abs/still_spectral.png
+  ```
+- **TaoMate-RefVSR 2K upscaling (`--latent-upscaler upsampler.safetensors:x2`):** Native latent-space 2K super-resolution using the RefVSR LoRA and spatial-residual upsampler, auto-detected from the upsampler checkpoint. Defaults to `:denoise=0.5`, `2` Euler steps (`:steps=1|2`), locked canvas audio, and automatic `--spark-warmup 0` when `--spark on` is set without an explicit warmup. Pass `--canvas <clip.mp4>` to upscale an existing clip directly, or omit `--canvas` to chain after stage-1 generation. Measured on RTX 3090: `1.83×` faster than SeedVR2 7B at `46.11 dB` parity; fits in `--vram-budget 12gb` at `11.13 GiB` peak VRAM with zero DiT slowdown:
+  ```bash
+  tela render --checkpoint minimax_h3_ref2va_pruned_int8_convrot.safetensors \
+    --quant dit=int8 --quant text=int8 \
+    --lora adapter.safetensors:1.0 \
+    --latent-upscaler upsampler.safetensors:x2 --spark on \
+    --canvas /abs/clip.mp4 --ref /abs/face.png \
+    --prompt @/abs/prompt.txt -o /abs/clip_refvsr_2k.mp4
+  ```
+- **LiteCa step caching with `--step-cache liteca`:** Built for multi-step un-distilled Base H3 runs with `--steps 25` and a deterministic ODE sampler (`--sampler euler`, `dpmpp_2m`, `res_multistep`, or `piflow`) with zero extra knobs. On Base H3 with `--spark on` and `--lora none`, measured speedups are `1.88×` DiT on `--cfg 2.5` at `29.52 dB` PSNR and `1.56×–1.80×` DiT on `--cfg 1.0`, while keeping CUDA Graphs active on anchor steps and `0.0 dB` audio drift. Automatically bypassed on schedules with fewer than 10 steps such as 6-step distilled Pika, stochastic samplers (`lcm`, `er_sde`, `euler_ancestral`, `dpmpp_2m_sde`, `dpmpp_3m_sde`), multi-stage `res_2s`, windowed, `--spectral`, `--slg`, `--controlnet`, and partial-mask runs:
+  ```bash
+  tela render --checkpoint Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors \
+    --quant dit=int8 --quant text=int8 --lora none --spark on \
+    --step-cache liteca --sampler euler --steps 25 --cfg 2.5 \
+    --size 576x1024 --frames 73 --prompt @/abs/prompt.txt -o /abs/out_liteca.mp4
+  ```
 
 ### Hardware precision matrix
 

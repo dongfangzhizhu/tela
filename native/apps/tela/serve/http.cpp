@@ -157,35 +157,44 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
   std::vector<std::string> eff = build_effective_options(st.policy, resolved_ckpt, target_family, job.options);
   if (refs.has_prompt_refs()) eff.push_back("prompt-refs=" + prompt_refs_value(refs));
   engine::VideoEncodeOptions encode = st.video_encode;
-  if (job.has_crf) encode.crf = job.video_encode.crf;
+  if (job.video_flags.has_crf) encode.crf = job.video_encode.crf;
   if (!job.video_encode.pix_fmt.empty()) encode.pix_fmt = job.video_encode.pix_fmt;
-  engine::validate_video_encode(encode);
+  if (job.video_flags.has_codec) encode.codec = job.video_encode.codec;
+  if (job.video_flags.has_preset) encode.preset = job.video_encode.preset;
+  try { engine::validate_video_encode(encode); }
+  catch (const std::exception& e) { throw BadRequest(e.what(), "video_preset"); }
 
-  std::lock_guard<std::mutex> lk(st.render_mu);
-  if (!st.engine) throw std::runtime_error("engine is not loaded");
-  if (eff != st.last_options) {
-    std::vector<std::string> reset_opts{"reset=on"};
-    reset_opts.insert(reset_opts.end(), eff.begin(), eff.end());
-    std::vector<const char*> ptrs;
-    for (const std::string& o : reset_opts) ptrs.push_back(o.c_str());
-    if (tela_set(st.engine, ptrs.data(), int(ptrs.size()))) { st.last_options.clear(); throw std::runtime_error(tela_error(st.engine)); }
-    st.last_options = eff;
+  OwnedOutput owned;
+  double fps = double(k_default_video_fps);
+  {
+    std::lock_guard<std::mutex> lk(st.render_mu);
+    if (!st.engine) throw std::runtime_error("engine is not loaded");
+    if (eff != st.last_options) {
+      std::vector<std::string> reset_opts{"reset=on"};
+      reset_opts.insert(reset_opts.end(), eff.begin(), eff.end());
+      std::vector<const char*> ptrs;
+      for (const std::string& o : reset_opts) ptrs.push_back(o.c_str());
+      if (tela_set(st.engine, ptrs.data(), int(ptrs.size()))) { st.last_options.clear(); throw std::runtime_error(tela_error(st.engine)); }
+      st.last_options = eff;
+    }
+
+    const tela_inputs inputs = build_inputs(media.guide_views, media.sheet_views, media.audio_views, job.prompt,
+                                            job.width, job.height, job.frames, job.seed ? job.seed : random_seed(),
+                                            job.prompt_neg, job.cfg);
+    RelayCtx rctx{on_progress ? &on_progress : nullptr, 0};
+    if (on_progress) tela_set_progress(st.engine, &relay_progress, &rctx);
+    struct Detach { tela_engine* eng; ~Detach() { tela_set_progress(eng, nullptr, nullptr); } } detach{st.engine};
+
+    tela_outputs out{};
+    if (tela_render(st.engine, &inputs, &out)) throw std::runtime_error(tela_error(st.engine));
+    tela_output_spec ospec{};
+    tela_get_output_spec(st.engine, &ospec);
+    if (ospec.fps > 0.f) fps = double(ospec.fps);
+    owned = copy_output(out);
   }
-
-  const tela_inputs inputs = build_inputs(media.guide_views, media.sheet_views, media.audio_views, job.prompt,
-                                        job.width, job.height, job.frames, job.seed ? job.seed : random_seed(),
-                                        job.prompt_neg, job.cfg);
-  RelayCtx rctx{on_progress ? &on_progress : nullptr, 0};
-  if (on_progress) tela_set_progress(st.engine, &relay_progress, &rctx);
-  struct Detach { tela_engine* eng; ~Detach() { tela_set_progress(eng, nullptr, nullptr); } } detach{st.engine};
-
-  tela_outputs out{};
-  if (tela_render(st.engine, &inputs, &out)) throw std::runtime_error(tela_error(st.engine));
-  tela_output_spec ospec{};
-  tela_get_output_spec(st.engine, &ospec);
   const auto io0 = Clock::now();
-  write_output_media(out, job.out, encode, ospec.fps > 0.f ? double(ospec.fps) : double(k_default_video_fps),
-                     {}, dub_source_video(eff));
+  write_output_media(owned.view(), job.out, encode, fps, {}, dub_source_video(eff), job.output_compression);
+  const tela_outputs& out = owned.meta;
   const double dit_ms = out.sample_ms;
   return RenderResult{job.out, since_ms(t0), dit_ms, out.encode_ms, out.pack_ms, out.restore_ms, out.sample_ms,
                       out.decode_ms, since_ms(io0), out.is_cache_hit != 0, out.frame_count, out.width, out.height,
@@ -245,6 +254,13 @@ void serve_detail::ServerCore::stop() noexcept {
   stopped = true;
   stop_cv.notify_all();
   draining.store(true, std::memory_order_release);
+  {
+    std::lock_guard<std::mutex> jlk(jobs_mu);
+    worker_stop = true;
+    queue.clear();
+  }
+  jobs_cv.notify_all();
+  events_cv.notify_all();
   if (backend.cancel) { try { backend.cancel(); } catch (...) {} }
   http.stop();
   if (listen_thread.joinable() && listen_thread.get_id() != std::this_thread::get_id()) listen_thread.join();
@@ -313,6 +329,7 @@ int serve(const ServeConfig& cfg) {
   const ScopeGuard close_engine{close_engine_now};
   st.device = cfg.device, st.video_encode = cfg.video_encode;
   partition_startup_options(cfg.engine_options, st.policy);
+  st.policy.global_options.emplace_back("preview=off");
   const std::string explicit_models = find_option_value(st.policy.global_options, "models");
   st.model_roots = parse::model_search_roots(explicit_models);
 
@@ -393,6 +410,7 @@ int serve(const ServeConfig& cfg) {
     try {
       std::vector<std::string> open_options{"preload-codecs=on"};
       open_options.insert(open_options.end(), cfg.engine_options.begin(), cfg.engine_options.end());
+      open_options.emplace_back("preview=off");
       std::vector<const char*> ptrs;
       for (const std::string& o : open_options) ptrs.push_back(o.c_str());
       tela_engine* eng = tela_open(ptrs.data(), int(ptrs.size()));
@@ -455,7 +473,7 @@ ServeConfig parse_serve_args(const std::vector<std::string>& args) {
   if (const std::string wd = os::env_var("TELA_WORK_DIR"); !wd.empty()) cfg.work_dir = wd;
   if (const std::string ls = os::env_var("TELA_LISTEN"); !ls.empty()) std::tie(cfg.host, cfg.port) = parse_listen_addr(ls);
 
-  bool has_crf = false;
+  VideoEncodeFlags video_flags;
   bool has_api_key = false;
   bool has_api_key_file = false;
   std::string raw_api_key;
@@ -481,10 +499,10 @@ ServeConfig parse_serve_args(const std::vector<std::string>& args) {
     else if (key == "allow-local-paths") cfg.allow_local_paths = eq ? parse::toggle(key, *eq) : true;
     else if (key == "allow-legacy-render") cfg.allow_legacy_render = eq ? parse::toggle(key, *eq) : true;
     else if (key == "offline") fetch::set_offline(eq ? parse::toggle(key, *eq) : true);
-    else if (!parse_video_encode_flag(key, eq, cur, cfg.video_encode, has_crf)) push_engine_opt(cfg.engine_options, key, cur.opt(eq));
+    else if (!parse_video_encode_flag(key, eq, cur, cfg.video_encode, video_flags)) push_engine_opt(cfg.engine_options, key, cur.opt(eq));
   }
   cfg.api_key = auth::resolve_key(has_api_key, raw_api_key, has_api_key_file, api_key_file, os::env_var("TELA_API_KEY"));
-  resolve_video_encode(cfg.video_encode, has_crf);
+  resolve_video_encode(cfg.video_encode, video_flags);
   return cfg;
 }
 

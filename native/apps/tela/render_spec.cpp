@@ -539,15 +539,28 @@ std::filesystem::path dub_source_video(const std::vector<std::string>& options) 
   return dub.empty() ? fs::path{} : parse::path_from_utf8(dub);
 }
 
+OwnedOutput copy_output(const tela_outputs& out) {
+  OwnedOutput owned;
+  owned.meta = out;
+  if (out.frames && out.frame_count > 0 && out.width > 0 && out.height > 0) {
+    const std::size_t n = std::size_t(out.frame_count) * out.width * out.height * 3;
+    owned.frames.assign(out.frames, out.frames + n);
+  }
+  if (out.audio && out.audio_samples > 0)
+    owned.audio.assign(out.audio, out.audio + std::size_t(out.audio_samples) * 2);
+  return owned;
+}
+
 void write_output_media(const tela_outputs& outputs, const fs::path& path, const engine::VideoEncodeOptions& encode,
-                        double fps, std::string_view metadata_json, const fs::path& remux_video) {
+                        double fps, std::string_view metadata_json, const fs::path& remux_video,
+                        int image_compression) {
   if (!outputs.frames && outputs.audio && outputs.audio_samples > 0) {
     if (is_image_output_ext(path))
       throw std::runtime_error("dub: cannot write audio-only output to image path " + parse::utf8_from_path(path));
     engine::remux_video_with_audio(remux_video, outputs.audio, outputs.audio_samples, outputs.audio_rate, path,
                                    metadata_json);
   } else if (is_image_output_ext(path)) {
-    engine::write_image(outputs, path, metadata_json);
+    engine::write_image(outputs, path, metadata_json, image_compression);
   } else {
     engine::write_clip(outputs, path, encode, fps, metadata_json);
   }
@@ -819,13 +832,29 @@ void apply_spec_field(RenderSpec& spec, std::string_view raw_key, std::string_vi
   if (key == "crf") {
     int v = 0;
     if (!read_integer(value, v) || v < 0 || v > 51) throw BadRequest("'crf' must be in 0..51", param);
-    spec.video_encode.crf = v, spec.has_crf = true;
+    spec.video_encode.crf = v, spec.video_flags.has_crf = true;
     return;
   }
   if (key == "pix-fmt") {
     spec.video_encode.pix_fmt = ascii_lower(value);
-    try { engine::validate_video_encode(spec.video_encode); }
+    try { engine::validate_video_encode({.crf = spec.video_encode.crf, .pix_fmt = spec.video_encode.pix_fmt}); }
     catch (const std::exception& e) { throw BadRequest(e.what(), param); }
+    return;
+  }
+  if (key == "video-codec") {
+    spec.video_encode.codec = ascii_lower(value);
+    spec.video_flags.has_codec = true;
+    try { engine::validate_video_encode({.crf = spec.video_encode.crf, .pix_fmt = spec.video_encode.pix_fmt, .codec = spec.video_encode.codec}); }
+    catch (const std::exception& e) { throw BadRequest(e.what(), param); }
+    return;
+  }
+  if (key == "video-preset") {
+    spec.video_encode.preset = ascii_lower(value);
+    spec.video_flags.has_preset = true;
+    try {
+      engine::validate_video_encode(
+          {.crf = spec.video_encode.crf, .pix_fmt = spec.video_encode.pix_fmt, .codec = "auto", .preset = spec.video_encode.preset});
+    } catch (const std::exception& e) { throw BadRequest(e.what(), param); }
     return;
   }
   if (key == "out") {
@@ -932,6 +961,7 @@ void parse_spec_json(const nlohmann::json& j, RenderSpec& spec, SpecPolicy polic
     }
     const bool must_be_string =
         norm == "prompt" || norm == "prompt-neg" || norm == "model" || norm == "out" || norm == "pix-fmt" ||
+        norm == "video-codec" || norm == "video-preset" ||
         (def && (def->kind == engine::OptionKind::media_input || def->kind == engine::OptionKind::model_asset ||
                  def->kind == engine::OptionKind::host_path));
     if (must_be_string && !val.is_string()) throw BadRequest("'" + raw_key + "' must be a string", raw_key);
@@ -940,6 +970,10 @@ void parse_spec_json(const nlohmann::json& j, RenderSpec& spec, SpecPolicy polic
   }
   if (require_prompt && !has_prompt && !has_prompt_source(spec.options, family))
     throw BadRequest("missing required string field 'prompt'", "prompt");
+  if (spec.video_flags.has_codec || (spec.video_flags.has_preset && policy == SpecPolicy::local_fs)) {
+    try { engine::validate_video_encode(spec.video_encode); }
+    catch (const std::exception& e) { throw BadRequest(e.what(), "video_preset"); }
+  }
 }
 
 nlohmann::json spec_to_json(const RenderSpec& spec) {
@@ -972,9 +1006,12 @@ nlohmann::json spec_to_json(const RenderSpec& spec) {
     }
     if (!opts.empty()) j["options"] = std::move(opts);
   }
-  if (spec.has_crf || spec.video_encode.crf != engine::k_default_video_crf) j["crf"] = spec.video_encode.crf;
+  if (spec.video_flags.has_crf || spec.video_encode.crf != engine::k_default_video_crf) j["crf"] = spec.video_encode.crf;
   if (!spec.video_encode.pix_fmt.empty() && spec.video_encode.pix_fmt != "yuv420p")
     j["pix_fmt"] = spec.video_encode.pix_fmt;
+  if (!spec.video_encode.codec.empty() && spec.video_encode.codec != engine::k_default_video_codec)
+    j["video_codec"] = spec.video_encode.codec;
+  if (!spec.video_encode.preset.empty()) j["video_preset"] = spec.video_encode.preset;
   return j;
 }
 
@@ -1073,6 +1110,7 @@ void preflight_validate_options(std::span<const std::string> opts, const engine:
       engine::validate_control(parsed, *eff_spec, true);
       engine::validate_dials(parsed, *eff_spec);
       engine::validate_prompt_refs(parsed, *eff_spec);
+      engine::validate_spectral_trace(parsed, *eff_spec);
     }
     if (target && target->validate) { target->validate(parsed); return; }
     std::exception_ptr first_err;
@@ -1161,6 +1199,22 @@ std::vector<std::string> build_effective_options(const ServeOptionPolicy& policy
     if (parse::split_pair(o, true).key != "checkpoint") eff.push_back(o);
   if (!resolved_ckpt.empty() && has_job_ckpt && !suppress_startup_ckpt) eff.push_back("checkpoint=" + resolved_ckpt);
   return eff;
+}
+
+std::vector<std::string> build_shot_options(std::span<const std::string> base_opts,
+                                            std::span<const std::string> shot_opts,
+                                            std::string_view ff_key, std::string_view ff_val,
+                                            std::string_view lf_key, std::string_view lf_val,
+                                            std::string_view prompt_refs_val) {
+  std::vector<std::string> out;
+  out.reserve(1 + base_opts.size() + shot_opts.size() + 3);
+  out.emplace_back("reset=on");
+  out.insert(out.end(), base_opts.begin(), base_opts.end());
+  out.insert(out.end(), shot_opts.begin(), shot_opts.end());
+  if (!ff_key.empty()) out.push_back(std::string(ff_key) + "=" + std::string(ff_val));
+  if (!lf_key.empty()) out.push_back(std::string(lf_key) + "=" + std::string(lf_val));
+  out.push_back("prompt-refs=" + std::string(prompt_refs_val));
+  return out;
 }
 
 std::string checkpoint_format_label(std::string_view name) {
@@ -1263,7 +1317,8 @@ nlohmann::json scan_diffusion_models(std::span<const parse::ModelRoot> roots, st
                       {"video", e.spec.supports_video},
                       {"audio", e.spec.supports_audio},
                       {"controlnet", e.spec.supports_controlnet},
-                      {"dials", e.spec.supports_dials}}},
+                      {"dials", e.spec.supports_dials},
+                      {"spectral", e.spec.supports_spectral_trace}}},
                     {"default_fps", e.spec.default_fps}});
   }
   return {{"object", "list"}, {"data", std::move(data)}};

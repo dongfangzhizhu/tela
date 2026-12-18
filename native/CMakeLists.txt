@@ -5,6 +5,12 @@ if(UNIX AND NOT DEFINED CMAKE_CXX_COMPILER AND NOT DEFINED ENV{CXX})
   if(TELA_CXX)
     set(CMAKE_CXX_COMPILER ${TELA_CXX})
     set(CMAKE_CUDA_HOST_COMPILER ${TELA_CXX})
+    if(NOT DEFINED CMAKE_C_COMPILER AND NOT DEFINED ENV{CC})
+      string(REGEX REPLACE "(^|/)g\\+\\+(-[0-9]+)?$" "\\1gcc\\2" _tela_c_guess "${TELA_CXX}")
+      if(NOT _tela_c_guess STREQUAL "${TELA_CXX}" AND EXISTS "${_tela_c_guess}")
+        set(CMAKE_C_COMPILER "${_tela_c_guess}")
+      endif()
+    endif()
   endif()
 endif()
 if(UNIX AND NOT DEFINED CMAKE_CUDA_COMPILER AND NOT DEFINED ENV{CUDACXX} AND EXISTS /usr/local/cuda/bin/nvcc)
@@ -15,11 +21,32 @@ if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
   set(CMAKE_CUDA_ARCHITECTURES 86 89 120)
 endif()
 
-project(tela LANGUAGES CXX CUDA)
+project(tela LANGUAGES C CXX CUDA)
 
 option(TELA_TESTS "Build the tests" ON)
 option(TELA_ROOFLINE_BENCH "Build GPU roofline benchmark CLI" ON)
 option(TELA_WARNINGS_AS_ERRORS "Treat compiler warnings as errors on tela targets" OFF)
+set(TELA_SANITIZER "" CACHE STRING "Optional host sanitizer mode: empty, asan, or tsan")
+set_property(CACHE TELA_SANITIZER PROPERTY STRINGS "" asan tsan)
+
+if(TELA_SANITIZER AND NOT MSVC)
+  # Applied after project() so CUDA compiler ABI detection (CUDAHOSTCXX) never inherits host sanitizer runtimes.
+  if(TELA_SANITIZER STREQUAL "asan")
+    add_compile_options(
+      "$<$<COMPILE_LANGUAGE:C>:-fsanitize=address,undefined;-fno-omit-frame-pointer;-fno-sanitize-recover=all;-fsanitize=float-divide-by-zero>"
+      "$<$<COMPILE_LANGUAGE:CXX>:-fsanitize=address,undefined;-fno-omit-frame-pointer;-D_GLIBCXX_ASSERTIONS;-fno-sanitize-recover=all;-fsanitize=float-divide-by-zero>"
+    )
+    add_link_options("$<$<LINK_LANGUAGE:C,CXX>:-fsanitize=address,undefined>")
+  elseif(TELA_SANITIZER STREQUAL "tsan")
+    add_compile_options(
+      "$<$<COMPILE_LANGUAGE:C>:-fsanitize=thread;-fno-omit-frame-pointer>"
+      "$<$<COMPILE_LANGUAGE:CXX>:-fsanitize=thread;-fno-omit-frame-pointer;-D_GLIBCXX_ASSERTIONS>"
+    )
+    add_link_options("$<$<LINK_LANGUAGE:C,CXX>:-fsanitize=thread>")
+  else()
+    message(FATAL_ERROR "Unsupported TELA_SANITIZER='${TELA_SANITIZER}' (expected '', 'asan', or 'tsan')")
+  endif()
+endif()
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -90,23 +117,51 @@ function(tela_apply_warnings target)
     return()
   endif()
   if(MSVC)
-    set(_msvc_flags /W4 /utf-8 /Zc:preprocessor /Zc:__cplusplus /bigobj /wd4100 /wd4244 /wd4267 /wd4324)
+    set(_msvc_flags /W4 /utf-8 /Zc:preprocessor /Zc:__cplusplus /bigobj /wd4100 /wd4244 /wd4267 /wd4324 /wd4456 /wd4457 /wd4458 /wd4459 /we4715)
     if(TELA_WARNINGS_AS_ERRORS)
       list(APPEND _msvc_flags /WX)
     endif()
     target_compile_options(${target} PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:${_msvc_flags}>")
-    target_compile_options(${target} PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/utf-8,/Zc:preprocessor,/Zc:__cplusplus,/bigobj,/permissive>")
+    if(target STREQUAL "tela_kernels" OR target STREQUAL "tela_kernels_120a")
+      # Both targets compile third-party CUTLASS 3.x / CuTe headers, which fail MSVC /permissive- on CUDA 13.4.
+      target_compile_options(${target} PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/utf-8,/Zc:preprocessor,/Zc:__cplusplus,/bigobj,/permissive>")
+    else()
+      target_compile_options(${target} PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/utf-8,/Zc:preprocessor,/Zc:__cplusplus,/bigobj>")
+    endif()
   else()
-    set(_cxx_flags -Wall -Wextra -Wno-missing-field-initializers)
+    set(_has_sanitizer OFF)
+    if(TELA_SANITIZER OR CMAKE_CXX_FLAGS MATCHES "-fsanitize=" OR CMAKE_CXX_FLAGS_RELWITHDEBINFO MATCHES "-fsanitize=")
+      set(_has_sanitizer ON)
+    endif()
+    set(_cxx_flags -Wall -Wextra -Wno-missing-field-initializers -Werror=switch -Werror=return-type -Wformat -Wformat-security -Woverloaded-virtual)
     if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
       list(APPEND _cxx_flags -Wno-dangling-reference)
+      if(_has_sanitizer)
+        # GCC sanitizer instrumentation triggers false-positive -Wmaybe-uninitialized inside libstdc++ <regex>.
+        list(APPEND _cxx_flags -Wno-maybe-uninitialized)
+      endif()
     endif()
     if(TELA_WARNINGS_AS_ERRORS)
       list(APPEND _cxx_flags -Werror)
     endif()
     target_compile_options(${target} PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:${_cxx_flags}>")
+    if(NOT _has_sanitizer)
+      if(target MATCHES "^test_")
+        set(_frame_limit 65536)
+      else()
+        set(_frame_limit 32768)
+      endif()
+      target_compile_options(${target} PRIVATE
+        "$<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<CONFIG:Debug>>>:-Wframe-larger-than=${_frame_limit}>"
+      )
+    endif()
+    target_compile_options(${target} PRIVATE
+      "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Werror=return-type,-Werror=switch>"
+    )
   endif()
   target_compile_options(${target} PRIVATE
+    "$<$<COMPILE_LANGUAGE:CUDA>:--Werror=cross-execution-space-call>"
+    "$<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CONFIG:RelWithDebInfo>>:-lineinfo>"
     "$<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CONFIG:Release>>:--ptxas-options=--warn-on-local-memory-usage>"
   )
 endfunction()
@@ -218,9 +273,13 @@ add_library(tela_common STATIC
   src/models/common/dial.cpp
   src/models/common/graph.cpp
   src/models/common/horizon_basis.cu
+  src/models/common/liteca.cpp
+  src/models/common/liteca.cu
   src/models/common/plato_key.cpp
   src/models/common/sampler.cu
   src/models/common/guidance.cu
+  src/models/common/spectral.cpp
+  src/models/common/spectral_kernels.cu
   src/models/common/quantize.cpp
   src/models/common/hessian.cu
   src/models/common/tokenizer.cpp
@@ -255,13 +314,16 @@ add_library(tela_h3_dit STATIC
   src/models/h3/dit.cpp
   src/models/h3/dit_branch.cpp
   src/models/h3/dit_graph.cpp
+  src/models/h3/dit_liteca.cpp
   src/models/h3/dit_quantize.cpp
   src/models/h3/dit_weights.cpp
   src/models/h3/dit_sampler.cpp
+  src/models/h3/dit_spectral.cpp
   src/models/h3/dit_windowed.cpp
   src/models/h3/dwd_head.cpp
   src/models/h3/refmod.cpp
   src/models/h3/kernels/dit_embed.cu
+  src/models/h3/kernels/liteca_gate.cu
   src/models/h3/kernels/dwd_kernels.cu
 )
 target_link_libraries(tela_h3_dit PUBLIC tela_common)
@@ -272,11 +334,13 @@ add_library(tela_h3_video_vae STATIC
   src/models/h3/video_vae.cpp
   src/models/h3/video_vae_encode.cpp
   src/models/h3/image_vae.cpp
+  src/models/h3/tae.cpp
   src/models/h3/kernels/video_vae_attn.cu
   src/models/h3/kernels/video_vae_patch.cu
   src/models/h3/kernels/video_vae_quant.cu
   src/models/h3/kernels/video_vae_w4a4.cu
   src/models/h3/kernels/image_vae_kernels.cu
+  src/models/h3/kernels/tae.cu
 )
 target_link_libraries(tela_h3_video_vae PUBLIC tela_common)
 target_include_directories(tela_h3_video_vae SYSTEM PRIVATE third_party)
@@ -300,17 +364,17 @@ tela_apply_warnings(tela_h3_latent_upscaler)
 
 add_library(tela_qwen3vl STATIC
   src/models/qwen3vl/qwen3vl.cpp
-  src/models/qwen3vl/qwen3vl_weights.cpp
-  src/models/qwen3vl/qwen3vl_tokens.cpp
-  src/models/qwen3vl/kernels/qwen3vl_kernels.cu
+  src/models/qwen3vl/weights.cpp
+  src/models/qwen3vl/tokens.cpp
+  src/models/qwen3vl/kernels/ops.cu
 )
 target_link_libraries(tela_qwen3vl PUBLIC tela_common)
 target_include_directories(tela_qwen3vl SYSTEM PRIVATE third_party)
 tela_apply_warnings(tela_qwen3vl)
 
 add_library(tela_wan_vae STATIC
-  src/models/wan_vae/wan_vae_weights.cpp
-  src/models/wan_vae/wan_vae_encode.cpp
+  src/models/wan_vae/weights.cpp
+  src/models/wan_vae/encode.cpp
   src/models/wan_vae/lightvae_decode.cpp
   src/models/wan_vae/kernels/ops.cu
 )
@@ -365,15 +429,37 @@ target_compile_definitions(tela_ideogram4 PRIVATE TELA_STATIC TELA_ASSETS_DIR="$
 tela_apply_warnings(tela_ideogram4)
 
 set(TELA_CODEC_GAZER_ROOT "" CACHE PATH "Prefix of patched FFmpeg 5.1 (codec_gazer) libs")
-set(_tela_cg_ext "")
+set(_tela_cg_libs "")
+set(_tela_cg_dlls "")
 foreach(_cg_cand "${TELA_CODEC_GAZER_ROOT}" "$ENV{TELA_CODEC_GAZER_ROOT}" "$ENV{H3_CODEC_GAZER_ROOT}" "$ENV{H3_DATA}/tools/codec_gazer")
-  if(_cg_cand AND EXISTS "${_cg_cand}/lib/libavformat${CMAKE_SHARED_LIBRARY_SUFFIX}" AND EXISTS "${_cg_cand}/lib/libavcodec${CMAKE_SHARED_LIBRARY_SUFFIX}" AND EXISTS "${_cg_cand}/lib/libavutil${CMAKE_SHARED_LIBRARY_SUFFIX}")
+  if(WIN32 AND _cg_cand AND EXISTS "${_cg_cand}/lib/avformat.lib" AND EXISTS "${_cg_cand}/lib/avcodec.lib" AND EXISTS "${_cg_cand}/lib/avutil.lib")
     set(_tela_cg_dir "${_cg_cand}")
-    set(_tela_cg_ext "${CMAKE_SHARED_LIBRARY_SUFFIX}")
+    set(_tela_cg_libs
+      "${_cg_cand}/lib/avformat.lib"
+      "${_cg_cand}/lib/avcodec.lib"
+      "${_cg_cand}/lib/avutil.lib"
+    )
+    file(GLOB _tela_cg_dlls
+      "${_cg_cand}/bin/avformat-*.dll"
+      "${_cg_cand}/bin/avcodec-*.dll"
+      "${_cg_cand}/bin/avutil-*.dll"
+    )
+    break()
+  elseif(_cg_cand AND EXISTS "${_cg_cand}/lib/libavformat${CMAKE_SHARED_LIBRARY_SUFFIX}" AND EXISTS "${_cg_cand}/lib/libavcodec${CMAKE_SHARED_LIBRARY_SUFFIX}" AND EXISTS "${_cg_cand}/lib/libavutil${CMAKE_SHARED_LIBRARY_SUFFIX}")
+    set(_tela_cg_dir "${_cg_cand}")
+    set(_tela_cg_libs
+      "${_cg_cand}/lib/libavformat${CMAKE_SHARED_LIBRARY_SUFFIX}"
+      "${_cg_cand}/lib/libavcodec${CMAKE_SHARED_LIBRARY_SUFFIX}"
+      "${_cg_cand}/lib/libavutil${CMAKE_SHARED_LIBRARY_SUFFIX}"
+    )
     break()
   elseif(_cg_cand AND EXISTS "${_cg_cand}/lib/libavformat.a" AND EXISTS "${_cg_cand}/lib/libavcodec.a" AND EXISTS "${_cg_cand}/lib/libavutil.a")
     set(_tela_cg_dir "${_cg_cand}")
-    set(_tela_cg_ext ".a")
+    set(_tela_cg_libs
+      "${_cg_cand}/lib/libavformat.a"
+      "${_cg_cand}/lib/libavcodec.a"
+      "${_cg_cand}/lib/libavutil.a"
+    )
     break()
   endif()
 endforeach()
@@ -399,36 +485,18 @@ target_compile_definitions(tela_h3_pipeline PRIVATE TELA_STATIC TELA_ASSETS_DIR=
 if(_tela_cg_dir)
   target_include_directories(tela_h3_pipeline SYSTEM PRIVATE "${_tela_cg_dir}/include")
   target_compile_definitions(tela_h3_pipeline PRIVATE TELA_HAVE_CODEC_GAZER=1)
-  target_link_libraries(tela_h3_pipeline PUBLIC
-    "${_tela_cg_dir}/lib/libavformat${_tela_cg_ext}"
-    "${_tela_cg_dir}/lib/libavcodec${_tela_cg_ext}"
-    "${_tela_cg_dir}/lib/libavutil${_tela_cg_ext}"
-  )
+  target_link_libraries(tela_h3_pipeline PUBLIC ${_tela_cg_libs})
   if(UNIX)
     target_link_libraries(tela_h3_pipeline PUBLIC m pthread)
   elseif(WIN32)
     # libavutil's av_get_random_seed() calls the Windows BCrypt API.
     target_link_libraries(tela_h3_pipeline PUBLIC bcrypt)
+    if(_tela_cg_dlls)
+      file(COPY ${_tela_cg_dlls} DESTINATION "${CMAKE_CURRENT_BINARY_DIR}")
+    endif()
   endif()
 endif()
 tela_apply_warnings(tela_h3_pipeline)
-
-add_library(tela_realita STATIC
-  src/models/realita/streaming_plan.cpp
-  src/models/realita/scheduler.cpp
-  src/models/realita/kv_cache.cpp
-  src/models/realita/streaming_vae.cpp
-  src/models/realita/dit_streaming.cpp
-  src/models/realita/dit_quantize.cpp
-  src/models/realita/options.cpp
-  src/models/realita/reference_image.cpp
-  src/models/realita/pipeline.cpp
-  src/models/realita/kernels/rope_kv.cu
-)
-target_link_libraries(tela_realita PUBLIC tela_h3_dit tela_h3_video_vae tela_h3_audio_vae tela_qwen3vl tela_engine_util)
-target_include_directories(tela_realita SYSTEM PRIVATE third_party)
-target_compile_definitions(tela_realita PRIVATE TELA_STATIC TELA_ASSETS_DIR="${PROJECT_SOURCE_DIR}/assets")
-tela_apply_warnings(tela_realita)
 
 add_library(tela_engine_core_obj OBJECT
   src/engine/engine.cpp
@@ -443,7 +511,7 @@ target_compile_definitions(tela_engine_core PUBLIC TELA_STATIC)
 tela_apply_warnings(tela_engine_core)
 
 add_library(tela_engine_deps INTERFACE)
-target_link_libraries(tela_engine_deps INTERFACE tela_h3_pipeline tela_realita tela_seedvr2 tela_relayvsr tela_ideogram4 tela_engine_util)
+target_link_libraries(tela_engine_deps INTERFACE tela_h3_pipeline tela_seedvr2 tela_relayvsr tela_ideogram4 tela_engine_util)
 
 add_library(tela_engine STATIC $<TARGET_OBJECTS:tela_engine_core_obj> src/engine/registry.cpp src/engine/c_api.cpp)
 target_link_libraries(tela_engine PUBLIC tela_engine_deps)
@@ -474,8 +542,9 @@ add_library(tela_w4a4 SHARED
 target_compile_definitions(tela_w4a4 PRIVATE TELA_W4A4_BUILDING_SHARED)
 target_include_directories(tela_w4a4
   PUBLIC $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>
-  PRIVATE src ${CUDAToolkit_INCLUDE_DIRS}
+  PRIVATE src
 )
+target_include_directories(tela_w4a4 SYSTEM PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
 target_link_libraries(tela_w4a4 PRIVATE CUDA::cublasLt)
 if(WIN32)
   target_link_libraries(tela_w4a4 PRIVATE shell32)
@@ -602,11 +671,22 @@ if(TELA_TESTS)
     target_link_libraries(test_${name} PRIVATE tela_test_support ${ARGN})
     tela_apply_warnings(test_${name})
     if(label STREQUAL "l0" AND NOT MSVC)
-      target_compile_options(test_${name} PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:-fno-fast-math;-ffp-contract=off>")
+      target_compile_options(test_${name} PRIVATE
+        "$<$<COMPILE_LANGUAGE:CXX>:-fno-fast-math;-ffp-contract=off>"
+        "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-fno-fast-math,-ffp-contract=off>"
+      )
     endif()
     add_test(NAME ${name} COMMAND test_${name})
     set_tests_properties(${name} PROPERTIES LABELS "${label}" SKIP_RETURN_CODE 77)
-    if(label STREQUAL "l0" OR label STREQUAL "l1")
+    if(label STREQUAL "cpu")
+      if(TELA_SANITIZER OR CMAKE_CXX_FLAGS MATCHES "-fsanitize=")
+        set_tests_properties(${name} PROPERTIES TIMEOUT 180)
+      else()
+        set_tests_properties(${name} PROPERTIES TIMEOUT 60)
+      endif()
+    elseif(label STREQUAL "l0")
+      set_tests_properties(${name} PROPERTIES RESOURCE_LOCK gpu TIMEOUT 120)
+    elseif(label STREQUAL "l1")
       set_tests_properties(${name} PROPERTIES RESOURCE_LOCK gpu)
     endif()
   endfunction()
@@ -623,7 +703,7 @@ if(TELA_TESTS)
   tela_add_test(cpu core_oom_report tests/cpu/core_oom_report.cpp tela_core)
   tela_add_test(cpu core_os tests/cpu/core_os.cpp tela_core)
   add_test(NAME os_cgroup_mem_info COMMAND test_core_os --cgroup-only)
-  set_tests_properties(os_cgroup_mem_info PROPERTIES SKIP_RETURN_CODE 77)
+  set_tests_properties(os_cgroup_mem_info PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
   tela_add_test(cpu core_perf tests/cpu/core_perf.cpp tela_core)
   tela_add_test(cpu core_safetensors tests/cpu/core_safetensors.cpp tela_core)
   tela_add_test(cpu engine_banner tests/cpu/engine_banner.cpp tela_engine_util)
@@ -653,7 +733,12 @@ if(TELA_TESTS)
   tela_add_test(cpu kernels_linear_int4_hsvd tests/cpu/kernels_linear_int4_hsvd.cpp tela_kernels)
   tela_add_test(cpu kernels_nvfp4_format tests/cpu/kernels_nvfp4_format.cpp tela_kernels tela_engine)
   tela_add_test(cpu kernels_w4a4_c tests/cpu/kernels_w4a4_c.cpp tela_kernels tela_w4a4)
+  tela_add_test(cpu spectral_trace tests/cpu/spectral_trace.cpp tela_h3_dit tela_engine)
   tela_add_test(cpu layout_regroup tests/cpu/layout_regroup.cpp tela_h3_dit)
+  tela_add_test(cpu liteca_basis tests/cpu/liteca_basis.cpp tela_common)
+  tela_add_test(cpu liteca_solver tests/cpu/liteca_solver.cpp tela_common)
+  tela_add_test(cpu liteca_forecast tests/cpu/liteca_forecast.cpp tela_common)
+  tela_add_test(cpu liteca_compat_guards tests/cpu/liteca_compat_guards.cpp tela_h3_dit tela_engine)
   tela_add_test(cpu lora_universal tests/cpu/lora_universal.cpp tela_lora tela_h3_dit)
   tela_add_test(cpu model_anyflow2 tests/cpu/model_anyflow2.cpp tela_h3_dit tela_engine)
   tela_add_test(cpu model_blob_store tests/cpu/model_blob_store.cpp tela_common tela_h3_pipeline)
@@ -666,6 +751,9 @@ if(TELA_TESTS)
   tela_add_test(cpu model_refmod tests/cpu/model_refmod.cpp tela_h3_dit tela_engine)
   tela_add_test(cpu model_w4a4_checkpoint tests/cpu/model_w4a4_checkpoint.cpp tela_h3_dit)
   tela_add_test(cpu h3_unpruned_adaln tests/cpu/h3_unpruned_adaln.cpp tela_h3_dit)
+  if(TELA_SANITIZER OR CMAKE_CXX_FLAGS MATCHES "-fsanitize=")
+    set_tests_properties(h3_unpruned_adaln PROPERTIES TIMEOUT 1200)
+  endif()
   tela_add_test(cpu plan_make tests/cpu/plan_make.cpp tela_plan tela_engine)
   tela_add_test(cpu plato_key tests/cpu/plato_key.cpp tela_common tela_qwen3vl tela_engine)
   tela_add_test(cpu text_encoder_nvfp4 tests/cpu/text_encoder_nvfp4.cpp tela_qwen3vl tela_engine)
@@ -674,6 +762,7 @@ if(TELA_TESTS)
   tela_add_test(cpu text_encoder_w4a8 tests/cpu/text_encoder_w4a8.cpp tela_qwen3vl tela_engine)
   tela_add_test(cpu vae_fit tests/cpu/vae_fit.cpp tela_h3_video_vae)
   tela_add_test(cpu vae_image tests/cpu/vae_image.cpp tela_h3_video_vae tela_cli_support)
+  tela_add_test(cpu h3_preview_tae tests/cpu/h3_preview_tae.cpp tela_h3_video_vae tela_h3_pipeline tela_engine tela_cli_support)
   tela_add_test(cpu vram_pick tests/cpu/vram_pick.cpp tela_vram)
   tela_add_test(cpu spill_file_lifecycle_and_stale_sweep tests/cpu/spill_file.cpp tela_core)
   tela_add_test(cpu safetensors_prefix_filter tests/cpu/safetensors_prefix_filter.cpp tela_core)
@@ -690,10 +779,73 @@ if(TELA_TESTS)
   tela_add_test(cpu health_residency tests/cpu/health_residency.cpp tela_cli_support)
   tela_add_test(cpu latent_upscaler_cpu tests/cpu/latent_upscaler_cpu.cpp tela_cli_support)
   tela_add_test(cpu ideogram4_cpu tests/cpu/ideogram4_cpu.cpp tela_ideogram4)
-  tela_add_test(cpu realita_streaming_plan tests/cpu/realita_streaming_plan.cpp tela_realita)
-  tela_add_test(cpu realita_streaming_vae tests/cpu/realita_streaming_vae.cpp tela_realita)
-  tela_add_test(cpu realita_options_and_probe tests/cpu/realita_options_and_probe.cpp tela_realita tela_engine)
-  tela_add_test(cpu realita_reference_image tests/cpu/realita_reference_image.cpp tela_realita)
+  tela_add_test(cpu stack_headroom tests/cpu/stack_headroom.cpp tela_cli_support)
+  tela_add_test(cpu fuzz_corpus_replay tests/fuzz/fuzz_corpus_replay.cpp tela_cli_support tela_h3_audio_vae)
+  target_compile_definitions(test_fuzz_corpus_replay PRIVATE TELA_FUZZ_CORPUS_DIR="${PROJECT_SOURCE_DIR}/tests/fuzz/corpus")
+  tela_add_test(cpu c_abi_concurrency tests/cpu/c_abi_concurrency.cpp tela tela_w4a4)
+  if(UNIX AND NOT APPLE)
+    set_target_properties(test_c_abi_concurrency PROPERTIES BUILD_RPATH "$ORIGIN")
+  elseif(WIN32)
+    set_tests_properties(c_abi_concurrency PROPERTIES
+      ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:tela>;PATH=path_list_prepend:$<TARGET_FILE_DIR:tela_w4a4>"
+    )
+  endif()
+
+  add_executable(test_c_abi_smoke tests/cpu/c_abi_smoke.c)
+  target_link_libraries(test_c_abi_smoke PRIVATE tela tela_w4a4)
+  set_target_properties(test_c_abi_smoke PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
+  if(TELA_SANITIZER STREQUAL "asan" AND NOT MSVC)
+    # c_abi_smoke.c still compiles as strict C11, while linking with the C++ driver provides UBSan vptr runtime for libtela.so.
+    set_target_properties(test_c_abi_smoke PROPERTIES LINKER_LANGUAGE CXX)
+  endif()
+  if(MSVC)
+    target_compile_options(test_c_abi_smoke PRIVATE /TC /W4 /WX)
+  else()
+    target_compile_options(test_c_abi_smoke PRIVATE -Wall -Wextra -Werror -pedantic)
+  endif()
+  if(UNIX AND NOT APPLE)
+    set_target_properties(test_c_abi_smoke PROPERTIES BUILD_RPATH "$ORIGIN")
+  endif()
+  add_test(NAME c_abi_smoke COMMAND test_c_abi_smoke)
+  set_tests_properties(c_abi_smoke PROPERTIES LABELS "cpu" SKIP_RETURN_CODE 77 TIMEOUT 60)
+  if(WIN32)
+    set_tests_properties(c_abi_smoke PROPERTIES
+      ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:tela>;PATH=path_list_prepend:$<TARGET_FILE_DIR:tela_w4a4>"
+    )
+  endif()
+
+  find_package(Python3 COMPONENTS Interpreter REQUIRED)
+  add_custom_target(test_abi_exports DEPENDS tela tela_w4a4)
+  add_test(NAME abi_exports
+    COMMAND ${Python3_EXECUTABLE} "${PROJECT_SOURCE_DIR}/../scripts/check_abi.py"
+            --lib "$<TARGET_FILE:tela>" --manifest "${PROJECT_SOURCE_DIR}/../scripts/abi_exports_tela.txt"
+            --lib "$<TARGET_FILE:tela_w4a4>" --manifest "${PROJECT_SOURCE_DIR}/../scripts/abi_exports_w4a4.txt"
+  )
+  set_tests_properties(abi_exports PROPERTIES LABELS "cpu" TIMEOUT 60)
+
+  set_tests_properties(
+    c_abi_concurrency
+    cli_combinations
+    concurrency
+    core_log
+    core_os
+    engine_interactions
+    engine_output_name
+    engine_preview
+    engine_serve
+    health_residency
+    lora_universal
+    model_blob_store
+    model_nvfp4_cache
+    regressions_v0518
+    serve_auth
+    stack_headroom
+    tokenizer_gemma
+    upscaler_cli_and_policy
+    h3_preview_tae
+    PROPERTIES LABELS "cpu;mt"
+  )
+>>>>>>> sync/upstream-3fe81c8
 
   tela_add_test(l0 basis_head tests/l0/basis_head.cu tela_h3_dit)
   tela_add_test(l0 seedvr2_ops tests/l0/seedvr2_ops.cpp tela_seedvr2)
@@ -721,10 +873,13 @@ if(TELA_TESTS)
   tela_add_test(l0 kernels_flash tests/l0/kernels_flash.cpp tela_kernels)
   tela_add_test(l0 kernels_fuzz tests/l0/kernels_fuzz.cpp tela_kernels)
   tela_add_test(l0 kernels_hessian_gptq tests/l0/kernels_hessian_gptq.cpp tela_kernels tela_h3_dit)
+  tela_add_test(l0 kernels_spectral tests/l0/kernels_spectral.cpp tela_common)
+  tela_add_test(l0 liteca_kernels tests/l0/liteca_kernels.cu tela_h3_dit)
   tela_add_test(l0 kernels_linear_bf16 tests/l0/kernels_linear_bf16.cu tela_kernels)
   tela_add_test(l0 kernels_linear_calibrate_int4 tests/l0/kernels_linear_calibrate_int4.cpp tela_kernels)
   tela_add_test(l0 kernels_linear_int4 tests/l0/kernels_linear_int4.cpp tela_kernels)
   tela_add_test(l0 kernels_linear_int8 tests/l0/kernels_linear_int8.cpp tela_kernels)
+  tela_add_test(l0 kernels_linear_matrix tests/l0/kernels_linear_matrix.cpp tela_kernels)
   tela_add_test(l0 kernels_linear_norm tests/l0/kernels_linear_norm.cpp tela_kernels)
   tela_add_test(l0 kernels_linear_nvfp4 tests/l0/kernels_linear_nvfp4.cpp tela_kernels tela_qwen3vl)
   tela_add_test(l0 kernels_linear_w4a8 tests/l0/kernels_linear_w4a8.cu tela_kernels)
@@ -736,7 +891,9 @@ if(TELA_TESTS)
   tela_add_test(l0 model_branch_heap tests/l0/model_branch_heap.cpp tela_h3_dit)
   tela_add_test(l0 model_cuda_graph tests/l0/model_cuda_graph.cpp tela_h3_dit)
   tela_add_test(l0 model_sampler tests/l0/model_sampler.cpp tela_h3_dit)
+  tela_add_test(l0 h3_tae_gpu tests/l0/h3_tae_gpu.cpp tela_h3_video_vae)
   tela_add_test(l0 preview_defer_sync tests/l0/preview_defer_sync.cpp tela_cli_support)
+  tela_add_test(l0 plan_cache_war tests/l0/plan_cache_war.cu tela_plan)
   tela_add_test(l0 model_weight_backing tests/l0/model_weight_backing.cpp tela_h3_dit)
   tela_add_test(l0 nn_primitives tests/l0/nn_primitives.cpp tela_nn)
   tela_add_test(l0 nvfp4_bf16_dequant tests/l0/nvfp4_bf16_dequant.cpp tela_qwen3vl)
@@ -752,8 +909,51 @@ if(TELA_TESTS)
   tela_add_test(l0 kernels_philox tests/l0/kernels_philox.cu tela_kernels)
   tela_add_test(l0 kernels_w4a8_moe tests/l0/kernels_w4a8_moe.cu tela_gpu)
   tela_add_test(l0 h3_latent_upscaler tests/l0/latent_upscaler_gpu.cu tela_h3_latent_upscaler)
-  tela_add_test(l0 realita_kernels tests/l0/realita_kernels.cpp tela_realita)
   tela_add_test(l0 guidance_kernels tests/l0/guidance_kernels.cpp tela_common)
+  tela_add_test(l0 wan_vae_ops tests/l0/wan_vae_ops.cpp tela_wan_vae)
+  tela_add_test(l0 audio_vae_conv1d tests/l0/audio_vae_conv1d.cpp tela_h3_audio_vae)
+  tela_add_test(l0 video_vae_patch_and_conv3d tests/l0/video_vae_patch_and_conv3d.cpp tela_h3_video_vae)
+  tela_add_test(l0 residency_and_graph_parity tests/l0/residency_and_graph_parity.cpp tela_seedvr2 tela_core)
+
+  add_executable(test_w4a4_c_gpu tests/l0/w4a4_c_gpu.cpp)
+  target_include_directories(test_w4a4_c_gpu PRIVATE ${PROJECT_SOURCE_DIR}/tests)
+  target_include_directories(test_w4a4_c_gpu SYSTEM PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
+  target_link_libraries(test_w4a4_c_gpu PRIVATE tela_w4a4 CUDA::cudart)
+  tela_apply_warnings(test_w4a4_c_gpu)
+  if(NOT MSVC)
+    target_compile_options(test_w4a4_c_gpu PRIVATE -fno-fast-math -ffp-contract=off)
+  endif()
+  if(UNIX AND NOT APPLE)
+    set_target_properties(test_w4a4_c_gpu PROPERTIES BUILD_RPATH "$ORIGIN")
+  endif()
+  add_test(NAME w4a4_c_gpu COMMAND test_w4a4_c_gpu)
+  set_tests_properties(w4a4_c_gpu PROPERTIES LABELS "l0" SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu TIMEOUT 120)
+  if(WIN32)
+    set_tests_properties(w4a4_c_gpu PROPERTIES
+      ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:tela_w4a4>"
+    )
+  endif()
+
+  set_tests_properties(
+    head_group_attn
+    kernels_attn_quad_overflow
+    kernels_attn_reblock_large
+    kernels_attn_window2d
+    kernels_flash
+    kernels_linear_bf16
+    kernels_linear_calibrate_int4
+    kernels_linear_int4
+    kernels_linear_int8
+    kernels_linear_matrix
+    kernels_linear_norm
+    kernels_linear_w4a8
+    kernels_norm
+    kernels_spectral
+    plan_cache_war
+    seedvr2_vae
+    vae_dec_attn
+    PROPERTIES LABELS "l0;sanitizer_fast"
+  )
 
   tela_add_test(l1 audio_vae_decode tests/l1/audio_vae_decode.cpp tela_h3_audio_vae)
   tela_add_test(l1 audio_vae_encode tests/l1/audio_vae_encode.cpp tela_h3_audio_vae)
@@ -791,5 +991,4 @@ if(TELA_TESTS)
   tela_add_test(l1 vae_blend_per_batch tests/l1/vae_blend_per_batch.cu tela_h3_video_vae)
   tela_add_test(l1 wan_vae_parity tests/l1/wan_vae_parity.cpp tela_wan_vae)
   tela_add_test(l1 h3_latent_upscaler_parity tests/l1/latent_upscaler_parity.cpp tela_h3_latent_upscaler)
-  tela_add_test(l1 realita_dit_smoke tests/l1/realita_dit_smoke.cpp tela_realita tela_engine)
 endif()

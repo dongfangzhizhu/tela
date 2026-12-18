@@ -5,7 +5,6 @@
 #include "models/h3/refmod.h"
 #include "models/ideogram4/pipeline.h"
 #include "models/qwen3vl/qwen3vl.h"
-#include "models/realita/pipeline.h"
 #include "models/relayvsr/pipeline.h"
 #include "models/seedvr2/pipeline.h"
 
@@ -30,7 +29,6 @@ namespace detail {
 std::span<const Family> builtin_families() {
   static const Family k_families[] = {
       models::h3::family(),
-      models::realita::family(),
       models::seedvr2::family(),
       models::relayvsr::family(),
       models::ideogram4::family(),

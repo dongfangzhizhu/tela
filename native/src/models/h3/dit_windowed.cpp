@@ -441,7 +441,8 @@ void build_window_modulations(const Buffers& b, const Request& base, std::span<c
     for (int idx = 0; idx < ctx.eval_count; ++idx) {
       const EvalPoint& ev = ctx.evals[std::size_t(idx)];
       const Request& req = (ev.step < ctx.seq_steps || ctx.seq_steps == 0) ? ctx.win_reqs[wi] : unpinned;
-      const Modulation mod = assign_modulation(req, ev.sigma, diff_threshold_for_step(req, ev.step));
+      const Modulation mod =
+          assign_modulation(req, ev.sigma, diff_threshold_for_step(req.sigmas, ev.step, req.diff_diffusion));
       if (int(mod.timesteps.size()) > b.timesteps || int(mod.ranges.size()) > b.range_count ||
           (mod.use_row_mod && !b.row_mod) || (b.row_mod && int(mod.row_mod.size()) > b.row_mod_stride) ||
           (!mod.video_head_t.empty() && (!b.video_head_t || int(mod.video_head_t.size()) > b.video_head_stride)) ||
@@ -935,7 +936,7 @@ void normalize_windowed_output(const Request& base, const WindowContext& ctx, in
     }
   }
   if (ctx.has_video_mask && base.clean_video.size() >= ctx.total_v_floats) {
-    const float diff_t = diff_threshold_for_step(base, step, true);
+    const float diff_t = diff_threshold_for_step(base.sigmas, step, base.diff_diffusion, true);
     for (std::size_t i = 0; i < ctx.total_v_floats; ++i) {
       float m = base.mask_video[i];
       if (diff_t >= 0.f) m = (m > 1e-6f && m > diff_t) ? 1.f : 0.f;
@@ -964,12 +965,12 @@ void apply_host_step(const Request& base, const WindowContext& ctx, int step, St
        (ctx.total_a_floats > 0 && (std::size_t(step) >= base.step_noise_audio.size() || base.step_noise_audio[step].size() < ctx.total_a_floats))))
     throw std::runtime_error("sampler: missing step_noise for windowed step " + std::to_string(step));
   auto apply_linear = [&](std::vector<float>& x, const std::vector<float>& d0, const std::vector<float>* d1,
-                          const std::vector<float>* eps, std::size_t count) {
+                          const std::vector<float>* step_eps, std::size_t count) {
     for (std::size_t i = 0; i < count; ++i) {
       float acc = c.c_x != 0.f ? c.c_x * x[i] : 0.f;
       acc += c.w0 * d0[i];
       if (c.w1 != 0.f && d1 != nullptr) acc += c.w1 * (*d1)[i];
-      if (eps != nullptr) acc += c.c_eps * (*eps)[i];
+      if (step_eps != nullptr) acc += c.c_eps * (*step_eps)[i];
       x[i] = acc;
     }
   };
@@ -1078,6 +1079,8 @@ void run_joint_phase(Model& model, const Request& base, std::span<const ContextW
       if (qkv_bank.enabled) {
         model.buffers.qkv_stats_valid = qkv_bank.valid[wi];
         if (eidx > 0) copy_qkv_stats_branch0_h2d(b, qkv_bank, wi, stream);
+      } else if (windows.size() > 1) {
+        model.buffers.qkv_stats_valid.fill(false);
       }
       if (!restore_reblock.per_win.empty()) model.plan.reblock_cache = std::move(restore_reblock.per_win[wi]);
       if (!ctx.phase2_shared_tables) activate_window(model, windows, ctx, wi, stream, false);
@@ -1193,7 +1196,8 @@ Request make_window_request(const Request& base, std::span<const ContextWindow> 
       const Request cand = build_window_request(base, w, with_pins, false);
       for (const EvalPoint& ev : evals) {
         if (ev.step < s_beg || ev.step >= s_end) continue;
-        const Modulation m = assign_modulation(cand, ev.sigma, diff_threshold_for_step(cand, ev.step));
+        const Modulation m =
+            assign_modulation(cand, ev.sigma, diff_threshold_for_step(cand.sigmas, ev.step, cand.diff_diffusion));
         out.min_timesteps = std::max(out.min_timesteps, int(m.timesteps.size()));
         out.min_ranges = std::max(out.min_ranges, int(m.ranges.size()));
         out.force_row_mod = out.force_row_mod || m.use_row_mod;

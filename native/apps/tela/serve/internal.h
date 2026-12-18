@@ -59,7 +59,17 @@ struct ImageArtifact {
 
 enum class VideoJobStatus : std::uint8_t { queued, in_progress, completed, failed };
 enum class DeleteResult : std::uint8_t { ok, not_found, conflict };
-struct ArtifactLookup { enum class Status : std::uint8_t { ok, not_found, not_ready } status = Status::not_found; std::shared_ptr<ArtifactFile> file; };
+struct ArtifactLookup {
+  enum class Status : std::uint8_t { ok, not_found, not_ready, failed } status = Status::not_found;
+  std::shared_ptr<ArtifactFile> file;
+};
+struct RemixSource {
+  ArtifactLookup::Status status = ArtifactLookup::Status::not_found;
+  std::shared_ptr<ArtifactFile> file;
+  std::string model, size;
+  int width = 0, height = 0, frames = 0;
+  std::optional<double> seconds;
+};
 
 inline constexpr std::string_view k_client_id_header = "X-Tela-Client";
 inline constexpr std::string_view k_client_id_query = "client";
@@ -77,6 +87,7 @@ std::vector<std::string> discover_codec_loras(std::span<const parse::ModelRoot> 
 struct VideoRecord {
   std::string id, model, size_label;
   std::string owner;
+  double fps = double(k_default_video_fps);
   VideoJobStatus status = VideoJobStatus::queued;
   int progress = 0;
   std::uint64_t version = 0;
@@ -112,6 +123,7 @@ struct ServerCore {
   std::thread listen_thread;
 
   std::atomic<bool> ready{true}, draining{false};
+  std::atomic<int> active_image_renders{0};
   std::atomic<std::uint64_t> seq{0}, renders{0}, requests_total{0};
 
   std::mutex jobs_mu;
@@ -148,6 +160,7 @@ struct ServerCore {
   std::vector<nlohmann::json> list_videos(bool asc, std::string_view client);
   std::optional<nlohmann::json> get_video_json(const std::string& id, std::string_view client);
   ArtifactLookup get_video_artifact(const std::string& id, std::string_view client);
+  RemixSource get_video_remix_source(const std::string& id, std::string_view client);
   DeleteResult delete_video(const std::string& id, std::string_view client);
   void handle_video_events(httplib::Response& res, std::string_view id, std::string_view client);
   bool handle_page(const httplib::Request& req, httplib::Response& res);

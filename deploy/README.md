@@ -176,61 +176,7 @@ codec 需要 **启动时挂载 ref LoRA**，`start.bat` 已默认加上
 
 ---
 
-## 7. SenseNova-Realita 数字人
-
-`tela` 内置 `realita` 模型族（Ref2VA / RefA2V / RefA2VA），权重独立存放在同级目录
-`..\SenseNova-Realita-V1.0\`（可用 `TELA_REALITA_DIR` 覆盖）：
-
-```
-SenseNova-Realita-V1.0\
-  realita-v1.0-w4a8.safetensors        主 DiT（W4A8，10.7 GB）
-  qwen3vl_realita_w4a8.safetensors     Qwen3-VL 32B 文本编码器（W4A8，18.3 GB）
-  audio_vae\                           音频 VAE（FP32，默认从权重目录自动发现）
-  tokenizer\                           分词器
-```
-
-视频 VAE 复用 `models\vae\minimax_h3_video_vae_int8_convrot.safetensors`（INT8，2.81 GB）。
-`start.bat` 已内置数字人分支：
-
-```bat
-set TELA_REALITA=1 && start.bat        :: 数字人模式（等价于传 realita checkpoint）
-start.bat                              :: 默认 H3 模式，不受影响
-```
-
-数字人模式实际追加的参数：
-
-```bat
---vae "%TELA_REALITA_VAE%" ^
---text-encoder "%TELA_REALITA_TEXT_ENCODER%" ^
---realita-task=%TELA_REALITA_TASK% ^
---realita-steps=%TELA_REALITA_STEPS%
-```
-
-可覆盖的环境变量：`TELA_REALITA_DIR`、`TELA_REALITA_CHECKPOINT`、`TELA_REALITA_VAE`、
-`TELA_REALITA_TEXT_ENCODER`、`TELA_REALITA_TASK`（`ref2va` / `refa2v` / `refa2va`，默认 `ref2va`）、
-`TELA_REALITA_STEPS`（默认 `4`）。数字人模式不会挂载 H3 的 codec ref LoRA。
-
-HTTP 调用（multipart）：
-
-```bat
-curl -X POST http://127.0.0.1:8080/v1/videos ^
-  -F "input_reference=@ref.png" -F "prompt=a young man smiling and talking" ^
-  -F "realita-task=refa2v" -F "realita-steps=4" ^
-  -F "audio=@drive.wav" -F "size=960x544" -F "seed=42"
-```
-
-`realita-segments` 为分段 JSON 数组（每段 `{"prompt":"...","num_chunks":N}`，首段从 chunk 0 开始），
-`audio` 为驱动/参考音频（RefA2V / RefA2VA 必填，Ref2VA 不需要音频）：
-
-- **Ref2VA**：参考图 + 提示词/分段提示词，同时生成视频和声音；台词可写在分段里，如 `<d>[Chinese] 大家好，欢迎来到直播间。</d>`。
-- **RefA2V**：参考图 + 驱动音频，口型跟随输入录音；省略 `frames` 时输出时长自动匹配音频（WebUI 上传驱动音频后也会自动填帧数）。
-- **RefA2VA**：参考图 + 参考音频（只提供音色）+ 分段里的新台词文本，同时生成视频和声音。
-
-参考图会按上游 `match` 策略做**等比缩放 + 黑边**（只缩小，不拉伸）；推荐使用 768p（`1344x768`），544p 适合快速预览。WebUI 的「数字人」页已封装以上字段。
-
----
-
-## 8. 常见问题
+## 7. 常见问题
 
 **启动报 `tokenizer not found`** — `assets\qwen2-tokenizer\vocab.json` 不在 exe 旁边，按第 1 节补齐。
 

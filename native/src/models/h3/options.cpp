@@ -1,5 +1,7 @@
 #include "models/h3/options.h"
 
+#include "core/fetch.h"
+#include "core/log.h"
 #include "core/parse.h"
 #include "core/safetensors.h"
 #include "engine/inpaint.h"
@@ -532,12 +534,7 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
     if (!(d > 0.f && d <= 1.f)) fail(key, value, "must be in (0, 1]");
     options.pack.denoise = d;
   } else if (key == "diff-diffusion") {
-    static constexpr std::pair<std::string_view, engine::DiffDiffusion> k_diff[] = {
-        {"auto", engine::DiffDiffusion::auto_}, {"on", engine::DiffDiffusion::on}, {"1", engine::DiffDiffusion::on},
-        {"true", engine::DiffDiffusion::on}, {"off", engine::DiffDiffusion::off}, {"0", engine::DiffDiffusion::off},
-        {"false", engine::DiffDiffusion::off},
-    };
-    options.pack.diff_diffusion = named(key, value, k_diff, ascii_lower(value));
+    options.pack.diff_diffusion = engine::inpaint::parse_diff_diffusion(key, value);
   } else if (key == "facefix") {
     options.pack.is_facefix = toggle(key, value);
   } else if (key == "dub") {
@@ -547,6 +544,12 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
     apply_guidance(options.pack.guidance, key, value);
   } else if (key == "slg") {
     apply_slg(options.pack.guidance, key, value);
+  } else if (key == "av-lambda") {
+    const float lam = number<float>(key, value, value);
+    if (!(std::isfinite(lam) && lam >= 0.f)) fail(key, value, "must be a finite number >= 0");
+    options.av_lambda = lam;
+  } else if (key == "keep-int8-blocks") {
+    options.keep_int8_blocks_mask = parse_keep_int8_blocks(value, block_count);
   } else if (plan::set(options.attention, key, value, block_count)) {
     return true;
   } else {
@@ -671,6 +674,8 @@ std::span<const engine::OptionDef> option_defs() noexcept {
       {"dub", K::media_input, H::upload_only},
       {"guidance", K::text, H::allow},
       {"slg", K::text, H::allow},
+      {"av-lambda", K::number, H::deny},
+      {"keep-int8-blocks", K::text, H::deny},
       {"spark", K::flag, H::allow},
       {"spark-warmup", K::number, H::allow},
       {"spark-min-rows", K::integer, H::allow},
@@ -694,13 +699,15 @@ std::span<const engine::OptionDef> option_defs() noexcept {
 
 LatentUpscalerSpec parse_latent_upscaler_spec(std::string_view key, std::string_view value) {
   if (value.empty())
-    fail(key, value, "wanted <name|path|off>[:<S1>+<S2>][:split=<sigma>][:size=<WxH>|x<scale>][:denoise=<d>]");
+    fail(key, value,
+         "wanted <name|path|off>[:<S1>+<S2>][:split=<sigma>][:size=<WxH>|x<scale>][:denoise=<d>][:steps=<1|2>]");
   const std::vector<std::string_view> tokens = parse::split_colon_modifiers(value);
   if (tokens.empty() || tokens[0].empty()) fail(key, value, "missing latent upscaler checkpoint before ':'");
 
   LatentUpscalerSpec spec;
   spec.checkpoint = parse::path_from_utf8(tokens[0]);
   bool has_split_steps = false, has_split_sigma = false, has_denoise = false, has_scale = false, has_size = false;
+  bool has_steps = false;
 
   for (std::size_t i = 1; i < tokens.size(); ++i) {
     const std::string_view tok = tokens[i];
@@ -728,7 +735,7 @@ LatentUpscalerSpec parse_latent_upscaler_spec(std::string_view key, std::string_
       }
       fail(key, value,
            "unknown modifier '" + std::string(tok) +
-               "' (expected :<S1>+<S2>, :x<scale>, :size=WxH, :split=<sigma>, or :denoise=<d>)");
+               "' (expected :<S1>+<S2>, :x<scale>, :size=WxH, :split=<sigma>, :denoise=<d>, or :steps=<1|2>)");
     }
     if (eq == 0 || eq + 1 == tok.size())
       fail(key, value, "modifier '" + std::string(tok) + "' must have non-empty key and value");
@@ -747,6 +754,13 @@ LatentUpscalerSpec parse_latent_upscaler_spec(std::string_view key, std::string_
       if (!(d > 0.f && d <= 1.f)) fail(key, value, "denoise must be in (0, 1]");
       spec.denoise = d;
       has_denoise = true;
+    } else if (mk == "steps") {
+      if (has_steps) fail(key, value, "duplicate steps modifier");
+      const int st = number<int>(key, value, mv);
+      if (st != 1 && st != 2) fail(key, value, "steps must be 1 or 2");
+      spec.refvsr_steps = st;
+      spec.has_explicit_steps = true;
+      has_steps = true;
     } else if (mk == "size") {
       if (has_size || has_scale) fail(key, value, "cannot specify multiple scale/size modifiers");
       const std::size_t x = mv.find_first_of("xX");
@@ -760,10 +774,11 @@ LatentUpscalerSpec parse_latent_upscaler_spec(std::string_view key, std::string_
       spec.height = h;
       has_size = true;
     } else {
-      fail(key, value, "unknown modifier '" + mk + "' (expected split, denoise, or size)");
+      fail(key, value, "unknown modifier '" + mk + "' (expected split, denoise, steps, or size)");
     }
   }
   if (has_split_steps && has_denoise) fail(key, value, "cannot combine :<S1>+<S2> with :denoise=<d>");
+  if (has_split_steps && has_steps) fail(key, value, "cannot combine :<S1>+<S2> with :steps=<1|2>");
   if (has_split_sigma && !has_split_steps) fail(key, value, ":split=<sigma> requires :<S1>+<S2>");
   if (has_split_steps) spec.mode = LatentUpscaleMode::split;
   else if (has_denoise) spec.mode = LatentUpscaleMode::refine;
@@ -868,7 +883,54 @@ std::filesystem::path find_default_image_vae(std::span<const parse::ModelRoot> r
   return parse::find_first_file(roots, "vae", k_order);
 }
 
-void resolve_vae_paths(Options& opts, std::span<const parse::ModelRoot> roots, bool include_image_vae, bool emit_log) {
+std::filesystem::path find_default_preview_tae(std::span<const parse::ModelRoot> roots) {
+  static constexpr std::string_view k_order[2] = {k_taeh3_int8_file, k_taeh3_file};
+  if (const auto hit = parse::find_first_file(roots, "vae_approx", k_order); !hit.empty()) return hit;
+  return parse::find_first_file(roots, "vae", k_order);
+}
+
+std::filesystem::path resolve_preview_vae(const engine::PreviewVaeSpec& spec, std::span<const parse::ModelRoot> roots,
+                                          bool allow_download, bool emit_log) {
+  namespace fs = std::filesystem;
+  switch (spec.mode) {
+    case engine::PreviewVaeMode::off: return {};
+    case engine::PreviewVaeMode::auto_: return find_default_preview_tae(roots);
+    case engine::PreviewVaeMode::required: {
+      if (const fs::path hit = find_default_preview_tae(roots); !hit.empty()) return hit;
+      if (!allow_download) return {};
+      if (fetch::is_offline())
+        throw engine::ValidationError(
+            "preview=vae: TAEH3 not found in vae_approx/ or vae/ and remote downloads are disabled (--offline / "
+            "TELA_OFFLINE=1); download taeh3_decoder_int8.safetensors to $TELA_MODELS/vae_approx/ or use --preview linear",
+            "preview");
+      try {
+        return fetch::resolve_url(k_taeh3_url, "vae_approx", roots, "preview_vae", emit_log);
+      } catch (const std::exception& err) {
+        throw std::runtime_error(std::format(
+            "preview=vae: failed to download taeh3_decoder_int8.safetensors ({}); place it in "
+            "$TELA_MODELS/vae_approx/ or use --preview linear",
+            err.what()));
+      }
+    }
+    case engine::PreviewVaeMode::explicit_path: {
+      const std::string raw = parse::utf8_from_path(spec.path);
+      if (fetch::is_url(raw)) {
+        if (!allow_download) return {};
+        return fetch::resolve_url(raw, "vae_approx", roots, "preview_vae", emit_log);
+      }
+      if (!parse::is_bare_filename(spec.path))
+        return parse::resolve_model(spec.path, "vae_approx", roots, "preview_vae", true, emit_log);
+      const fs::path approx = parse::resolve_model(spec.path, "vae_approx", roots, "preview_vae", false, emit_log);
+      std::error_code ec;
+      if (fs::exists(approx, ec) && !ec) return approx;
+      return parse::resolve_model(spec.path, "vae", roots, "preview_vae", true, emit_log);
+    }
+  }
+  return {};
+}
+
+void resolve_vae_paths(Options& opts, std::span<const parse::ModelRoot> roots, bool include_image_vae, bool emit_log,
+                       bool allow_preview_download) {
   namespace fs = std::filesystem;
   opts.video_vae = parse::resolve_model(opts.video_vae, "vae", roots, "video_vae", false, emit_log);
   opts.video_vae_decode = parse::resolve_model(opts.video_vae_decode, "vae", roots, "video_vae_decode", false, emit_log);
@@ -888,6 +950,9 @@ void resolve_vae_paths(Options& opts, std::span<const parse::ModelRoot> roots, b
       opts.image_vae = parse::resolve_model(opts.image_vae, "vae", roots, "image_vae", true, emit_log);
   }
   opts.audio_vae = parse::resolve_model(opts.audio_vae, "vae", roots, "audio_vae", false, emit_log);
+  const bool can_dl_preview = allow_preview_download && opts.dub.empty() &&
+                              opts.preview_vae.mode != engine::PreviewVaeMode::auto_;
+  opts.preview_vae.path = resolve_preview_vae(opts.preview_vae, roots, can_dl_preview, emit_log);
 }
 
 engine::CodecPaths make_codec_paths(const Options& o, bool refmod_only) {
@@ -911,6 +976,35 @@ engine::CodecPaths make_codec_paths(const Options& o, bool refmod_only) {
       .prompt_dir = refmod_only ? std::filesystem::path{} : (parse::default_cache_dir() / "prompts"),
       .is_oneshot = o.is_oneshot,
   };
+}
+
+void check_spectral(const Options& options) {
+  const spectral::Config& cfg = options.spectral;
+  if (!cfg.active()) return;
+  const auto conflict = [](const char* flag) {
+    throw engine::ValidationError(std::string("spectral: cannot be combined with --") + flag, flag);
+  };
+  if (options.window_frames > 0) conflict("window-frames");
+  if (options.pack.is_lock_video) conflict("dub");
+  if (!options.guide_clips.empty()) conflict("extend");
+  if (options.pack.guidance.needs_cfg()) conflict("guidance");
+  if (options.pack.guidance.has_slg()) conflict("slg");
+  if (options.pack.is_remake) conflict("remake");
+  if (options.pack.diff_diffusion == engine::DiffDiffusion::on) conflict("diff-diffusion");
+  if (!options.canvas.empty()) conflict("canvas");
+  if (!options.mask.empty()) conflict("mask");
+  if (options.pack.is_facefix) conflict("facefix");
+  if (options.stop_after_step > 0) conflict("stop-after-step");
+  if (options.pack.resume_step > 0) conflict("resume-step");
+  if (!options.controlnet.empty()) conflict("controlnet");
+  if (options.latent_upscaler.active()) conflict("latent-upscaler");
+  if (options.pack.keyframe_until > 0.f) conflict("keyframe-until");
+  if (options.pack.denoise < 1.f) conflict("denoise");
+  if (!supports_spectral_trace(options.pack.sampler))
+    throw engine::ValidationError(
+        "spectral: needs a supported single-stage sampler (lcm, euler, piflow, res_multistep or dpmpp_2m), got --sampler " +
+            options.sampler_name,
+        "sampler");
 }
 
 Options parse(const engine::Options& common, bool dedupe_loras) {
@@ -952,6 +1046,7 @@ Options parse(const engine::Options& common, bool dedupe_loras) {
   if (!common.has_explicit_gpu_limit) opts.gpu_limit = common.gpu_limit;
   if (!common.has_explicit_preload_codecs) opts.is_preload_codecs = common.is_preload_codecs;
   opts.is_oneshot = common.is_oneshot;
+  check_spectral(opts);
   return opts;
 }
 

@@ -14,10 +14,13 @@
 namespace tela::engine {
 
 inline constexpr int k_default_video_crf = 16;
+inline constexpr std::string_view k_default_video_codec = "libx264";
 
 struct VideoEncodeOptions {
   int crf = k_default_video_crf;
   std::string pix_fmt = "yuv420p";
+  std::string codec = std::string(k_default_video_codec);
+  std::string preset;
 };
 
 struct Clip {
@@ -70,6 +73,8 @@ struct ControlFrames {
 void check_file(const std::filesystem::path& file, const char* what);
 void validate_video_encode(const VideoEncodeOptions& opt);
 int default_video_crf();
+std::string default_video_codec();
+std::string default_video_preset();
 
 Clip read_clip(const std::filesystem::path& video, int max_frames = 0, double target_fps = 24.0);
 // ffprobe fields, no decode
@@ -87,7 +92,7 @@ void write_clip(const tela_outputs& outputs, const std::filesystem::path& mp4,
 void remux_video_with_audio(const std::filesystem::path& src_video, const float* pcm, int samples, int rate,
                             const std::filesystem::path& out_path, std::string_view metadata_comment = {});
 void write_image(const tela_outputs& outputs, const std::filesystem::path& image,
-                 std::string_view metadata_json = {});
+                 std::string_view metadata_json = {}, int compression = -1);
 void concat_clips(std::span<const std::filesystem::path> inputs, const std::filesystem::path& mp4,
                   const VideoEncodeOptions& encode = {}, std::string_view metadata_comment = {});
 std::optional<std::string> read_png_metadata(const std::filesystem::path& png);

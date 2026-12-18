@@ -14,6 +14,7 @@
 #include "models/common/guidance.h"
 #include "models/common/sampler.h"
 #include "models/h3/config.h"
+#include "models/common/spectral.h"
 #include "models/h3/step_head.h"
 #include "plan/plan.h"
 
@@ -33,10 +34,13 @@
 #include <utility>
 #include <vector>
 
+namespace tela::liteca { class Cache; }
+
 namespace tela::model {
 
 inline constexpr perf::OffReason k_off_rows_le_32k{"rows<=32k", false}, k_off_ref_lora{"ref_lora", false},
-    k_off_slg{"slg", false}, k_off_controlnet{"controlnet", false}, k_off_reuse_cache{"reuse_cache", false};
+    k_off_slg{"slg", false}, k_off_spectral_trace{"spectral_trace", false}, k_off_controlnet{"controlnet", false},
+    k_off_reuse_cache{"reuse_cache", false}, k_off_liteca{"liteca", false};
 inline constexpr perf::OffReason k_off_spark_reblock{"spark_reblock", true},
     k_off_streamed_branch{"streamed_branch", true};
 
@@ -44,6 +48,7 @@ inline constexpr plan::ModelDims k_plan_dims{block_count, heads, head_dim, hidde
 
 struct DitGraphCache;
 struct ControlNet;
+struct LiteCaPass;
 namespace hessian { class Capture; struct LayerSpec; }
 
 struct Request {
@@ -79,10 +84,12 @@ struct Request {
   bool force_row_mod = false, force_video_head_t = false, force_audio_head_t = false;
   int stop_after_step = 0;
   std::vector<layout::Layout> extra_layouts;
+  tela::spectral::Config spectral;
   std::vector<float> control_latent;
   std::vector<float> dial_shift;
   engine::ControlSchedule control;
 
+  bool has_cfg() const noexcept { return cfg_scale > 1.0f && !text_uncond.empty() && layout_uncond.rows > 0; }
   bool use_no_kf_layout(float sigma) const noexcept {
     return layout_no_kf.rows > 0 && keyframe_until > 0.f && sigma < keyframe_until;
   }
@@ -91,8 +98,23 @@ struct Request {
   }
 };
 
+struct StepSigmas {
+  float video = 0.f;
+  float audio = 0.f;
+  float next_video = 0.f;
+  float next_audio = 0.f;
+};
+
+struct StepView {
+  const layout::Layout* layout = nullptr;
+  int video_h = 0, video_w = 0;
+  StepSigmas sigmas;
+};
+
+StepView step_view(const Request& request, const EvalPoint& eval);
+
 struct Result {
-  std::vector<float> video, audio;
+  std::vector<float> video, audio, audio_state;
   double refiner_ms = 0;
   std::vector<double> step_ms;
   std::vector<std::uint8_t> dwd_frames;
@@ -119,6 +141,7 @@ struct BlockSpan {
 
 struct Block {
   linear::Weight qkv, out, fc1, fc2;
+  linear::Format format = linear::Format::int8;
   std::array<std::span<const lora::Factors>, 4> branch;
   const __nv_bfloat16 *norm1 = nullptr, *norm2 = nullptr, *q_norm = nullptr, *k_norm = nullptr;
   const __nv_bfloat16 *adaln = nullptr, *base_adaln = nullptr;
@@ -158,6 +181,31 @@ struct Weights {
   std::array<std::size_t, block_count> branch_block_bytes{};
   std::size_t non_block_bytes = 0;
   std::size_t branch_non_block_bytes = 0;
+
+  void reset() noexcept {
+    blocks.fill({});
+    refiner.fill({});
+    condition = {};
+    condition_branch = {};
+    refiner_norm = nullptr;
+    io = {};
+    base_io = {};
+    curve_table = nullptr;
+    inv_freq = nullptr;
+    head_norm = nullptr;
+    has_audio = true;
+    adaln_unpruned = false;
+    head = {};
+    branch_factors.clear();
+    branch_generation = 0;
+    block_offset.fill(0);
+    block_bytes.fill(0);
+    block_span.fill({});
+    branch_block_offset.fill(0);
+    branch_block_bytes.fill(0);
+    non_block_bytes = 0;
+    branch_non_block_bytes = 0;
+  }
 };
 
 inline constexpr int k_qkv_branches = 3;
@@ -210,6 +258,7 @@ struct Buffers {
   RingMode ring_mode = RingMode::none;
   bool branch_streamed = false;
   bool skip_reuse = false;
+  bool liteca_host_history = false;
   int qkv_cfg_branch = 0;
   float* qkv_stats = nullptr;
   float* qkv_v_peak_next = nullptr;
@@ -226,6 +275,11 @@ struct Buffers {
   int audio_head_stride = 0;
   bool use_step_staging = false;
   bool video_locked = false;
+  float* spectral_eps = nullptr;
+  void* spectral_scratch = nullptr;
+  double *ring_cross = nullptr, *ring_power = nullptr;
+  int* ring_counts = nullptr;
+  int ring_capacity = 0;
   float* control_latent = nullptr;
   __nv_bfloat16* control_c = nullptr;
 };
@@ -256,6 +310,7 @@ struct Model {
   std::unique_ptr<Pinned> refiner_pinned;
   std::unique_ptr<RefLora> ref_lora;
   std::unique_ptr<DitGraphCache> graph_cache;
+  std::unique_ptr<liteca::Cache> liteca_cache;
   std::atomic<std::uint64_t> heap_parks{0};
   std::unique_ptr<ControlNet> controlnet;
 
@@ -297,9 +352,14 @@ struct W4A4LoadOptions {
   std::size_t vram_budget = 0;
   bool force_host_refiner = false;
   bool nvfp4_hadamard = false;
+  float av_lambda = -1.f;
+  std::uint64_t keep_int8_blocks_mask = 0;
   CalibrateProgress on_calibrate;
   std::vector<float> dial_condition_bias;
 };
+
+std::uint64_t parse_keep_int8_blocks(std::string_view value, int max_blocks = block_count);
+std::string format_keep_int8_blocks(std::uint64_t mask, int max_blocks = block_count);
 
 bool has_w4a4_blocks(const Safetensors& file);
 bool is_self_contained_w4a4(const Safetensors& file);
@@ -342,8 +402,8 @@ struct Modulation {
   int video_t = 0, audio_t = 0;
   bool use_row_mod = false;
 };
-float diff_threshold_for_step(const Request& request, int step, bool for_output = false) noexcept;
 Modulation assign_modulation(const Request& request, float sigma, float diff_threshold = -1.f);
+Modulation assign_modulation(const Request& request, const StepView& view, float diff_threshold = -1.f);
 
 void run_refiner(Model& model, const __nv_bfloat16* states, int rows, __nv_bfloat16* text, cudaStream_t stream,
                  bool apply_dial = true);
@@ -359,7 +419,7 @@ void run_block(Model& model, const plan::Position& at, const Modulation& mod, co
                __nv_bfloat16* h, cudaStream_t stream, const layout::Layout* h3_layout = nullptr);
 
 void evaluate(Model& model, const Request& request, int step, const plan::Settings& attention, const float* x_in,
-              float* denoised, cudaStream_t stream);
+              float* denoised, cudaStream_t stream, const StepView* view = nullptr);
 
 void mask_input(const Request& request, const Latents& latents, int step, const float* x, float* x_in, cudaStream_t stream);
 void mask_output(const Latents& latents, float* denoised, cudaStream_t stream);
