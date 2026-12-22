@@ -36,7 +36,9 @@ def _ctest_cfg_flags(build_dir: Path) -> list[str]:
     return []
 
 
-def _ctest_zero_skip(build_dir: Path, label: str, filt: str | None, repeat: int = 1, hide_gpu: bool = False) -> None:
+def _ctest_zero_skip(
+    build_dir: Path, label: str, filt: str | None, repeat: int = 1, hide_gpu: bool = False, jobs: int | None = None
+) -> None:
     cfg = _ctest_cfg_flags(build_dir)
     list_cmd = ["ctest", "--test-dir", str(build_dir), *cfg, "-L", label, "-N"]
     if filt:
@@ -48,7 +50,19 @@ def _ctest_zero_skip(build_dir: Path, label: str, filt: str | None, repeat: int 
         print(f"\nPREMERGE GATE FAILED: 0 tests matched label '{label}' (cmd: {_fmt_cmd(list_cmd)})", file=sys.stderr)
         raise SystemExit(1)
 
-    cmd = ["ctest", "--test-dir", str(build_dir), *cfg, "-L", label, "--no-tests=error", "--output-on-failure"]
+    n_jobs = max(1, jobs if jobs is not None else (os.cpu_count() or 1))
+    cmd = [
+        "ctest",
+        "--test-dir",
+        str(build_dir),
+        *cfg,
+        "-L",
+        label,
+        "-j",
+        str(n_jobs),
+        "--no-tests=error",
+        "--output-on-failure",
+    ]
     if filt:
         cmd += ["-R", filt]
     if repeat > 1:
@@ -90,13 +104,19 @@ def step_lint() -> None:
     py = sys.executable
     _run([py, "scripts/style_scan.py", ".", "--include-tests", "--strict"])
     _run([py, "scripts/perf_lint.py", "--strict"])
-    for self_test in (
+    self_tests = [
         "scripts/test_perf_lint.py",
+        "scripts/test_check_nsys_budget.py",
         "scripts/test_style_scan.py",
-        "scripts/test_profile_mem.py",
+        "scripts/test_check_refactor_parity.py",
         "scripts/test_check_spills.py",
         "scripts/test_check_cuda_sanitizers.py",
-    ):
+        "scripts/test_compare_latents.py",
+        "scripts/test_release_gate_gpu.py",
+    ]
+    if sys.platform.startswith("linux"):
+        self_tests.append("scripts/test_profile_mem.py")
+    for self_test in self_tests:
         _run([py, self_test])
     _run([py, "-m", "unittest", "discover", "-s", "comfyui", "-p", "test_*.py", "-v"])
 
@@ -130,6 +150,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--filter", default=None, help="Optional regex passed to ctest -R / cuda sanitizers")
     ap.add_argument("--baseline", default="scripts/spills_baseline.json", help="Spills ratchet baseline JSON")
     ap.add_argument("--repeat", type=int, default=5, help="Repeat count for ctest-mt (default: 5)")
+    ap.add_argument("-j", "--jobs", type=int, default=None, help="Parallel ctest jobs for CPU/MT suites (default: CPU count)")
     args = ap.parse_args(argv)
     build_dir = Path(args.build) if Path(args.build).is_absolute() else (ROOT / args.build)
 
@@ -137,10 +158,10 @@ def main(argv: list[str] | None = None) -> int:
         step_lint()
         return 0
     if args.step == "ctest-cpu":
-        _ctest_zero_skip(build_dir, "cpu", args.filter, repeat=1, hide_gpu=True)
+        _ctest_zero_skip(build_dir, "cpu", args.filter, repeat=1, hide_gpu=True, jobs=args.jobs)
         return 0
     if args.step == "ctest-mt":
-        _ctest_zero_skip(build_dir, "mt", args.filter, repeat=args.repeat, hide_gpu=True)
+        _ctest_zero_skip(build_dir, "mt", args.filter, repeat=args.repeat, hide_gpu=True, jobs=args.jobs)
         return 0
     if args.step == "spills":
         _run([sys.executable, "scripts/check_spills.py", str(build_dir), "--strict-hot", "--baseline", args.baseline])
@@ -161,8 +182,8 @@ def main(argv: list[str] | None = None) -> int:
         print("\nPREMERGE GATE OK (mode=lint)")
         return 0
 
-    _ctest_zero_skip(build_dir, "cpu", args.filter, repeat=1, hide_gpu=True)
-    _ctest_zero_skip(build_dir, "mt", args.filter, repeat=args.repeat, hide_gpu=True)
+    _ctest_zero_skip(build_dir, "cpu", args.filter, repeat=1, hide_gpu=True, jobs=args.jobs)
+    _ctest_zero_skip(build_dir, "mt", args.filter, repeat=args.repeat, hide_gpu=True, jobs=args.jobs)
     if args.mode == "cpu":
         print("\nPREMERGE GATE OK (mode=cpu)")
         return 0
