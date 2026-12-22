@@ -72,6 +72,7 @@ struct Sound {
   AudioTrack target;
 };
 enum class AnchorMode : std::uint8_t { cond, mask };
+enum class ClipAnchor : std::uint8_t { auto_, head, tail };
 
 struct GuideClipSpec {
   std::filesystem::path path;
@@ -79,6 +80,7 @@ struct GuideClipSpec {
   int frame_index = 0;
   bool include_audio = true;
   AnchorMode mode = AnchorMode::mask;
+  ClipAnchor anchor = ClipAnchor::auto_;
   bool operator==(const GuideClipSpec&) const = default;
 };
 
@@ -105,6 +107,7 @@ struct Canvas {
   std::vector<float> init_latent;
   std::vector<float> mask;
   std::vector<float> audio_latent;
+  std::vector<float> audio_state;
   int t = 0, h = 0, w = 0;
   int audio_t = 0;
   bool empty() const noexcept { return latent.empty(); }
@@ -145,7 +148,7 @@ struct AudioWindow {
 };
 
 constexpr bool is_partial_audio_lock(AudioMode mode, AudioWindow window) noexcept {
-  return mode == AudioMode::forced && window.active();
+  return (mode == AudioMode::forced || mode == AudioMode::locked_latent) && window.active();
 }
 
 constexpr bool needs_audio_decode(AudioMode mode, AudioWindow window) noexcept {
@@ -166,6 +169,7 @@ struct PackSettings {
   std::optional<double> sheet_megapixels;
   int sheet_short_edge = 0;
   float visual_aug = 0.999f, audio_aug = 1.f;
+  float prefix_noise_aug = 0.f;
   AudioMode audio_mode = AudioMode::forced;
   AudioWindow audio_window{};
   bool is_image_model = false;
@@ -225,6 +229,7 @@ struct Geometry {
   bool extend_canvas_inherited = false;
   bool is_remake = false;
   AudioMode audio_mode = AudioMode::forced;
+  AudioWindow audio_window{};
   int visual_refmod_count = 0;
   std::vector<int> pins;
   std::vector<int> pinned_sheets;
@@ -275,12 +280,12 @@ struct Geometry {
 
 std::vector<tela_picture> input_sheets(const tela_inputs& inputs);
 std::vector<tela_video> input_guides(const tela_inputs& inputs, AudioMode audio_mode = AudioMode::forced,
-                                     bool guide0_prompt_only = false);
+                                     bool guide0_prompt_only = false, AudioWindow audio_window = {});
 std::vector<tela_audio_ref> input_audios(const tela_inputs& inputs);
 std::vector<tela_audio_ref> standalone_audios(const tela_inputs& inputs, AudioMode audio_mode = AudioMode::forced,
-                                              bool guide0_prompt_only = false);
+                                              bool guide0_prompt_only = false, AudioWindow audio_window = {});
 tela_audio_ref forced_audio_source(const tela_inputs& inputs, AudioMode audio_mode = AudioMode::forced,
-                                   bool guide0_prompt_only = false);
+                                   bool guide0_prompt_only = false, AudioWindow audio_window = {});
 void resolve_render_audio(tela_inputs& eff, PackSettings& pack, bool has_explicit_audio_mode,
                           std::vector<float>& canvas_audio_buf, inpaint::CanvasMedia& canvas, int canvas_frames,
                           bool has_canvas_audio_latent = false);
@@ -297,6 +302,8 @@ std::pair<int, int> size_short_edge(int width, int height, int low, int high);
 int latent_frames(int frames);
 
 int round_up_frames(int frames);
+
+int audio_ticks_for_frames(int frames);
 
 inline inpaint::MaskGrid h3_mask_grid(int frames, std::vector<int>& starts) {
   starts = (frames == 1) ? std::vector<int>{0} : frame_groups(frames);
@@ -408,6 +415,9 @@ class Codecs {
   [[nodiscard]] PrefetchGuard prefetch(std::span<const Stage> stages, int threads = 4) const;
   std::size_t decode_scratch_bytes(int t, int h, int w, int audio_t = 0, AudioMode audio_mode = AudioMode::forced,
                                    AudioWindow audio_window = {}, bool lock_video = false) const;
+  Decoded decode_latent(std::span<const float> video, int t, int h, int w,
+                        std::span<const float> audio, int audio_t, float audio_scale,
+                        Arena& arena, cudaStream_t stream) const;
   Decoded decode(const model::Result& result, const model::Request& request, const tela_inputs& inputs,
                  const Geometry& geometry, Arena& arena, cudaStream_t stream,
                  AudioMode audio_mode = AudioMode::forced, AudioWindow audio_window = {},

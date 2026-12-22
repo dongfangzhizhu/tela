@@ -50,7 +50,7 @@ struct VideoEncodeFlags {
 };
 
 struct RenderSpec {
-  std::string prompt, prompt_neg, model, size, out;
+  std::string prompt, prompt_neg, model, size, out, last_frame_out, preview;
   std::vector<std::string> refs, options;
   int width = 0, height = 0, frames = 0;
   std::optional<double> seconds;
@@ -187,6 +187,7 @@ inline bool output_needs_ffmpeg(const std::filesystem::path& path) {
   return ext != ".safetensors" && ext != ".png";
 }
 bool serves_preloaded_codecs(const std::vector<std::string>& engine_options);
+bool serves_strict_fastpath(const std::vector<std::string>& engine_options);
 std::filesystem::path dub_source_video(const std::vector<std::string>& options);
 void write_output_media(const tela_outputs& outputs, const std::filesystem::path& path,
                         const engine::VideoEncodeOptions& encode = {}, double fps = 24.0,
