@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>tela 统一工作台</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+  <link rel="stylesheet" href="/workbench-ui/shell.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo" aria-hidden="true"></span>
+      <div class="brand-text">
+        <div class="title">tela 统一工作台</div>
+        <div class="sub">控制台 · 导演工作台 · Tela Studio</div>
+      </div>
+    </div>
+
+    <nav class="tabs" role="tablist" aria-label="界面切换">
+      <button class="tab active" type="button" role="tab" data-tab="console" aria-selected="true">控制台</button>
+      <button class="tab" type="button" role="tab" data-tab="desk" aria-selected="false">导演工作台</button>
+      <button class="tab" type="button" role="tab" data-tab="studio" aria-selected="false">Tela Studio</button>
+    </nav>
+
+    <div class="status-bar" id="statusBar">
+      <span class="pill" id="pillEngine" title="推理引擎状态"><i class="dot"></i><span id="engineText">检测引擎…</span></span>
+      <span class="pill" id="pillVram" title="显存余量 / 总量">显存 —</span>
+      <span class="pill pill-model" id="pillModel" title="">模型 —</span>
+      <a class="open-link" id="openCurrent" href="/console" target="_blank" rel="noopener">新窗口打开 ↗</a>
+    </div>
+  </header>
+
+  <main class="stage" id="stage">
+    <section class="frame-wrap active" data-panel="console">
+      <iframe id="frame-console" data-src="/console" title="控制台"></iframe>
+    </section>
+    <section class="frame-wrap" data-panel="desk">
+      <iframe id="frame-desk" data-src="/desk/" title="导演工作台"></iframe>
+    </section>
+    <section class="frame-wrap" data-panel="studio">
+      <iframe id="frame-studio" data-src="/studio" title="Tela Studio"></iframe>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <span class="license-note">
+      Tela Studio v<span id="studioVer">0.5.8</span> · 作者 <b>Shawll / panxxpan</b> ·
+      <a href="https://github.com/panxxpan/Tela-H3-Studio" target="_blank" rel="noopener">官方仓库</a> ·
+      <a href="https://github.com/sfumato-ai/tela/releases" target="_blank" rel="noopener">tela 引擎发布页</a> ·
+      本软件免费提供，谨防付费购买或倒卖 · 仅限个人非商业使用
+    </span>
+    <span class="entry-note" id="entryInfo"></span>
+  </footer>
+
+  <script src="/workbench-ui/shell.js"></script>
+</body>
+</html>
