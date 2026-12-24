@@ -129,3 +129,45 @@ curl.exe -L -C - -o "C:\AI_Models\minimaxnative\models\vae_approx\taeh3_decoder_
 | `relayvsr_x2_dit` | RelayVSR ×2 极速超分模型 (INT8 ConvRot) | 4.81 GB | `diffusion_models/relayvsr_x2_lightx2v_int8_convrot.safetensors` |
 | `relayvsr_x2_vae` | RelayVSR ×2 Flash 解码器 VAE (FP32) | 0.12 GB | `vae/relayvsr_flash_vae_x2_fp32.safetensors` |
 | `seedvr2_ema_vae` | SeedVR2 3D EMA VAE 解码器 (FP16) | 0.48 GB | `vae/seedvr2_ema_vae_fp16.safetensors` |
+
+## 八、定时全量安装脚本（2026-12-24 新增）
+
+脚本：`tools/scheduled_model_setup.py`（幂等，可重复运行；每次 19:00 触发，完成后自动退出）。
+
+### 1. 下载范围（本机 RTX 4090 / sm_89 可用集合）
+- 自动读取 `studio.catalog.definitions.MODEL_CATALOG`，排除 6 个仅支持 Blackwell（RTX 50 系）的 NVFP4 模型：`qwen3vl_nvfp4_awq`、`dit_ref2va_nvfp4`、`dit_fl2va_nvfp4`、`dit_image_nvfp4`、`dit_viggle_remake_swap_nvfp4`、`dit_viggle_remake_edit_nvfp4`。
+- 其余 26 项全部视为本机可用；`latent_upscaler_3d_conv` 复用已有的 `upscale_models/minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors`，移动到 `latent_upscale_models/`（省 0.64 GB 下载）。
+- 校验 `taeh3_preview_int8`、`lora_reframe_h3_v1` 已提前下载并入扫描（15/44）。
+
+### 2. 下载来源优先级
+1. `modelscope download --model <repo> <path> --local_dir <staging>`（优先 ModelScope CLI）；目录中 `ms_repo` 为空的条目若同名 `hf_repo` 在 ModelScope 也存在（经 HEAD 探测），同样走 ModelScope CLI。
+2. ModelScope 失败或无仓库时回退直链：ModelScope resolve（若有）→ `https://hf-mirror.com/<hf_repo>/resolve/main/<hf_path>`（`sfumato-ai/*` 仓库仅 hf-mirror 有）。
+3. 下载先落到 `C:/AI_Models/minimaxnative/models/.ms_staging/<id>`，校验通过后原子移动到 `models/<category>/<filename>`；支持断点续传（CLI 暂存、HTTP `.part` + Range）。
+
+### 3. 替换与备份策略
+- **仅替换** `qwen3vl_int8` → `qwen3vl_int4`（目录标注的轻量首推替代，27.1 GB → 14.7 GB）。流程：下载并验证 `qwen3vl_int4` → 复制旧文件到 `E:/baskup/weights/minimaxnative/models/text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors` → 校验备份大小与首尾指纹 → 才删除旧文件；若替换后 Studio `core_ready` 变 False 会自动从备份回滚。下载第 1 项完成后立即执行替换以提前释放 27 GB 空间。
+- **不替换（保留）**：
+  - `dit_fl2va_int8`：pi-H3 1.5 DWD 适配器与视频换人硬性要求 FL2VA INT8 底座。
+  - `video_vae_int8`：Studio `core_ready` 强制要求；`video_vae_fp16` 是可选互补（`vae-video-dec=fp16`），不是替代。
+  - `dit_ref2va_int8` / `dit_image_int8`：官方剪枝满血版，是 Studio 本地量化（INT8 源筛选）来源；INT4 作为轻量并行选项。
+  - `dit_singularity_int8`：驻留引擎默认底座（`presets/default.txt`），无 INT4 版本。
+
+### 4. 完成后验证与测试
+- 每个文件：大小窗口（0.9–1.15× 目录标称 GB）+ safetensors 完整结构校验（header JSON、tensor 数、数据区末尾与文件大小精确相等）。
+- Studio `scan_models_directory(gpu_cc=89)`：所有可用条目 `installed=true`；`core_ready`、`ready_for_*`、`has_preview_taeh3`、`has_viggle_remake_*`、`available_latent_upscalers`、`available_controlnets`、`available_upscalers` 全部就绪；并核对 `/api/status`（200，`integrity.ok/local_ok`）。
+- `tela.exe doctor --json --models`：`gpu.ok`、`missing_components=[]`、新模型被 doctor 识别。
+- GPU 实测（先 `POST http://127.0.0.1:8081/free` 释放驻留引擎显存，要求空闲 ≥20000 MiB；测试后引擎下次请求自动重载）：
+  1. `minimax-h3-fl2va-int4` + Qwen3-VL INT4 文本编码器：最小文生图；
+  2. `minimax-h3-ref2va-int4` + 参考图 + Pika LoRA（`:branch`，INT4 底座必须 branch）；
+  3. `lora_lightx2v_fl2va_8step`（8 步）；
+  4. `lora_pika_fl2va_6step`（6 步）；
+  5. `lora_anyflow2_ref2va_4step`；
+  6. `lora_anyflow2_t2va_4step`；
+  7. `latent_upscaler_3d_conv`（`--latent-upscaler`，512→1024 二采）；
+  8. LMS v0.1 / TaoMate-RefVSR 潜空间放大器（软校验，参数语法不兼容时仅告警）。
+
+### 5. 触发与日志
+- WorkBuddy 自动化：`minimaxnative 每日19:00模型下载与验证`（id `7121c13d-7ac4-4f7a-9363-25d65c07cf45`，每天 19:00，首次 2026-12-24 19:00）。
+- Windows 任务计划（可选，需管理员）：双击 `C:/AI_Models/minimaxnative/install_model_setup_task.bat`，经 UAC 提权后注册 `MinimaxNative_ModelSetup_1900`（每日 19:00，`StartWhenAvailable`，单实例，无执行时长限制）。
+- 手动运行：`C:/Users/Administrator/miniconda3/python.exe D:/AI/convert/minimaxnative/tools/scheduled_model_setup.py --scheduled`（`--dry-run` 可只看计划，`--skip-gpu-tests` 跳过 GPU 实测）。
+- 日志：`workbench_data\logs\model_setup.log`；ModelScope 单项日志：`workbench_data\model_setup\logs\modelscope_<id>.log`；GPU 测试输出：`workbench_data\model_setup\logs\gpu_test_<name>.log`；机器可读报告：`workbench_data\model_setup\report_latest.json`。
