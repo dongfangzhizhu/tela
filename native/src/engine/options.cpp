@@ -630,28 +630,6 @@ std::filesystem::path preset_checkpoint(const std::filesystem::path& preset) {
   return {};
 }
 
-std::filesystem::path find_sibling_preset_for_checkpoint(const std::filesystem::path& default_preset_file,
-                                                         const std::filesystem::path& checkpoint) {
-  namespace fs = std::filesystem;
-  std::error_code ec;
-  const fs::path dir = default_preset_file.parent_path();
-  if (dir.empty() || !fs::is_directory(dir, ec) || ec) return {};
-  std::vector<fs::path> candidates;
-  for (const auto& entry : fs::directory_iterator(dir, ec)) {
-    if (ec) break;
-    std::error_code f_ec;
-    if (!fs::is_regular_file(entry.path(), f_ec) || f_ec) continue;
-    if (ascii_lower(entry.path().extension().string()) != ".txt") continue;
-    const fs::path canon = fs::weakly_canonical(entry.path(), f_ec);
-    if (!f_ec && canon == default_preset_file) continue;
-    candidates.push_back(canon.empty() ? entry.path() : canon);
-  }
-  std::sort(candidates.begin(), candidates.end());
-  for (const fs::path& candidate : candidates)
-    if (same_checkpoint(checkpoint, preset_checkpoint(candidate))) return candidate;
-  return {};
-}
-
 }
 
 Options parse_with_auto_preset(std::span<const std::string_view> pairs, Options base, bool allow_auto_preset,
@@ -664,6 +642,7 @@ Options parse_with_auto_preset(std::span<const std::string_view> pairs, Options 
       scan_from = i + 1;
     }
   }
+  const bool has_existing_session = !has_reset && (!base.preset.empty() || !base.checkpoint.empty());
   bool has_preset = false;
   bool has_explicit_checkpoint = false;
   bool overrides_stack = false;
@@ -686,7 +665,7 @@ Options parse_with_auto_preset(std::span<const std::string_view> pairs, Options 
   std::filesystem::path auto_preset;
   std::vector<std::pair<int, std::string>> auto_preset_lines;
   bool skip_preset_checkpoint = false;
-  if (allow_auto_preset && !has_preset && !has_active_upscaler) {
+  if (allow_auto_preset && !has_preset && !has_existing_session && !has_active_upscaler) {
     const std::filesystem::path preset_file = resolve_default_preset(default_preset);
     std::error_code ec;
     const bool preset_exists = !preset_file.empty() && std::filesystem::is_regular_file(preset_file, ec);
@@ -700,16 +679,6 @@ Options parse_with_auto_preset(std::span<const std::string_view> pairs, Options 
       if (same_checkpoint(explicit_checkpoint, preset_checkpoint(auto_preset_lines))) {
         // Skip the preset checkpoint line so its schedule layout survives an explicit matching path.
         auto_preset = preset_file;
-        skip_preset_checkpoint = true;
-      } else if (const std::filesystem::path sibling =
-                     find_sibling_preset_for_checkpoint(preset_file, explicit_checkpoint);
-                 !sibling.empty()) {
-        try {
-          auto_preset_lines = read_preset_lines(parse::utf8_from_path(sibling));
-        } catch (const std::exception&) {
-          auto_preset_lines.clear();
-        }
-        auto_preset = sibling;
         skip_preset_checkpoint = true;
       }
     }
