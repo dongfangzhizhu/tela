@@ -414,10 +414,13 @@ class Codecs {
   [[nodiscard]] PrefetchGuard prefetch(std::span<const Stage> stages, int threads = 4) const;
   std::size_t decode_scratch_bytes(int t, int h, int w, int audio_t = 0, AudioMode audio_mode = AudioMode::forced,
                                    AudioWindow audio_window = {}, bool lock_video = false) const;
+  // `audio_trim_frames` > 0 overrides the audio sample trim length (frames of video @ 24 fps) instead of using the
+  // decoded video frame count; the @rh-rollout decode passes the window's full frame span so the audio VAE output
+  // keeps the decode-cut region the limiter/slicer needs.
   Decoded decode_latent(std::span<const float> video, int t, int h, int w,
                         std::span<const float> audio, int audio_t, float audio_scale,
                         Arena& arena, cudaStream_t stream, FrameSink* sink = nullptr,
-                        const std::atomic<bool>* cancel = nullptr) const;
+                        const std::atomic<bool>* cancel = nullptr, int audio_trim_frames = 0) const;
   Decoded decode(const model::Result& result, const model::Request& request, const tela_inputs& inputs,
                  const Geometry& geometry, Arena& arena, cudaStream_t stream,
                  AudioMode audio_mode = AudioMode::forced, AudioWindow audio_window = {},

@@ -7,12 +7,42 @@
 #include "core/perf.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <stdexcept>
 #include <utility>
 
 namespace tela {
 namespace {
+
+struct UploadProf {
+  std::mutex mu;
+  std::uint64_t bytes[3] = {0, 0, 0};
+  double ms[3] = {0, 0, 0};
+  int calls[3] = {0, 0, 0};
+};
+
+UploadProf& upload_prof() {
+  static UploadProf p;
+  return p;
+}
+
+bool upload_profile_enabled() noexcept {
+  static const bool on = std::getenv("TELA_UPLOAD_PROFILE") != nullptr;
+  return on;
+}
+
+void record_upload_prof(int kind_idx, std::size_t bytes, double ms) {
+  if (kind_idx < 0 || kind_idx > 2) return;
+  auto& p = upload_prof();
+  std::lock_guard<std::mutex> lock(p.mu);
+  p.bytes[kind_idx] += bytes;
+  p.ms[kind_idx] += ms;
+  p.calls[kind_idx] += 1;
+}
+
 
 bool can_direct_into(const void* dst, std::size_t off, std::size_t bytes, std::size_t align) noexcept {
   const std::size_t mask = align - 1;
@@ -528,13 +558,22 @@ void PinnedUploader::run_slice(const Job& j, int tid, int nthreads) {
 
 void PinnedUploader::run_job(const Job& job) {
   if (job.bytes == 0) return;
+  const auto t0 = upload_profile_enabled() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+  const int kind_idx = static_cast<int>(job.kind);
+  auto finish_prof = [&] {
+    if (!upload_profile_enabled()) return;
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    record_upload_prof(kind_idx, job.bytes, ms);
+  };
   if (job.kind == JobKind::read_direct && !os::prefers_parallel_direct()) {
     run_slice(job, 0, 1);
+    finish_prof();
     return;
   }
   const std::size_t min_parallel = (job.kind == JobKind::copy_warm) ? k_parallel_min_bytes : k_min_chunk_bytes;
   if (job.bytes < min_parallel || workers_.empty()) {
     run_slice(job, 0, 1);
+    finish_prof();
     return;
   }
   {
@@ -557,6 +596,7 @@ void PinnedUploader::run_job(const Job& job) {
     done_cv_.wait(lock, [this] { return pending_ == 0; });
     worker_err = std::exchange(job_err_, nullptr);
   }
+  finish_prof();
   if (main_err) std::rethrow_exception(main_err);
   if (worker_err) std::rethrow_exception(worker_err);
 }
@@ -629,6 +669,19 @@ void PinnedUploader::release() noexcept {
   std::lock_guard<std::mutex> op_lock(op_mu_);
   stop_workers();
   release_staging_locked();
+  if (upload_profile_enabled()) {
+    auto& p = upload_prof();
+    std::lock_guard<std::mutex> lock(p.mu);
+    const char* names[3] = {"copy_warm", "read_direct", "read_cached"};
+    for (int i = 0; i < 3; ++i) {
+      if (p.calls[i] == 0) continue;
+      const double gibs = double(p.bytes[i]) / double(std::size_t(1) << 30);
+      const double gibs_s = p.ms[i] > 0 ? gibs / (p.ms[i] / 1000.0) : 0.0;
+      std::fprintf(stderr, "upload_profile %s %s calls=%d bytes=%.2f GiB ms=%.1f bw=%.3f GiB/s\n", note_tag_.c_str(),
+                   names[i], p.calls[i], gibs, p.ms[i], gibs_s);
+    }
+    std::fflush(stderr);
+  }
 }
 
 }

@@ -763,7 +763,7 @@ struct Codecs::Impl {
   }
 
   void decode_audio_to(Decoded& out, std::span<const float> audio, int audio_t, float audio_scale, Arena& arena,
-                       cudaStream_t stream) const {
+                       cudaStream_t stream, int trim_frames = 0) const {
     audio_vae::DecoderHostModel& dec = ensure_audio_dec();
     std::vector<float> scaled;
     const float* z_ptr = audio.data();
@@ -776,7 +776,8 @@ struct Codecs::Impl {
     ensure_arena(arena, audio_vae::decode_scratch_bytes(dec, audio_t));
     out.audio = audio_vae::decode(dec, z_ptr, audio_t, arena.at(0), stream);
     out.audio_rate = audio_vae::k_sample_rate;
-    const std::size_t target_samples = std::size_t(std::nearbyint(out.frame_count / 24.0 * audio_vae::k_sample_rate));
+    const int trim = trim_frames > 0 ? trim_frames : out.frame_count;
+    const std::size_t target_samples = std::size_t(std::nearbyint(trim / 24.0 * audio_vae::k_sample_rate));
     if (out.audio.size() > target_samples * 2) out.audio.resize(target_samples * 2);
   }
 
@@ -1522,7 +1523,7 @@ std::size_t Codecs::decode_scratch_bytes(int t, int h, int w, int audio_t, Audio
 Decoded Codecs::decode_latent(std::span<const float> video, int t, int h, int w,
                               std::span<const float> audio, int audio_t, float audio_scale,
                               Arena& arena, cudaStream_t stream, FrameSink* sink,
-                              const std::atomic<bool>* cancel) const {
+                              const std::atomic<bool>* cancel, int audio_trim_frames) const {
   if (t <= 0 || h <= 0 || w <= 0)
     throw std::invalid_argument("decode_latent: video latent dimensions must be positive");
   constexpr std::size_t k_max = std::numeric_limits<std::size_t>::max();
@@ -1548,7 +1549,7 @@ Decoded Codecs::decode_latent(std::span<const float> video, int t, int h, int w,
   out.width = w * 16;
   out.height = h * 16;
   if (audio_t > 0 && !audio.empty()) {
-    impl_->decode_audio_to(out, audio, audio_t, audio_scale, arena, stream);
+    impl_->decode_audio_to(out, audio, audio_t, audio_scale, arena, stream, audio_trim_frames);
     gpu::sync_download(stream);
   }
   impl_->decode_video_to_sink(video, t, h, w, arena, stream, sink, cancel, out);

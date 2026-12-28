@@ -366,6 +366,16 @@ std::vector<LayerPayload> inspect_layers(QuantConfig& cfg, const Safetensors& fi
   return views;
 }
 
+namespace {
+bool q_load_profile() noexcept {
+  static const bool on = std::getenv("TELA_LOAD_PROFILE") != nullptr;
+  return on;
+}
+double& q_prof_upload_ms() { static double v = 0; return v; }
+double& q_prof_prepare_ms() { static double v = 0; return v; }
+std::uint64_t& q_prof_bytes() { static std::uint64_t v = 0; return v; }
+}
+
 linear::Weight upload_layer(detail::Load& l, const Safetensors* src_file, const QuantConfig& cfg,
                             const quant::LinearSpec& sp, const LayerPayload& p, const StagingBufs& stage, void* out_mem,
                             std::vector<HostCopy>* host_copies = nullptr, std::byte* host_blk = nullptr,
@@ -373,6 +383,20 @@ linear::Weight upload_layer(detail::Load& l, const Safetensors* src_file, const 
   auto slice = [&](std::span<const std::byte> span) {
     return src_file ? src_file->slice(span.data(), span.size())
                     : ByteSource{span.data(), span.size(), nullptr, 0};
+  };
+  const bool profile = q_load_profile();
+  auto upload_timed = [&](std::span<DevCopy> copies) {
+    if (!profile) { detail::upload_batch(l, copies); return; }
+    for (const DevCopy& c : copies) q_prof_bytes() += c.src.bytes;
+    const auto t0 = Clock::now();
+    detail::upload_batch(l, copies);
+    q_prof_upload_ms() += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+  };
+  auto prepare_timed = [&](auto&& fn) {
+    if (!profile) { fn(); return; }
+    const auto t0 = Clock::now();
+    fn();
+    q_prof_prepare_ms() += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
   };
   std::vector<DevCopy> batch;
   batch.reserve(6);
@@ -397,7 +421,7 @@ linear::Weight upload_layer(detail::Load& l, const Safetensors* src_file, const 
               : slice(p.scale);
       batch.push_back({out.scale, sc_src});
     }
-    detail::upload_batch(l, batch);
+    upload_timed(batch);
     return out;
   }
   if (p.format == linear::Format::int4) {
@@ -410,9 +434,11 @@ linear::Weight upload_layer(detail::Load& l, const Safetensors* src_file, const 
       batch.push_back({stage.d_ld, slice(p.lora_down)});
       batch.push_back({stage.d_sm, slice(p.smooth)});
     }
-    detail::upload_batch(l, batch);
-    linear::int4::prepare_weight(static_cast<const __half*>(stage.d_ws), skip_lora_down ? nullptr : stage.d_ld,
-                                 skip_lora_down ? nullptr : stage.d_sm, out, l.stream);
+    upload_timed(batch);
+    prepare_timed([&] {
+      linear::int4::prepare_weight(static_cast<const __half*>(stage.d_ws), skip_lora_down ? nullptr : stage.d_ld,
+                                   skip_lora_down ? nullptr : stage.d_sm, out, l.stream);
+    });
     return out;
   }
   const bool has_sm = !p.smooth.empty();
@@ -427,7 +453,7 @@ linear::Weight upload_layer(detail::Load& l, const Safetensors* src_file, const 
     if (!borrow.lora_up) batch.push_back({const_cast<bf16*>(out.lora_up), slice(p.lora_up)});
     if (!skip_lora_down) batch.push_back({stage.d_ld, slice(p.lora_down)});
   }
-  detail::upload_batch(l, batch);
+  upload_timed(batch);
   linear::nvfp4::pack_weight_scales(static_cast<const std::uint8_t*>(stage.d_ws),
                                     const_cast<std::uint8_t*>(out.block_scale), sp.rows, sp.cols, l.stream);
   if (p.rank > 0 && !skip_lora_down) {
@@ -919,6 +945,10 @@ int load_from_views(const QuantConfig& cfg, Model& model, detail::Load& l,
   }
   const double secs = std::chrono::duration<double>(Clock::now() - t_load_start).count();
   const double gib = double(std::filesystem::file_size(src_path)) / double(std::size_t(1) << 30);
+  if (q_load_profile())
+    log("dit_load_profile", std::format("upload_batch={:.1f} ms prepare_weight={:.1f} ms uploaded={:.2f} GiB",
+                                        q_prof_upload_ms(), q_prof_prepare_ms(),
+                                        double(q_prof_bytes()) / double(std::size_t(1) << 30)));
   log_load_summary(cfg, label, src_path, cache_key, views, gib, secs, resident);
   return resident;
 }
@@ -1495,7 +1525,11 @@ int load_quantized_blocks(quant::Format format, Model& model, Load& l, Heap& scr
   const auto blk_gemms = linears.block_gemms();
   const auto specs = build_block_specs(blk_gemms, cfg);
   if (self_contained) {
+    const bool profile = std::getenv("TELA_LOAD_PROFILE") != nullptr;
+    const auto t_ins = Clock::now();
     const auto views = inspect_layers(cfg, l.file, checkpoint, specs);
+    if (profile) log("dit_load_profile", std::format("inspect_layers {:.1f} ms",
+                                                    std::chrono::duration<double, std::milli>(Clock::now() - t_ins).count()));
     return load_from_views(cfg, model, l, l.checkpoint_owner, checkpoint, scratch, opts, specs, views,
                            effective_budget_bytes, adaln_value_bytes, adaln_stage_bytes, adaln_factor_bytes,
                            t_load_start, cfg.is_nvfp4() ? "loaded" : "self-contained", {}, expected_branch_bytes,

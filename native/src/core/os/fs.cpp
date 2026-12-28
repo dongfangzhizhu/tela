@@ -136,6 +136,8 @@ struct MappedFile::DirectState {
   void* cached_handle = nullptr;
   std::once_flag cache_once;
   bool warm_cached = false;
+  std::once_flag cold_fit_once;
+  bool cold_use_cached = false;
 #else
   int direct_fd = -1;
 #  ifdef __linux__
@@ -615,7 +617,49 @@ bool MappedFile::prefers_cached_read() const noexcept {
 }
 
 bool MappedFile::prefers_cached_read_cold() const noexcept {
-#ifdef __linux__
+#ifdef _WIN32
+  // NO_BUFFERING bypasses the OS page cache and readahead. On volumes where that path is slower than a
+  // cached overlapped read (HDDs, virtual/network volumes), cold loads pay a large penalty if they always
+  // pick direct I/O. Probe once per file on a cold region and keep the faster path.
+  if (!direct_ || size_ == 0 || path_.empty()) return false;
+  std::call_once(direct_->cold_fit_once, [&] {
+    try {
+      const std::size_t align = direct_align_bytes();
+      if (align == 0) {
+        direct_->cold_use_cached = true;
+        return;
+      }
+      const std::size_t off = (size_ / 4) & ~(align - 1);
+      const std::size_t probe = std::min<std::size_t>(std::size_t(8) << 20, size_ - off) & ~(align - 1);
+      if (off >= size_ || probe < align) {
+        direct_->cold_use_cached = true;
+        return;
+      }
+      const std::size_t alloc_bytes = probe + align;
+      std::byte* raw = static_cast<std::byte*>(alloc_host(alloc_bytes));
+      if (!raw) {
+        direct_->cold_use_cached = true;
+        return;
+      }
+      const std::size_t skew = (align - (reinterpret_cast<std::uintptr_t>(raw) & (align - 1))) & (align - 1);
+      std::byte* aligned = raw + skew;
+      auto measure = [&](bool cached) -> double {
+        const auto t0 = std::chrono::steady_clock::now();
+        if (cached) read_cached(off, aligned, probe);
+        else read_direct(off, aligned, probe);
+        return std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count();
+      };
+      // Read direct first so it does not warm the page cache for the cached probe.
+      const double direct_ns = measure(false);
+      const double cached_ns = measure(true);
+      direct_->cold_use_cached = cached_ns <= direct_ns;
+      free_host(raw, alloc_bytes);
+    } catch (...) {
+      direct_->cold_use_cached = true;
+    }
+  });
+  return direct_->cold_use_cached;
+#elif defined(__linux__)
   if (is_wddm_host()) return false;
   if (!direct_ || size_ == 0 || path_.empty()) return false;
   std::call_once(direct_->cache_fit_once, [&] {

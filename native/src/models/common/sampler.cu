@@ -65,6 +65,67 @@ __global__ void cfg_combine_kernel(float* __restrict__ cond, const float* __rest
   }
 }
 
+namespace {
+
+__device__ __forceinline__ std::uint32_t rh_mix(std::uint32_t x) {
+  x ^= x >> 16;
+  x *= 0x7feb352dU;
+  x ^= x >> 15;
+  x *= 0x846ca68bU;
+  x ^= x >> 16;
+  return x;
+}
+
+__device__ __forceinline__ float rh_normal(std::uint64_t seed, int step, int stream_id, std::uint32_t idx) {
+  const std::uint32_t base = std::uint32_t(seed) ^ rh_mix(std::uint32_t(seed >> 32) + 0x9e3779b9U);
+  const std::uint32_t s = rh_mix(base ^ (std::uint32_t(step) * 0x85ebca6bU) ^
+                                 (std::uint32_t(stream_id) * 0xc2b2ae35U));
+  const std::uint32_t h1 = rh_mix(s ^ idx);
+  const std::uint32_t h2 = rh_mix((s + 0x165667b1U) ^ (idx * 0x27d4eb2fU));
+  const float u1 = fmaxf(float(h1 >> 8) * (1.f / 16777216.f), 1e-7f);
+  const float u2 = float(h2 >> 8) * (1.f / 16777216.f);
+  return sqrtf(-2.f * logf(u1)) * __cosf(6.283185307179586f * u2);
+}
+
+__device__ __forceinline__ float rh_seam_sigma(int frame, int mild) {
+  const float g = frame == 0 ? 0.50f : frame == 1 ? 0.45f : frame == 2 ? 0.38f : frame == 3 ? 0.30f
+                  : frame == 4 ? 0.24f : frame == 5 ? 0.18f : 0.15f;
+  return mild ? fmaxf(g, 0.28f) : g;
+}
+
+}  // namespace
+
+__global__ void rh_history_video_kernel(float* __restrict__ x_in, const float* __restrict__ hist, int channels,
+                                        int frames, int video_t, int video_h, int video_w, int mild, int step,
+                                        std::uint64_t seed) {
+  const std::size_t hw = std::size_t(video_h) * std::size_t(video_w);
+  const std::size_t per_channel = std::size_t(frames) * hw;
+  const std::size_t total = std::size_t(channels) * per_channel;
+  for (std::size_t i = blockIdx.x * std::size_t(blockDim.x) + threadIdx.x; i < total; i += gridDim.x * std::size_t(blockDim.x)) {
+    const std::size_t c = i / per_channel;
+    const std::size_t rem = i - c * per_channel;
+    const int f = int(rem / hw);
+    const float s = rh_seam_sigma(f, mild);
+    const float n = rh_normal(seed, step, 0, std::uint32_t(i));
+    const std::size_t dst = (c * std::size_t(video_t) + std::size_t(f)) * hw + (rem - std::size_t(f) * hw);
+    x_in[dst] = (1.f - s) * hist[i] + s * n;
+  }
+}
+
+__global__ void rh_history_audio_kernel(float* __restrict__ x_in_audio, const float* __restrict__ hist, int lanes,
+                                        int frames, int audio_t, float ratio, int mild, int step,
+                                        std::uint64_t seed) {
+  const std::size_t total = std::size_t(lanes) * std::size_t(frames);
+  const float a_act = mild ? 0.28f : 0.15f;
+  for (std::size_t i = blockIdx.x * std::size_t(blockDim.x) + threadIdx.x; i < total; i += gridDim.x * std::size_t(blockDim.x)) {
+    const std::size_t lane = i / std::size_t(frames);
+    const int f = int(i - lane * std::size_t(frames));
+    const float n = rh_normal(seed, step, 1, std::uint32_t(i));
+    const float token = (1.f - a_act) * hist[i] + a_act * n;
+    x_in_audio[lane * std::size_t(audio_t) + std::size_t(f)] = token * ratio;
+  }
+}
+
 void copy_floats(const float* from, float* to, std::size_t floats, cudaStream_t stream) {
   if (from != to && floats > 0)
     CUDA_CHECK(cudaMemcpyAsync(to, from, floats * sizeof(float), cudaMemcpyDeviceToDevice, stream));
@@ -442,6 +503,28 @@ void linear(float* x, const float* d0, const float* d1, const float* d2, const f
 void cfg_combine(float* cond_in_out, const float* uncond, float cfg_scale, std::size_t floats, cudaStream_t stream) {
   if (floats == 0 || cfg_scale <= 1.f) return;
   cfg_combine_kernel<<<blocks_for(floats, k_threads), k_threads, 0, stream>>>(cond_in_out, uncond, cfg_scale, floats);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void rh_history_input(float* x_in, const RhHistoryInput& p, cudaStream_t stream) {
+  if (x_in == nullptr) return;
+  auto grid = [](std::size_t total) {
+    const std::size_t blocks = (total + k_threads - 1) / k_threads;
+    return int(std::min<std::size_t>(std::max<std::size_t>(blocks, 1), 65535));
+  };
+  if (p.hist_video != nullptr && p.video_frames > 0 && p.video_channels > 0 && p.video_h > 0 && p.video_w > 0 &&
+      p.video_t >= p.video_frames) {
+    const std::size_t total = std::size_t(p.video_channels) * std::size_t(p.video_frames) *
+                              std::size_t(p.video_h) * std::size_t(p.video_w);
+    rh_history_video_kernel<<<grid(total), k_threads, 0, stream>>>(
+        x_in, p.hist_video, p.video_channels, p.video_frames, p.video_t, p.video_h, p.video_w, p.mild, p.step, p.seed);
+  }
+  if (p.hist_audio != nullptr && p.audio_frames > 0 && p.audio_lanes > 0 && p.audio_t >= p.audio_frames) {
+    const std::size_t total = std::size_t(p.audio_lanes) * std::size_t(p.audio_frames);
+    rh_history_audio_kernel<<<grid(total), k_threads, 0, stream>>>(
+        x_in + p.video_floats, p.hist_audio, p.audio_lanes, p.audio_frames, p.audio_t, p.audio_ratio, p.mild, p.step,
+        p.seed);
+  }
   CUDA_CHECK(cudaGetLastError());
 }
 

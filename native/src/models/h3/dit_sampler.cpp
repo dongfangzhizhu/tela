@@ -88,6 +88,29 @@ void mask_input_at(const Request& request, const Latents& latents, const EvalPoi
   steps::mask_input(x, latents.noise, latents.clean, latents.mask, x_in, latents.video_floats, latents.floats,
                     video_aug, audio_factor, stream,
                     diff_threshold_for_step(request.sigmas, eval.step, request.diff_diffusion, false));
+  if (request.rh_history.active) {
+    const RhHistory& rh = request.rh_history;
+    steps::RhHistoryInput p;
+    p.video_channels = latent_channels;
+    p.video_frames = rh.video_frames;
+    p.video_t = request.video_t;
+    p.video_h = request.video_h;
+    p.video_w = request.video_w;
+    p.hist_video = latents.rh_hist_video;
+    p.audio_lanes = audio_in * audio_streams;
+    p.audio_frames = rh.audio_frames;
+    p.audio_t = request.audio_t;
+    p.hist_audio = latents.rh_hist_audio;
+    p.video_floats = latents.video_floats;
+    const float sigma_v = std::max(eval.sigma, 1e-6f);
+    const float carry = request.audio_scale == 1.f ? 1.f
+                                                    : shift_sigma(sigma_v, request.shift_video, request.shift_audio) / sigma_v;
+    p.audio_ratio = 1.f / carry;
+    p.mild = rh.mild_for_step(eval.step) ? 1 : 0;
+    p.step = eval.step;
+    p.seed = rh.seed;
+    steps::rh_history_input(x_in, p, stream);
+  }
 }
 
 void init_render_tables(Model& model, const Request& request, const plan::Settings& attention, cudaStream_t stream) {
@@ -107,8 +130,8 @@ void init_render_tables(Model& model, const Request& request, const plan::Settin
   std::vector<std::int32_t> audio_head_t(b.audio_head_t ? std::size_t(eval_count) * b.audio_head_stride : 0, 0);
   for (int idx = 0; idx < eval_count; ++idx) {
     const EvalPoint& ev = evals[std::size_t(idx)];
-    const Modulation mod =
-        assign_modulation(request, ev.sigma, diff_threshold_for_step(request.sigmas, ev.step, request.diff_diffusion));
+    const Modulation mod = assign_modulation(
+        request, step_view(request, ev), diff_threshold_for_step(request.sigmas, ev.step, request.diff_diffusion));
     std::copy(mod.timesteps.begin(), mod.timesteps.end(), t.begin() + std::size_t(idx) * b.timesteps);
     std::copy(mod.ranges.begin(), mod.ranges.end(), ranges.begin() + std::size_t(idx) * b.range_count);
     if (b.row_mod)
@@ -499,6 +522,10 @@ void upload_request_inputs(Model& model, const Request& request, cudaStream_t st
   upload(b.cond_video, request.cond_video, stream);
   upload(b.cond_audio, request.cond_audio, stream);
   if (b.control_latent != nullptr) upload(b.control_latent, request.control_latent, stream);
+  if (request.rh_history.active && latents.rh_hist_video != nullptr)
+    upload(latents.rh_hist_video, request.rh_history.video, stream);
+  if (request.rh_history.active && latents.rh_hist_audio != nullptr)
+    upload(latents.rh_hist_audio, request.rh_history.audio, stream);
 }
 
 struct StepCacheRunner {
@@ -773,8 +800,8 @@ DitShape make_dit_shape(const Request& request, std::span<const EvalPoint> evals
   bool has_video_head_t = request.force_video_head_t;
   bool has_audio_head_t = request.force_audio_head_t;
   for (const EvalPoint& ev : evals) {
-    const Modulation mod =
-        assign_modulation(request, ev.sigma, diff_threshold_for_step(request.sigmas, ev.step, request.diff_diffusion));
+    const Modulation mod = assign_modulation(
+        request, step_view(request, ev), diff_threshold_for_step(request.sigmas, ev.step, request.diff_diffusion));
     s.timesteps = std::max(s.timesteps, int(mod.timesteps.size()));
     s.range_count = std::max(s.range_count, int(mod.ranges.size()));
     s.use_row_mod = s.use_row_mod || mod.use_row_mod;
@@ -788,8 +815,8 @@ DitShape make_dit_shape(const Request& request, std::span<const EvalPoint> evals
     u_req.layout = request.layout_uncond;
     u_req.layout_no_kf = request.layout_uncond_no_kf;
     for (const EvalPoint& ev : evals) {
-      const Modulation u_mod =
-          assign_modulation(u_req, ev.sigma, diff_threshold_for_step(u_req.sigmas, ev.step, u_req.diff_diffusion));
+      const Modulation u_mod = assign_modulation(
+          u_req, step_view(u_req, ev), diff_threshold_for_step(u_req.sigmas, ev.step, u_req.diff_diffusion));
       s.step_ranges_cap = std::max(s.step_ranges_cap, int(u_mod.ranges.size()));
       s.use_row_mod = s.use_row_mod || u_mod.use_row_mod;
     }
@@ -835,6 +862,10 @@ void layout_dit_slots(const Model& model, const DitShape& s, const Request* requ
   slots.add(b.latents.clean, s.floats, setup, head);
   slots.add(b.latents.mask, s.has_mask ? s.floats : 0, setup, head);
   slots.add(b.latents.step_noise, s.has_step_noise ? s.floats : 0, setup, head);
+  if (request != nullptr && request->rh_history.active) {
+    slots.add(b.latents.rh_hist_video, request->rh_history.video.size(), setup, head);
+    slots.add(b.latents.rh_hist_audio, request->rh_history.audio.size(), setup, head);
+  }
   slots.add(b.text_states, std::size_t(s.text) * text_dim, setup, inputs);
   slots.add(b.cond_video, s.cond_video, setup, head);
   slots.add(b.cond_audio, s.cond_audio, setup, head);
@@ -1493,6 +1524,15 @@ bool has_heterogeneous_va_mask(const Request& request) noexcept {
 
 plan::Settings effective_step_attention(const Request& request, const plan::Settings& attention, bool log_disable) {
   plan::Settings out = attention;
+  if (request.rh_history.active &&
+      (out.step_cache != plan::StepCache::off || out.ref_cache != plan::RefCache::off || out.reuse_blocks > 0)) {
+    out.step_cache = plan::StepCache::off;
+    out.ref_cache = plan::RefCache::off;
+    out.ref_cache_mask = 0;
+    out.reuse_blocks = 0;
+    out.reuse_adaptive = false;
+    if (log_disable) perf::state().note("rh_history_disable", "history rows disable step/ref caches");
+  }
   if (out.step_cache == plan::StepCache::liteca) {
     const int steps = request.sigmas.size() >= 2 ? int(request.sigmas.size()) - 1 : 0;
     const char* reason = nullptr;
@@ -1641,12 +1681,15 @@ Result render(Model& model, const Request& request, const plan::Settings& attent
   const float* out_src = (request.stop_after_step > 0) ? b.denoised : b.x;
   result.video.resize(video_floats);
   result.audio.resize(floats - video_floats);
+  if (request.stop_after_step > 0) result.video_state.resize(video_floats);
   if (request.stop_after_step > 0 && floats > video_floats) result.audio_state.resize(floats - video_floats);
   {
     gpu::StreamSyncGuard d2h_guard{stream};
     CUDA_CHECK(cudaMemcpyAsync(result.video.data(), out_src, video_floats * sizeof(float), cudaMemcpyDeviceToHost, stream));
     if (!result.audio.empty())
       CUDA_CHECK(cudaMemcpyAsync(result.audio.data(), out_src + video_floats, result.audio.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
+    if (!result.video_state.empty())
+      CUDA_CHECK(cudaMemcpyAsync(result.video_state.data(), b.x, result.video_state.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
     if (!result.audio_state.empty())
       CUDA_CHECK(cudaMemcpyAsync(result.audio_state.data(), b.x + video_floats, result.audio_state.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
     plan::sync(model.plan);

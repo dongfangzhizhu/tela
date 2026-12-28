@@ -205,32 +205,55 @@ tiers once the shifted knot list is passed explicitly (`--shift 12/3 --knots ...
 
 `split_idx` maps to `stage1_stop_after_step`; stage 2 receives the remaining knots and re-noises at
 `full[split_idx]` (`noise_scaling` + audio carry). Stage 1 resolution for `768x1344` is `512x896` for
-all three tiers (RH `pass1_resolution`). RH `mild_steps` / `fix_hist_euler` act only on history rows
-(`HISTORY_VIDEO=7`, `HISTORY_AUDIO=37`) of windows that have a previous window; tela's single-window
-path (`--frames`) has no history rows, so these flags are no-ops for window 0. tela has its own
-multi-window mode (`--window-frames/--window-overlap/--window-blend`), but it does not port RH's
-history-row pinning/mild sigma schedule.
+all three tiers (RH `pass1_resolution`).
 
-1-Pass Rollout (`two_pass=False`, 4-NFE direct) is the plain `--size 768x1344 --knots <4-step>` run.
+### M4 — native RH multi-window rollout (done)
 
-### Performance baseline (`tools/rh_h3/bench_tiers.py`, RTX 4090 24 GB, 2026-12-28)
+`--rh-rollout <seconds>` renders `ceil(seconds/5)` consecutive 5 s windows using RH's geometry and
+history schedule, without tela's generic `--window-frames` mode:
 
-All cases: `--frames 73 --seed 1000 --audio generate --vram-budget 24gb`, checkpoint
-`rh_h3_infinite_exp4c_g080_tela_w4a4_native.safetensors` (11.0 GiB), LBH-2D upscaler,
-`dit=w4a8 text=int4 vae-video-dec=int8`, prompt "cafe / rainy window" (identical to the parity run).
-Each case is a cold process (weight load included); frame generation is 3.0 s output, 768x1344.
+- `native/src/models/h3/rh_rollout.{h,cpp}`: window geometry for 37 and 42 latent frames
+  (124/141 decoded frames, 207/235 audio ticks), shifted RH knots, mild-step plans for 1-pass 4-NFE
+  and 2+2 / 3+3 / 4+4, history video/audio extraction, bilinear history resize for stage 1,
+  5-frame seam tail blend, lookahead audio limiter, and audio slice offsets.
+- `native/src/models/common/sampler.{h,cu}`, `native/src/models/h3/dit.{h,cpp}`:
+  `rh_history_input` re-noises the leading 7 video frames and 37 audio frames with RH's
+  `GRAD_BASE` ramp and mild floor, and `assign_modulation` writes RH's history label timesteps.
+  Fix A is enforced by `mask_output_kernel` pinning history rows to clean; Fix B is the
+  `rh_history_input` rewrite of `x_in`.
+- `native/src/models/h3/pipeline.cpp`, `pipeline/internal.h`, `pipeline/upscale.cpp`, `dit_sampler.cpp`:
+  `render_rh_rollout` drives the window loop, hands off the Euler state (`Result::video_state`) from
+  stage 1 to the upscaler, re-noises the carried audio state for stage 2, and decodes/blends/limits
+  the assembled result once at the end.
+- `native/tests/cpu/models/h3_rh_rollout.cpp`: CPU unit test registered as `h3_rh_rollout`.
 
-| case | NFE (low/hi) | sample_ms | upscale_ms | decode_ms | DiT s | VAE s | load s | total s | peak VRAM |
-|---|---|---|---|---|---|---|---|---|---|
-| 1pass-4nfe (768x1344 direct) | 4 / 0 | 15185.1 | — | 4310.1 | 15.01 | 4.31 | 82.57 | 102.39 | 16.30 GiB |
-| 2+2 (512x896 -> 768x1344) | 2 / 2 | 10222.1 | 346.6 | 3468.9 | 10.09 | 3.47 | 79.00 | 93.35 | 16.30 GiB |
-| 3+3 (512x896 -> 768x1344) | 3 / 3 | 15070.1 | 328.3 | 3457.6 | 14.92 | 3.46 | 78.23 | 97.49 | 16.30 GiB |
-| 4+4 (512x896 -> 768x1344) | 4 / 4 | 19880.7 | 334.7 | 3598.8 | 19.75 | 3.60 | 78.65 | 102.86 | 16.30 GiB |
+History-row noise uses a deterministic hash-RNG seeded by window and step, so it is reproducible but
+not bit-exact with RH's `torch.Generator` stream.
+
+### Load optimization (done)
+
+`TELA_LOAD_PROFILE` and `TELA_UPLOAD_PROFILE` attribute the 78.47 s checkpoint load to
+`PinnedUploader::upload_batch` spending 64.89 s in `FILE_FLAG_NO_BUFFERING` reads at 0.145 GiB/s.
+`MappedFile::prefers_cached_read_cold` now probes direct versus cached reads once per file on a cold
+region and keeps the faster path. On this volume the cached path reaches 5.0 to 5.7 GiB/s warm and
+0.70 GiB/s cold, cutting the paired 5 s rollout from 116.71 s to 40.96 s.
+
+### Performance
+
+Full numbers, before/after comparisons, and reproduction commands are in
+[`docs/RH_H3_INFINITE_PERF_REPORT.md`](../../docs/RH_H3_INFINITE_PERF_REPORT.md).
+
+Legacy single-window baseline at commit `336e4fb`, 73 frames at 768x1344, 3.0 s output:
+
+| case | NFE (low/hi) | sample_ms | upscale_ms | decode_ms | load s | total s | peak VRAM |
+|---|---|---|---|---|---|---|---|
+| 1pass-4nfe | 4 / 0 | 15185.1 | — | 4310.1 | 82.57 | 102.39 | 16.30 GiB |
+| 2+2 | 2 / 2 | 10222.1 | 346.6 | 3468.9 | 79.00 | 93.35 | 16.30 GiB |
+| 3+3 | 3 / 3 | 15070.1 | 328.3 | 3457.6 | 78.23 | 97.49 | 16.30 GiB |
+| 4+4 | 4 / 4 | 19880.7 | 334.7 | 3598.8 | 78.65 | 102.86 | 16.30 GiB |
 
 2+2 cuts DiT time 32.8% vs full-resolution 4-NFE (10.09 s vs 15.01 s), matching RH's reported
-`-31.3%` DiT for 2+2. Outputs: `converted/_perf/perf_{1pass-4nfe,2+2,3+3,4+4}.mp4` (3.18 / 4.25 /
-4.76 / 3.83 MB) plus `perf_2+2_directckpt.mp4` from the direct-quantized checkpoint; frames at 1.5 s
-inspected clean.
+`-31.3%` DiT for 2+2.
 
 ### Legacy direct encoder (kept for reference only)
 
@@ -248,9 +271,10 @@ Tools:
 - `convert_rh_to_tela.py` — legacy direct requantizer (deprecated, see above)
 - `build_bf16_from_rh.py` — RH NVFP4 -> BF16 tela source checkpoint (feeds `tela quantize`)
 - `make_hybrid.py`, `compare_checkpoints.py`, `verify_conversion.py` — debugging helpers
-- `bench_tiers.py` — sequential 1-Pass / 2+2 / 3+3 / 4+4 render benchmark + log parser
+- `bench_tiers.py` — sequential 1-Pass / 2+2 / 3+3 / 4+4 and `--rh-rollout` render benchmark + log parser
 
-Remaining gaps vs RH: RH's multi-window history-row schedule (mild sigmas, Fix A/B, 37/42-frame
-windows, audio limiter, tail blend) is not ported; tela uses its own windowing. RH's NVFP4-RHT16
-tensor-core GEMM is sm_120-only and not available on sm_89. Full-Hessian calibration
-(`--capture-hessians` -> `--hessians`) is available in tela but was not calibrated for this model.
+Remaining gaps vs RH: NVFP4-RHT16 tensor-core GEMM is sm_120/sm_121-only and unavailable on sm_89;
+the RH file is decoded natively at `tela quantize` load time instead. Full-Hessian calibration
+(`--capture-hessians` -> `--hessians`) is available in tela but was not run for this model, since it
+requires the original PyTorch model and its calibration corpus. History-row Gaussian noise is
+reproducible via hash-RNG, not bit-exact with RH's `torch.Generator`.

@@ -83,6 +83,9 @@ struct TwoStagePlan {
   int stage2_windows = 1;
   float split_sigma = 0.f;
   bool skip_stage1_dit = false;
+  // RH rollout (`--rh-rollout`): stage1 hands off the Euler sampler state (RH `v1`) rather than the x0 estimate, and
+  // stage2 re-noises the carried audio state like RH's `a2_in = (1-sa0)*a1 + sa0*noise`.
+  bool state_handoff = false;
 };
 
 struct RenderState {
@@ -247,5 +250,32 @@ void pack_request_from_encoded(const model::Options& opts, model::Model& model, 
 bool run_latent_upscale_handoff(const model::Options& opts, model::Model& model, engine::Codecs& codecs,
                                 model::Result& stage1_res, cudaStream_t stream, RenderState& s,
                                 engine::RenderResult& out);
+
+// RH-H3-Infinite multi-window rollout (`--rh-rollout <seconds>`). Each window is rendered through the normal single
+// render path with an optional per-stage history patch (Fix A/B history rows + mild sigma labels).
+struct RhStageHistory {
+  // Compact [channels][frames][h][w] video history (frames = 7) at this stage's latent resolution.
+  std::vector<float> video;
+  // Compact [lanes][frames] audio history (frames = 37) in RH audio-latent space.
+  std::vector<float> audio;
+};
+
+struct RhStagePatch {
+  bool active = false;
+  bool with_history = false;
+  bool skip_decode = false;
+  bool skip_summary = false;
+  RhStageHistory stage1;
+  RhStageHistory stage2;
+  bool has_stage2 = false;
+  std::vector<std::uint8_t> mild_stage1, mild_stage2;
+  std::uint64_t seed_stage1 = 0, seed_stage2 = 0;
+};
+
+// Injects RH history rows into a packed request: zero masks + clean copies for the first 7 video latent frames
+// (stage-resolution history) and the first 37 audio frames of every lane, re-noised initial state for the video
+// history rows, and the RH `<RhHistory>` selector/mild-step table used by mask_input and assign_modulation.
+void apply_rh_history(model::Request& req, const RhStageHistory& hist, std::span<const std::uint8_t> mild,
+                      std::uint64_t seed);
 
 }

@@ -29,13 +29,16 @@
 #include "models/h3/ref_lora.h"
 #include "models/h3/refmod.h"
 #include "models/h3/request.h"
+#include "models/h3/rh_rollout.h"
 #include "models/h3/video_vae.h"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <format>
 #include <initializer_list>
@@ -714,6 +717,15 @@ class H3Pipeline final : public engine::Pipeline {
 
   engine::RenderResult render_stream(const tela_inputs& in, const engine::RenderIO& io, cudaStream_t stream,
                                      tela_progress_fn fn, void* ctx) override {
+    if (options_.rh_rollout()) return render_rh_rollout(in, io, stream, fn, ctx);
+    return render_core(in, io, stream, fn, ctx, nullptr);
+  }
+
+ private:
+  // Single render pass. When `rh` is non-null (RH multi-window rollout) the packed stage requests receive the RH
+  // history rows (Fix A/B) and mild sigma labels, and decode/summary are handled by the rollout driver.
+  engine::RenderResult render_core(const tela_inputs& in, const engine::RenderIO& io, cudaStream_t stream,
+                                   tela_progress_fn fn, void* ctx, const models::h3::RhStagePatch* rh) {
     if (io.source != nullptr)
       throw engine::ValidationError("h3: streaming FrameSource is not supported", "source");
     if (!is_ready_)
@@ -767,6 +779,8 @@ class H3Pipeline final : public engine::Pipeline {
                                 codecs.has_resident_text() ? 0 : text_encoder::estimate_host_bytes(options_.text_encoder, options_.text_precision),
                                 stream, "encode_evict");
         models::h3::run_conditioning_and_pack(options_, model_, codecs, cache_, stream, s, out);
+        if (rh != nullptr && rh->active && rh->with_history)
+          models::h3::apply_rh_history(s.request, rh->stage1, rh->mild_stage1, rh->seed_stage1);
         if (!options_.save_request.empty()) {
           if (s.wplan.is_windowed())
             throw engine::ValidationError(
@@ -782,7 +796,7 @@ class H3Pipeline final : public engine::Pipeline {
     ensure_dit_loaded(stream, fn, ctx);
     if (fn) s.relay.base.resident_blocks = model_.resident_blocks;
 
-    const bool skip_decode = options_.skips_decode();
+    const bool skip_decode = options_.skips_decode() || (rh != nullptr && rh->skip_decode);
     auto start_decode_prefetch = [&]() -> engine::Codecs::PrefetchGuard {
       if (in.request || skip_decode) return {};
       std::vector<engine::Stage> stages;
@@ -815,6 +829,8 @@ class H3Pipeline final : public engine::Pipeline {
       s.two_stage.active = false;
       prep_guard = start_decode_prefetch();
       if (run_stage2) {
+        if (rh != nullptr && rh->active && rh->with_history)
+          models::h3::apply_rh_history(s.request, rh->stage2, rh->mild_stage2, rh->seed_stage2);
         const double s1_refiner = dit_result.refiner_ms, s1_sample = out.sample_ms, s1_restore = out.restore_ms;
         std::vector<double> s1_steps = std::move(dit_result.step_ms);
         std::optional<engine::ScopedProgressBand> s2_band;
@@ -850,9 +866,308 @@ class H3Pipeline final : public engine::Pipeline {
     out.step_ms = std::move(dit_result.step_ms);
 
     const double dit_ms = dit_result.refiner_ms + std::accumulate(out.step_ms.begin(), out.step_ms.end(), 0.0);
-    emit_summary(model_, in, s, decoded, out, dit_ms, since_ms(start));
+    if (rh == nullptr || !rh->skip_summary) emit_summary(model_, in, s, decoded, out, dit_ms, since_ms(start));
     return out;
   }
+
+  // RH-H3-Infinite uninterrupted rollout (`--rh-rollout <seconds>`): N = ceil(seconds/5) 5 s windows, each rendered
+  // through render_core with RH's 37/42-frame latent geometry, history-row schedule (Fix A/B) and mild sigmas, then
+  // decoded after all DiT windows with the 5-latent-frame decode cut, 5-frame seam cross-fade, lookahead audio limiter
+  // and per-window audio slicing (mirrors `H3TwoPassEngine.render_one_pass_rollout`).
+  engine::RenderResult render_rh_rollout(const tela_inputs& in, const engine::RenderIO& io, cudaStream_t stream,
+                                         tela_progress_fn fn, void* ctx) {
+    if (io.source != nullptr)
+      throw engine::ValidationError("rh-rollout: streaming FrameSource is not supported", "rh-rollout");
+    // `io.sink` is ignored: RH rollout needs the whole window decoded before the seam cross-fade, audio limiter and
+    // audio slice, so the final frames/audio are returned in `RenderResult` for the CLI to encode.
+    if (in.request) throw engine::ValidationError("rh-rollout: a saved request input is not supported", "rh-rollout");
+    if (!is_ready_)
+      throw std::runtime_error("the engine has no weights loaded: the last tela_set failed, set valid options again");
+    if (!model_.weights.has_audio)
+      throw engine::ValidationError("rh-rollout: --rh-rollout needs a checkpoint with an audio stream", "rh-rollout");
+    const auto conflict = [](const char* flag) {
+      throw engine::ValidationError(std::string("rh-rollout: cannot be combined with --") + flag, "rh-rollout");
+    };
+    if (options_.pack.sampler != model::Sampler::lcm) conflict("sampler (rh-rollout needs --sampler lcm)");
+    if (options_.pack.audio_mode != engine::AudioMode::generate) conflict("audio (rh-rollout needs --audio generate)");
+    if (options_.window_frames != 0) conflict("window-frames");
+    if (options_.stop_after_step > 0) conflict("stop-after-step");
+    if (options_.pack.resume_step > 0) conflict("resume-step");
+    if (options_.pack.denoise < 1.f - 1e-6f) conflict("denoise");
+    if (options_.pack.is_lock_video || !options_.dub.empty()) conflict("dub");
+    if (!options_.canvas.empty() || !options_.mask.empty()) conflict("canvas/mask");
+    if (!options_.guide_clips.empty()) conflict("extend");
+    if (!options_.first_frame.empty() || !options_.last_frame.empty()) conflict("first-frame/last-frame");
+    if (!options_.controlnet.empty()) conflict("controlnet");
+    if (!options_.dwd_adapter.empty()) conflict("dwd-adapter");
+    if (!options_.save_request.empty()) conflict("save-request");
+    if (options_.pack.is_remake || options_.pack.is_facefix) conflict("remake/facefix");
+    if (options_.pack.has_audio_window()) conflict("audio window");
+    if (!options_.refmods.empty()) conflict("refmod");
+    if (options_.pack.keyframe_until > 0.f) conflict("keyframe-until");
+    if (!options_.pack.guidance.is_default()) conflict("guidance/slg");
+    if (options_.spectral.active()) conflict("spectral");
+    if (!options_.pack.is_prompt_guide(0) && !engine::input_guides(in, options_.pack.audio_mode).empty())
+      conflict("guide/reference inputs are not supported yet");
+    if (in.cfg_scale > 1.0f) conflict("cfg > 1.0");
+
+    const bool two_pass = options_.latent_upscaler.active();
+    if (two_pass) {
+      const auto& lu = options_.latent_upscaler;
+      if (lu.mode != model::LatentUpscaleMode::split || !lu.has_checkpoint() || lu.same_size)
+        throw engine::ValidationError("rh-rollout: --latent-upscaler must use a split tier (:2+2, :3+3 or :4+4)",
+                                      "rh-rollout");
+      if (lu.split_sigma > 0.f)
+        throw engine::ValidationError("rh-rollout: explicit :split=<sigma> is not supported", "rh-rollout");
+      if (lu.stage2_sampler && *lu.stage2_sampler != model::Sampler::lcm)
+        throw engine::ValidationError("rh-rollout: :sampler must be lcm for RH tiers", "rh-rollout");
+      const bool known = (lu.stage1_steps == 2 && lu.stage2_steps == 2) ||
+                         (lu.stage1_steps == 3 && lu.stage2_steps == 3) ||
+                         (lu.stage1_steps == 4 && lu.stage2_steps == 4);
+      if (!known)
+        throw engine::ValidationError("rh-rollout: supported two-pass tiers are 2+2, 3+3 and 4+4", "rh-rollout");
+    }
+    const int s1 = two_pass ? options_.latent_upscaler.stage1_steps : 4;
+    const int s2 = two_pass ? options_.latent_upscaler.stage2_steps : 0;
+    const int total_steps = two_pass ? s1 + s2 : 4;
+    const std::vector<float> knots = model::rh_shifted_knots(total_steps, options_.pack.shift_video);
+    if (options_.has_explicit_knots && int(options_.pack.knots.size()) - 1 != total_steps)
+      throw engine::ValidationError(
+          std::format("rh-rollout: explicit --knots has {} steps, expected the RH {}-step schedule",
+                      int(options_.pack.knots.size()) - 1, total_steps),
+          "rh-rollout");
+    const model::RhMildPlan mild = model::rh_mild_plan(two_pass, s1, s2);
+
+    const double seconds = options_.rh_rollout_seconds;
+    const int n_windows = std::max(1, int(std::ceil(seconds / 5.0)));
+    const int target_frames = int(std::llround(seconds * 24.0));
+    const int base_w = in.width, base_h = in.height;
+    if (base_w <= 0 || base_h <= 0)
+      throw engine::ValidationError("rh-rollout: --size <WxH> is required", "rh-rollout");
+    int target_w = base_w, target_h = base_h;
+    if (two_pass) {
+      const auto [w2, h2] = models::h3::resolve_upscale_target_size(options_.latent_upscaler, base_w, base_h);
+      target_w = w2, target_h = h2;
+    }
+    const int h1 = base_h / 16, w1 = base_w / 16;
+    const int h2 = target_h / 16, w2 = target_w / 16;
+    if (h1 <= 0 || w1 <= 0 || h2 <= 0 || w2 <= 0 || (h1 % 2) != 0 || (w1 % 2) != 0 || (h2 % 2) != 0 || (w2 % 2) != 0)
+      throw engine::ValidationError("rh-rollout: --size and the upscale target must be multiples of 32 with even latent "
+                                    "dimensions",
+                                    "rh-rollout");
+
+    const auto saved_knots = options_.pack.knots;
+    const bool saved_explicit_knots = options_.has_explicit_knots;
+    const float saved_prefix_aug = options_.pack.prefix_noise_aug;
+    options_.pack.knots = knots;
+    options_.has_explicit_knots = true;
+    options_.pack.prefix_noise_aug = 0.f;
+    ScopeGuard restore_options{[&] {
+      options_.pack.knots = saved_knots;
+      options_.has_explicit_knots = saved_explicit_knots;
+      options_.pack.prefix_noise_aug = saved_prefix_aug;
+    }};
+
+    const auto start = Clock::now();
+    if (cancel_flag_ && cancel_flag_->load(std::memory_order_acquire)) throw std::runtime_error("render cancelled");
+    engine::RenderResult out;
+    std::vector<float> hist_video;  // compact [24][7][h2][w2]
+    std::vector<float> hist_audio;  // compact [64][37] in RH audio-latent space
+    struct RhWindowResult {
+      std::vector<float> latent, audio;
+      std::vector<double> step_ms;
+      int lt = 0, h = 0, w = 0, audio_t = 0;
+      double sample_ms = 0.0, encode_ms = 0.0, pack_ms = 0.0, restore_ms = 0.0, decode_ms = 0.0;
+    };
+    std::vector<RhWindowResult> windows;
+    windows.reserve(std::size_t(n_windows));
+    log("rh_rollout", std::format("windows={} duration={:g}s frames={} size={}x{} stage1={}x{} two_pass={} steps={}+{} knots={} "
+                                  "mild1={} mild2={}",
+                                  n_windows, seconds, target_frames, target_w, target_h, base_w, base_h,
+                                  two_pass ? "yes" : "no", two_pass ? s1 : 1, s2, total_steps, int(mild.stage1.size()),
+                                  int(mild.stage2.size())));
+    double agg_encode_ms = 0.0, agg_pack_ms = 0.0, agg_sample_ms = 0.0, agg_restore_ms = 0.0;
+    std::size_t peak_bytes = 0;
+    for (int wi = 0; wi < n_windows; ++wi) {
+      if (cancel_flag_ && cancel_flag_->load(std::memory_order_acquire)) throw std::runtime_error("render cancelled");
+      const bool is_w0 = wi == 0;
+      const int lt = is_w0 ? 37 : 42;
+      const model::RhWindowSpec spec = model::rh_window_spec(lt);
+      tela_inputs win_in = in;
+      win_in.frames = spec.total_frames;
+      win_in.seed = in.seed + std::uint64_t(wi) * 1000;
+      models::h3::RhStagePatch patch;
+      patch.active = true;
+      patch.with_history = !is_w0;
+      patch.skip_decode = true;
+      patch.skip_summary = true;
+      patch.has_stage2 = two_pass;
+      patch.mild_stage1 = mild.stage1;
+      patch.mild_stage2 = mild.stage2;
+      patch.seed_stage1 = win_in.seed + 10;
+      patch.seed_stage2 = win_in.seed + 600;
+      if (!is_w0) {
+        patch.stage1.video = model::rh_resize_history_video(hist_video, model::latent_channels,
+                                                            model::k_rh_history_video_frames, h2, w2, h1, w1);
+        patch.stage2.video = hist_video;
+        patch.stage1.audio = hist_audio;
+        patch.stage2.audio = hist_audio;
+      }
+      const auto w0 = Clock::now();
+      engine::RenderResult win_out = render_core(win_in, {}, stream, fn, ctx, &patch);
+      const double window_ms = since_ms(w0);
+      if (win_out.latent.empty() || win_out.audio_latent.empty())
+        throw std::runtime_error("rh-rollout: window " + std::to_string(wi) + " produced no latent output");
+      if (win_out.latent_t != lt || win_out.latent_h != h2 || win_out.latent_w != w2)
+        throw std::runtime_error(std::format("rh-rollout: window {} latent geometry {}x{}x{} does not match {}x{}x{}", wi,
+                                             win_out.latent_c, win_out.latent_t, win_out.latent_h, win_out.latent_w,
+                                             model::latent_channels, lt, h2, w2));
+      RhWindowResult res;
+      res.latent = std::move(win_out.latent);
+      res.audio = std::move(win_out.audio_latent);
+      res.lt = lt, res.h = h2, res.w = w2;
+      res.audio_t = win_out.audio_latent_shape[2] > 0 ? win_out.audio_latent_shape[2] : spec.audio_frames;
+      res.step_ms = std::move(win_out.step_ms);
+      res.sample_ms = win_out.sample_ms, res.encode_ms = win_out.encode_ms, res.pack_ms = win_out.pack_ms;
+      res.restore_ms = win_out.restore_ms;
+      hist_audio = model::rh_extract_history_audio(res.audio, res.audio_t, 1.f, model::k_rh_history_audio_frames);
+      hist_video = model::rh_extract_history_video(res.latent, model::latent_channels, lt, h2, w2,
+                                                    model::k_rh_history_video_frames);
+      if (hist_video.size() != std::size_t(model::latent_channels) * model::k_rh_history_video_frames *
+                                    std::size_t(h2) * std::size_t(w2) ||
+          hist_audio.size() != std::size_t(model::audio_in) * model::audio_streams *
+                                   model::k_rh_history_audio_frames)
+        throw std::runtime_error("rh-rollout: history extraction failed for window " + std::to_string(wi));
+      agg_encode_ms += win_out.encode_ms, agg_pack_ms += win_out.pack_ms, agg_sample_ms += win_out.sample_ms;
+      agg_restore_ms += win_out.restore_ms;
+      peak_bytes = std::max(peak_bytes, win_out.peak_bytes);
+      out.sample_ms += win_out.sample_ms;
+      log("rh_window",
+          std::format("wi={} lt={} frames={} audio_t={} seed={} with_hist={} sample_ms={:.1f} window_ms={:.1f} peak_vram={:.2f}GiB",
+                      wi, lt, spec.total_frames, res.audio_t, win_in.seed, !is_w0, win_out.sample_ms, window_ms,
+                      double(win_out.peak_bytes) / double(std::size_t(1) << 30)));
+      windows.push_back(std::move(res));
+    }
+
+    const auto dec_start = Clock::now();
+    const std::size_t frame_bytes = std::size_t(target_w) * std::size_t(target_h) * 3;
+    std::vector<std::uint8_t> all_frames;
+    all_frames.reserve(std::size_t(std::max(1, target_frames)) * frame_bytes);
+    std::vector<float> all_audio;
+    std::vector<float> prev_tail;
+    int cur_f = 0;
+    std::string vae_label;
+    {
+      engine::Codecs& codecs = ensure_codecs(stream);
+      ScopeGuard finish_decode{[&] { codecs.finish_decode(); }};
+      const int max_audio_t = model::rh_window_spec(42).audio_frames;
+      const std::size_t decode_scratch =
+          codecs.decode_scratch_bytes(37, h2, w2, max_audio_t, engine::AudioMode::generate, {}, false);
+      const std::size_t decode_host_need = decode_host_need_bytes(37, 37, h2 * 16, w2 * 16, max_audio_t, false);
+      plan_eviction_for_phase(gpu::Phase::decode, decode_scratch > model_.arena.capacity() ? decode_scratch : 0,
+                              decode_host_need, stream, "decode_evict");
+      models::h3::release_dit_host_pins(model_, stream);
+      if (decode_host_need > 0) gpu::require_host_memory(decode_host_need, "h3 decoded video frames");
+      const std::size_t hw = std::size_t(h2) * std::size_t(w2);
+      for (int wi = 0; wi < n_windows; ++wi) {
+        if (cancel_flag_ && cancel_flag_->load(std::memory_order_acquire)) throw std::runtime_error("render cancelled");
+        RhWindowResult& w = windows[std::size_t(wi)];
+        const bool is_w0 = wi == 0, is_last = wi == n_windows - 1;
+        const model::RhWindowSpec ws = model::rh_window_spec(w.lt);
+        const int lo = is_w0 ? 0 : 5;
+        const int cut = is_w0 ? 0 : model::k_rh_decode_cut;
+        const int ef = is_w0 ? (is_last ? ws.total_frames : ws.w0_emit_frames)
+                             : (is_last ? ws.emit_frames + 5 : ws.emit_frames);
+        const int t_dec = w.lt - lo;
+        std::vector<float> slice(std::size_t(model::latent_channels) * std::size_t(t_dec) * hw);
+        for (int c = 0; c < model::latent_channels; ++c) {
+          const float* src = w.latent.data() + (std::size_t(c) * std::size_t(w.lt) + std::size_t(lo)) * hw;
+          std::memcpy(slice.data() + std::size_t(c) * std::size_t(t_dec) * hw, src,
+                      std::size_t(t_dec) * hw * sizeof(float));
+        }
+        const auto d0 = Clock::now();
+        engine::Decoded dec = codecs.decode_latent(slice, t_dec, w.h, w.w, w.audio, w.audio_t, 1.f, model_.arena, stream,
+                                                   nullptr, cancel_flag_, ws.total_frames);
+        w.decode_ms = since_ms(d0);
+        vae_label = dec.vae_label;
+        if (dec.frame_count < ef || dec.frames.size() < std::size_t(ef) * frame_bytes)
+          throw std::runtime_error("rh-rollout: decoded window shorter than its emit span");
+        std::vector<std::uint8_t> seg(dec.frames.begin(), dec.frames.begin() + std::size_t(ef) * frame_bytes);
+        if (!is_w0 && !prev_tail.empty() && ef >= model::k_rh_tail_frames)
+          model::rh_tail_blend(seg.data(), prev_tail.data(), model::k_rh_tail_frames, int(frame_bytes));
+        if (!is_last && dec.frame_count >= ef + model::k_rh_tail_frames) {
+          const std::size_t off = std::size_t(ef) * frame_bytes;
+          prev_tail.resize(std::size_t(model::k_rh_tail_frames) * frame_bytes);
+          for (std::size_t i = 0; i < prev_tail.size(); ++i) prev_tail[i] = float(dec.frames[off + i]);
+        } else {
+          prev_tail.clear();
+        }
+        all_frames.insert(all_frames.end(), seg.begin(), seg.end());
+        const std::vector<float> wlim = model::rh_lookahead_limiter(dec.audio, model::k_rh_audio_target, 1023);
+        const int samples = int(dec.audio.size() / 2);
+        const model::RhAudioSlice sl = model::rh_audio_slice(cur_f, ef, cut, samples, 24, 32000);
+        if (sl.offset < 0 || sl.count < 0) throw std::runtime_error("rh-rollout: invalid audio slice");
+        const std::ptrdiff_t off = std::min<std::ptrdiff_t>(sl.offset, std::ptrdiff_t(samples));
+        const std::ptrdiff_t avail = std::clamp<std::ptrdiff_t>(std::ptrdiff_t(samples) - off, 0, sl.count);
+        if (sl.count - avail >= 1600) throw std::runtime_error("rh-rollout: decoded audio shorter than the window slice");
+        if (avail > 0)
+          all_audio.insert(all_audio.end(), wlim.begin() + 2 * off, wlim.begin() + 2 * (off + avail));
+        all_audio.insert(all_audio.end(), std::size_t(2) * std::size_t(sl.count - avail), 0.f);
+        cur_f += ef;
+      }
+    }
+    if (target_frames > 0 && int(all_frames.size() / frame_bytes) > target_frames)
+      all_frames.resize(std::size_t(target_frames) * frame_bytes);
+
+    out.frames = std::move(all_frames);
+    out.frame_count = int(out.frames.size() / frame_bytes);
+    out.width = target_w, out.height = target_h;
+    out.fps = 24.f;
+    out.audio = std::move(all_audio);
+    out.audio_rate = 32000;
+    out.decode_ms = since_ms(dec_start);
+    out.encode_ms = agg_encode_ms, out.pack_ms = agg_pack_ms;
+    out.restore_ms = agg_restore_ms;
+    out.peak_bytes = std::max({peak_bytes, mapped_vram_bytes(model_), engine::current_vram_used_bytes(options_.device)});
+    if (!options_.is_oneshot && model_.profile.residency == gpu::Residency::park) park_heaps(model_, stream);
+    for (const RhWindowResult& w : windows) {
+      out.step_ms.insert(out.step_ms.end(), w.step_ms.begin(), w.step_ms.end());
+    }
+    if (!windows.empty()) {
+      out.latent = std::move(windows.back().latent);
+      out.latent_c = model::latent_channels;
+      out.latent_t = windows.back().lt, out.latent_h = windows.back().h, out.latent_w = windows.back().w;
+    }
+    out.streamed_output = false;
+
+    const double total_ms = since_ms(start);
+    const double dit_ms = agg_sample_ms;
+    engine::RenderLine line{.name = "rh-rollout",
+                            .output_s = out.frame_count / 24.0,
+                            .megapixels = double(target_w) * double(target_h) / (1024.0 * 1024.0),
+                            .total_s = total_ms / 1000.0,
+                            .dit_s = dit_ms / 1000.0,
+                            .frames = out.frame_count};
+    line.encode_s = agg_encode_ms / 1000.0, line.decode_s = out.decode_ms / 1000.0, line.vae = vae_label;
+    notice(engine::render_line(line));
+    perf::state().emit({.streamed_blocks = model::block_count - model_.resident_blocks,
+                        .total_blocks = model::block_count,
+                        .cc = model_.profile.facts.cc,
+                        .enc_ms = agg_encode_ms,
+                        .dit_ms = dit_ms,
+                        .vae_ms = out.decode_ms,
+                        .total_ms = total_ms,
+                        .load_ms = agg_restore_ms,
+                        .peak_vram_bytes = out.peak_bytes});
+    log("rh_rollout",
+        std::format("done windows={} frames={} audio_samples={} encode_ms={:.1f} pack_ms={:.1f} dit_ms={:.1f} decode_ms={:.1f} "
+                    "total_ms={:.1f} peak_vram={:.2f}GiB",
+                    n_windows, out.frame_count, int(out.audio.size() / 2), agg_encode_ms, agg_pack_ms, dit_ms, out.decode_ms,
+                    total_ms, double(out.peak_bytes) / double(std::size_t(1) << 30)));
+    return out;
+  }
+
+ public:
 
   void set_cancel_flag(const std::atomic<bool>* flag) noexcept override { cancel_flag_ = flag; }
   void set_progress_tracker(engine::ProgressBandTracker* tracker) noexcept override { progress_tracker_ = tracker; }
@@ -1567,6 +1882,57 @@ void quantize_model(const engine::Options& common, const fs::path& out_path, cud
 }
 
 namespace models::h3 {
+
+void apply_rh_history(model::Request& req, const RhStageHistory& hist, std::span<const std::uint8_t> mild,
+                      std::uint64_t seed) {
+  constexpr int frames_v = model::k_rh_history_video_frames;
+  constexpr int frames_a = model::k_rh_history_audio_frames;
+  const int t = req.video_t, h = req.video_h, w = req.video_w;
+  const int channels = model::latent_channels;
+  if (t < frames_v || h <= 0 || w <= 0)
+    throw std::runtime_error("rh-rollout: packed request is too short for RH video history rows");
+  const std::size_t video_floats =
+      std::size_t(channels) * std::size_t(t) * std::size_t(h) * std::size_t(w);
+  const std::size_t expect_v =
+      std::size_t(channels) * std::size_t(frames_v) * std::size_t(h) * std::size_t(w);
+  if (hist.video.size() != expect_v)
+    throw std::runtime_error(
+        std::format("rh-rollout: video history has {} values, expected {} ({}x{} frames at {}x{})", hist.video.size(),
+                    expect_v, channels, frames_v, h, w));
+  // Fix A/B: history rows are pinned clean rows (mask 0 -> denoised = clean) and re-noised by rh_history_input.
+  req.clean_video.resize(video_floats, 0.f);
+  req.mask_video.resize(video_floats, 1.f);
+  const std::size_t hw = std::size_t(h) * std::size_t(w);
+  for (int c = 0; c < channels; ++c) {
+    const std::size_t dst = std::size_t(c) * std::size_t(t) * hw;
+    const std::size_t src = std::size_t(c) * std::size_t(frames_v) * hw;
+    std::copy_n(hist.video.data() + src, std::size_t(frames_v) * hw, req.clean_video.data() + dst);
+    std::fill_n(req.mask_video.data() + dst, std::size_t(frames_v) * hw, 0.f);
+  }
+  const int lanes = model::audio_in * model::audio_streams;
+  const std::size_t audio_floats = std::size_t(lanes) * std::size_t(req.audio_t);
+  if (req.audio_t < frames_a || hist.audio.size() != std::size_t(lanes) * std::size_t(frames_a))
+    throw std::runtime_error(
+        std::format("rh-rollout: audio history has {} values, expected {} ({} lanes x {} frames, audio_t={})",
+                    hist.audio.size(), std::size_t(lanes) * std::size_t(frames_a), lanes, frames_a, req.audio_t));
+  req.clean_audio.resize(audio_floats, 0.f);
+  req.mask_audio.resize(audio_floats, 1.f);
+  const float audio_scale = req.audio_scale > 0.f ? req.audio_scale : 1.f;
+  for (int lane = 0; lane < lanes; ++lane) {
+    const std::size_t dst = std::size_t(lane) * std::size_t(req.audio_t);
+    const std::size_t src = std::size_t(lane) * std::size_t(frames_a);
+    for (int f = 0; f < frames_a; ++f) req.clean_audio[dst + std::size_t(f)] = hist.audio[src + std::size_t(f)] * audio_scale;
+    std::fill_n(req.mask_audio.data() + dst, frames_a, 0.f);
+  }
+  req.diff_diffusion = false;
+  req.rh_history.active = true;
+  req.rh_history.video_frames = frames_v;
+  req.rh_history.audio_frames = frames_a;
+  req.rh_history.video = hist.video;
+  req.rh_history.audio = hist.audio;
+  req.rh_history.mild_steps.assign(mild.begin(), mild.end());
+  req.rh_history.seed = seed;
+}
 
 void reset_graph_cache(model::Model& model, cudaStream_t stream, bool trim) noexcept {
   if (model.graph_cache) {

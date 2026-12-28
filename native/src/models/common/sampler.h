@@ -143,6 +143,26 @@ void linear(float* x, const float* d0, const float* d1, const float* d2, const f
             StepCoeffs coeffs, cudaStream_t stream);
 void cfg_combine(float* cond_in_out, const float* uncond, float cfg_scale, std::size_t floats, cudaStream_t stream);
 
+// RH-H3-Infinite history-row input: rewrites the leading history video frames and audio frames of x_in with
+// `(1 - s_act) * history + s_act * eps`, where s_act follows RH's per-frame seam ramp (0.50..0.15, or the mild
+// max(.,0.28) variant) and eps is deterministic hash-RNG Gaussian noise seeded by `seed` and `step`.
+struct RhHistoryInput {
+  int video_channels = 24;
+  int video_frames = 0;
+  int video_t = 0, video_h = 0, video_w = 0;
+  const float* hist_video = nullptr;  // compact [video_channels][video_frames][video_h][video_w]
+  int audio_lanes = 0;
+  int audio_frames = 0;
+  int audio_t = 0;
+  const float* hist_audio = nullptr;  // compact [audio_lanes][audio_frames], RH audio-latent space
+  std::size_t video_floats = 0;
+  float audio_ratio = 1.f;            // sigma_v / sigma_a (inverse of tela's audio carry)
+  int mild = 0;
+  int step = 0;
+  std::uint64_t seed = 0;
+};
+void rh_history_input(float* x_in, const RhHistoryInput& p, cudaStream_t stream);
+
 }
 
 }

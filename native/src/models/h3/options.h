@@ -88,6 +88,10 @@ struct Options : engine::Options {
   engine::WindowBlend window_blend{};
   std::filesystem::path dwd_adapter;
   LatentUpscalerSpec latent_upscaler;
+  // RH-H3-Infinite uninterrupted rollout (`--rh-rollout <seconds>`): ceil(seconds/5) 5 s windows with RH's 37/42-frame
+  // latent geometry, history-row schedule (Fix A/B), seam sigmas and tail blend. 0 disables.
+  double rh_rollout_seconds = 0.0;
+  bool rh_rollout() const noexcept { return rh_rollout_seconds > 0.0; }
   int stop_after_step = 0;
   bool stop_preview = false;
   std::filesystem::path save_request;

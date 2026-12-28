@@ -410,6 +410,11 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
     const std::string low = ascii_lower(trim(value));
     if (low == "off" || low == "none") options.latent_upscaler = {};
     else options.latent_upscaler = parse_latent_upscaler_spec(key, value);
+  } else if (key == "rh-rollout") {
+    const double seconds = positive<double>(key, value, value);
+    if (!(seconds > 0.0 && seconds <= 120.0))
+      fail(key, value, "must be a duration in (0, 120] seconds (RH 5 s windows, up to 24 windows)");
+    options.rh_rollout_seconds = seconds;
   } else if (key == "stop-after-step") {
     options.stop_after_step = parse_nonneg_int(key, value);
   } else if (key == "stop-preview") {
@@ -667,6 +672,7 @@ std::span<const engine::OptionDef> option_defs() noexcept {
       {"refmod", K::model_asset, H::bare_model_id, R::none, "refmods", true},
       {"dwd-adapter", K::model_asset, H::deny, R::none, "diffusion_models"},
       {"latent-upscaler", K::model_asset, H::bare_model_id, R::none, "latent_upscale_models", false, false, true},
+      {"rh-rollout", K::number, H::allow},
       {"stop-after-step", K::integer, H::deny, R::latent_only},
       {"stop-preview", K::flag, H::deny, R::latent_only},
       {"save-request", K::host_path, H::deny},

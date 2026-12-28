@@ -433,6 +433,7 @@ void check_two_stage_upfront(const model::Options& opts, const model::Model& mod
                                   "extend");
   s.two_stage = plan_two_stage_schedule(opts, model.weights.head);
   s.two_stage.skip_stage1_dit = (opts.latent_upscaler.mode == model::LatentUpscaleMode::refvsr && s.canvas.active);
+  s.two_stage.state_handoff = opts.rh_rollout() && opts.latent_upscaler.mode == model::LatentUpscaleMode::split;
   const auto [w2, h2] = s.canvas.refvsr_framing.active
                             ? std::pair<int, int>{s.canvas.refvsr_framing.stage2_width,
                                                   s.canvas.refvsr_framing.stage2_height}
@@ -532,10 +533,14 @@ bool run_latent_upscale_handoff(const model::Options& opts, model::Model& model,
   const int w2 = s.two_stage.target_width / 16;
 
   const bool standalone_refvsr = s.two_stage.skip_stage1_dit;
+  const std::span<const float> stage1_video =
+      (s.two_stage.state_handoff && !stage1_res.video_state.empty())
+          ? std::span<const float>(stage1_res.video_state)
+          : std::span<const float>(stage1_res.video);
   std::vector<float> video_up;
   if (opts.latent_upscaler.same_size) {
     model.liteca_cache.reset();
-    video_up = std::move(stage1_res.video);
+    video_up.assign(stage1_video.begin(), stage1_video.end());
     s.upscale_ms = 0.0;
     log("latent_upscaler", std::format("mode=same_size src={}x{} t={} ms=0.0", w1 * 16, h1 * 16, t));
   } else {
@@ -564,7 +569,7 @@ bool run_latent_upscale_handoff(const model::Options& opts, model::Model& model,
     exec.vae_checkpoint = !opts.video_vae.empty() ? opts.video_vae : opts.video_vae_decode;
 
     const std::span<const float> lr_video = standalone_refvsr ? std::span<const float>(s.canvas.encoded.latent)
-                                                              : std::span<const float>(stage1_res.video);
+                                                              : stage1_video;
     const auto up_t0 = Clock::now();
     {
       ScopeGuard clear_up_arena{[&] {
@@ -686,9 +691,24 @@ bool run_latent_upscale_handoff(const model::Options& opts, model::Model& model,
   const std::size_t eff_budget = effective_budget_bytes(model, opts.device, opts.vram_budget_bytes);
   pack_request_from_encoded(opts, model, codecs, enc2, s.stage2_has_guide, s.stage2_is_pcrg,
                             s.stage2_gazes ? &*s.stage2_gazes : nullptr, s.stage2_gaze_ms, eff_budget, stream, s, out);
-  apply_split_audio_carry(opts.latent_upscaler.mode, s.eff_pack.audio_mode, s1_stop, stage1_res.audio_state,
-                          stage1_step_noise_audio, s.wplan.is_windowed() ? s.wpacked.base_request : s.request,
-                          s.eff_pack.audio_window);
+  model::Request& s2 = s.wplan.is_windowed() ? s.wpacked.base_request : s.request;
+  const bool rh_audio_renoise =
+      s.two_stage.state_handoff && opts.latent_upscaler.mode == model::LatentUpscaleMode::split &&
+      !stage1_res.audio_state.empty() && s2.audio.size() == stage1_res.audio_state.size() &&
+      s2.noise_audio.size() == stage1_res.audio_state.size() && !s2.sigmas.empty();
+  if (rh_audio_renoise) {
+    // RH stage2 audio input `a2_in = (1 - sa0) * a1 + sa0 * na` with `sa0` the audio sigma at the split; the tela
+    // audio state is the RH state scaled by sigma_v / sigma_a, so the re-noised state is
+    // `(1 - sa0) * audio_state + sigma_v0 * na`.
+    const float sv0 = s2.sigmas.front();
+    const float sa0 = s2.audio_scale == 1.f ? sv0 : model::shift_sigma(sv0, s2.shift_video, s2.shift_audio);
+    for (std::size_t i = 0; i < s2.audio.size(); ++i)
+      s2.audio[i] = (1.f - sa0) * stage1_res.audio_state[i] + sv0 * s2.noise_audio[i];
+  } else {
+    apply_split_audio_carry(opts.latent_upscaler.mode, s.eff_pack.audio_mode, s1_stop, stage1_res.audio_state,
+                            stage1_step_noise_audio, s2, s.eff_pack.audio_window);
+  }
+  (void)s1_stop;
   if (!s.wplan.is_windowed()) {
     s.request.dwd_adapter = opts.dwd_adapter;
     s.request.stop_after_step = 0;

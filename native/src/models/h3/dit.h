@@ -61,6 +61,22 @@ struct ControlNet;
 struct LiteCaPass;
 namespace hessian { class Capture; struct LayerSpec; }
 
+// RH-H3-Infinite multi-window history rows (leading 7 video latent frames / 37 audio frames).
+// `video` is compact [latent_channels][video_frames][h][w] and `audio` is compact [audio_lanes][audio_frames] in RH's
+// unscaled audio-latent space. `mild_steps` holds one flag per request step (1 = mild seam sigmas).
+struct RhHistory {
+  bool active = false;
+  int video_frames = 0;
+  int audio_frames = 0;
+  std::vector<float> video;
+  std::vector<float> audio;
+  std::vector<std::uint8_t> mild_steps;
+  std::uint64_t seed = 0;
+  bool mild_for_step(int step) const noexcept {
+    return step >= 0 && std::size_t(step) < mild_steps.size() && mild_steps[std::size_t(step)] != 0;
+  }
+};
+
 struct Request {
   layout::Layout layout;
   std::vector<__nv_bfloat16> text;
@@ -99,6 +115,7 @@ struct Request {
   std::vector<float> control_latent;
   std::vector<float> dial_shift;
   engine::ControlSchedule control;
+  RhHistory rh_history;
 
   bool has_cfg() const noexcept { return cfg_scale > 1.0f && !text_uncond.empty() && layout_uncond.rows > 0; }
   bool use_no_kf_layout(float sigma) const noexcept {
@@ -120,12 +137,16 @@ struct StepView {
   const layout::Layout* layout = nullptr;
   int video_h = 0, video_w = 0;
   StepSigmas sigmas;
+  int step = -1;
 };
 
 StepView step_view(const Request& request, const EvalPoint& eval);
 
 struct Result {
-  std::vector<float> video, audio, audio_state;
+  // `video`/`audio` hold the sampled state at sigma 0 normally, or the denoised x0 estimate when `stop_after_step` is
+  // set. `video_state`/`audio_state` hold the raw sampler state at the stop sigma so RH two-stage handoff can carry
+  // the Euler state (RH's `v1`) instead of the x0 estimate.
+  std::vector<float> video, audio, audio_state, video_state;
   double refiner_ms = 0;
   std::vector<double> step_ms;
   std::vector<std::uint8_t> dwd_frames;
@@ -226,6 +247,8 @@ struct Latents {
   float* clean = nullptr;
   float* mask = nullptr;
   float* step_noise = nullptr;
+  float* rh_hist_video = nullptr;
+  float* rh_hist_audio = nullptr;
   std::size_t video_floats = 0, floats = 0;
 };
 

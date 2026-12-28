@@ -947,6 +947,15 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
   using linear::Format;
 
   const auto t_load_start = std::chrono::steady_clock::now();
+  const bool profile = std::getenv("TELA_LOAD_PROFILE") != nullptr;
+  const auto mark = [&](const char* phase, std::chrono::steady_clock::time_point& prev) {
+    if (profile) {
+      const auto now = std::chrono::steady_clock::now();
+      log("dit_load_profile", std::format("{} {:.1f} ms", phase,
+                                          std::chrono::duration<double, std::milli>(now - prev).count()));
+      prev = now;
+    }
+  };
   auto owner = std::make_shared<Safetensors>(checkpoint);
   const Safetensors& file = *owner;
   const bool self_contained_w4a4 = is_self_contained_w4a4(file);
@@ -983,6 +992,8 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
   const H3Linears h3_lin = linears_for(has_audio, pdd.steps, has_audio ? pdd.audio_steps : 1);
   const ResidencyPlan plan =
       plan_dit_residency(model, l, h3_lin, stack, w4a4, self_contained_w4a4 || self_contained_nvfp4);
+  auto t_phase = std::chrono::steady_clock::now();
+  mark("preflight_plan", t_phase);
 
   Heap scratch;
   void* ref_out_stage = nullptr;
@@ -1046,6 +1057,7 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
     l.fold_scratch = nullptr, l.fold_scratch_bytes = 0;
   }
 
+  mark("non_block_weights", t_phase);
   model.heap.align_granularity();
   w.non_block_bytes = model.heap.used();
 
@@ -1059,8 +1071,10 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
     log("adapter_overlay", std::format("applied {} weight overrides from {}", l.overlay_hits,
                                        w4a4.adapter_overlay.filename().string()));
   }
+  mark("stream_dit_blocks", t_phase);
   uploader.drain();
   gpu::sync_setup(stream);
+  mark("drain_sync", t_phase);
   if (os::plan_host_tier(file.total_bytes(), 0, cuda::probe_host_budget(model.heap.device())) == os::HostTier::disk) {
     file.advise_dontneed();
     os::trim_working_set(std::size_t(256) << 20);

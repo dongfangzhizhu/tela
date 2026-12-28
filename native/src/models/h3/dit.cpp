@@ -891,7 +891,7 @@ std::vector<hessian::LayerSpec> default_dit_layers(int blocks) {
 
 StepView step_view(const Request& request, const EvalPoint& eval) {
   return {&request.active_layout(eval.sigma), request.video_h, request.video_w,
-          {eval.sigma, eval.sigma, eval.sigma_next, eval.sigma_next}};
+          {eval.sigma, eval.sigma, eval.sigma_next, eval.sigma_next}, eval.step};
 }
 
 Modulation assign_modulation(const Request& request, float sigma, float diff_threshold) {
@@ -904,12 +904,32 @@ Modulation assign_modulation(const Request& request, const StepView& view, float
   const float sigma_audio = std::max(view.sigmas.audio, 1e-6f);
   const float t_v = 1.f - sigma_v;
   const float t_a = 1.f - shift_sigma(sigma_audio, request.shift_video, request.shift_audio);
-  const std::vector<float> video_rows_t =
+  std::vector<float> video_rows_t =
       video_row_timesteps(request.mask_video, request.video_t, view.video_h, view.video_w, t_v, sigma_v,
                           pinned_video_timestep(request.prefix_noise_aug, sigma_v, k_visual_pin), diff_threshold);
-  const std::vector<float> audio_frames_t =
+  std::vector<float> audio_frames_t =
       frame_timesteps(request.mask_audio, request.audio_t, std::size_t(audio_in) * audio_streams, t_a, 1.f - t_a,
                       std::max(t_a, k_audio_pin));
+  if (request.rh_history.active && view.step >= 0) {
+    const RhHistory& rh = request.rh_history;
+    const bool mild = rh.mild_for_step(view.step);
+    const int rpf = (view.video_h / patch) * (view.video_w / patch);
+    if (!video_rows_t.empty() && rh.video_frames > 0 && rpf > 0) {
+      static constexpr float k_grad_base[7] = {0.50f, 0.45f, 0.38f, 0.30f, 0.24f, 0.18f, 0.15f};
+      const int frames = std::min(rh.video_frames, 7);
+      for (int f = 0; f < frames; ++f) {
+        const float g = k_grad_base[f];
+        const float label = 1.f - (mild ? std::max(g, 0.35f) : g);
+        const int lo = f * rpf, hi = std::min(int(video_rows_t.size()), (f + 1) * rpf);
+        for (int i = lo; i < hi; ++i) video_rows_t[std::size_t(i)] = label;
+      }
+    }
+    if (!audio_frames_t.empty() && rh.audio_frames > 0) {
+      const float label = 1.f - (mild ? 0.35f : 0.15f);
+      const int frames = std::min(int(audio_frames_t.size()), rh.audio_frames);
+      for (int i = 0; i < frames; ++i) audio_frames_t[std::size_t(i)] = label;
+    }
+  }
   const float video = active_stream_timestep(video_rows_t, t_v);
   const float audio = active_stream_timestep(audio_frames_t, t_a);
 
