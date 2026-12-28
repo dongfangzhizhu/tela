@@ -27,6 +27,11 @@ struct LatentUpscalerConfig {
   int groups = 32;
   float gn_eps = 1e-5f;
   bool has_spatial_residual = false;
+  bool lbh2d = false;
+  int embed_dim = 0;
+  int embed_freq = 0;
+  int tier_dim = 0;
+  int temporal_every = 2;
   std::vector<UpscalerBlockKind> in_blocks;
   std::vector<UpscalerBlockKind> out_blocks;
   std::size_t resident_weight_bytes = 0;

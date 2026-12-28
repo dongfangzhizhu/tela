@@ -23,8 +23,15 @@ using namespace tela;
 
 void verify_checkpoint(const fs::path& ckpt, cudaStream_t stream) {
   const auto cfg = model::LatentUpscaler::probe(ckpt);
-  require(cfg.in_channels == 24 && cfg.channels == 512 && cfg.emb_channels == 64 && cfg.temporal_kernel == 5,
-          "real checkpoint dims");
+  if (cfg.lbh2d) {
+    require(cfg.in_channels == 24 && cfg.channels == 640 && cfg.embed_dim == 128 && cfg.embed_freq == 16 &&
+                cfg.tier_dim == 32 && cfg.temporal_kernel == 5 && cfg.in_blocks.size() == 12 &&
+                cfg.out_blocks.size() == 12,
+            "LBH-2D checkpoint dims");
+  } else {
+    require(cfg.in_channels == 24 && cfg.channels == 512 && cfg.emb_channels == 64 && cfg.temporal_kernel == 5,
+            "real checkpoint dims");
+  }
 
   constexpr int k_t = 22, k_h1 = 24, k_w1 = 14, k_h2 = 48, k_w2 = 28;
   std::mt19937 rng(42);
@@ -75,6 +82,48 @@ void verify_checkpoint(const fs::path& ckpt, cudaStream_t stream) {
               ckpt.filename().string().c_str(), out_res16.size(), psnr, cos_sim, max_abs);
 }
 
+std::vector<float> read_ref_bin(const fs::path& p, std::size_t count) {
+  std::FILE* f = std::fopen(p.string().c_str(), "rb");
+  require(f != nullptr, "open LBH-2D reference bin");
+  std::vector<float> v(count);
+  const std::size_t got = std::fread(v.data(), sizeof(float), count, f);
+  std::fclose(f);
+  require(got == count, "read LBH-2D reference bin size");
+  return v;
+}
+
+void verify_lbh2d_reference(const fs::path& ckpt, cudaStream_t stream) {
+  const char* in_env = std::getenv("TELA_LBH2D_REF_IN");
+  const char* out_env = std::getenv("TELA_LBH2D_REF_OUT");
+  if (!in_env || !*in_env || !out_env || !*out_env) return;
+  constexpr int k_t = 3, k_h1 = 4, k_w1 = 6, k_h2 = 6, k_w2 = 9;
+  const std::size_t in_n = std::size_t(24) * k_t * k_h1 * k_w1;
+  const std::size_t out_n = std::size_t(24) * k_t * k_h2 * k_w2;
+  const auto ref_in = read_ref_bin(in_env, in_n);
+  const auto ref_out = read_ref_bin(out_env, out_n);
+  model::UpscaleExecOpts o{};
+  o.force_resident = true;
+  o.force_slab = 16;
+  const auto out = model::LatentUpscaler::upscale(ckpt, ref_in, k_t, k_h1, k_w1, k_h2, k_w2, o, stream);
+  require(out.size() == out_n, "LBH-2D reference output size");
+  double dot = 0.0, na = 0.0, nb = 0.0, diff2 = 0.0, max_abs = 0.0, ref_max = 0.0;
+  for (std::size_t i = 0; i < out_n; ++i) {
+    require(std::isfinite(out[i]), "LBH-2D reference finite output");
+    const double a = out[i], b = ref_out[i];
+    dot += a * b;
+    na += a * a;
+    nb += b * b;
+    diff2 += (a - b) * (a - b);
+    max_abs = std::max(max_abs, std::abs(a - b));
+    ref_max = std::max(ref_max, std::abs(b));
+  }
+  const double rel_l2 = std::sqrt(diff2 / std::max(nb, 1e-30));
+  const double cos_sim = dot / std::sqrt(std::max(na * nb, 1e-30));
+  std::printf("PASS LBH-2D PyTorch reference parity (rel_l2=%.5f cos=%.6f max_abs=%.5f ref_max=%.4f)\n", rel_l2, cos_sim,
+              max_abs, ref_max);
+  require(cos_sim >= 0.999 && rel_l2 <= 0.05, "LBH-2D PyTorch reference parity");
+}
+
 std::vector<fs::path> discover_checkpoints() {
   std::vector<fs::path> out;
   std::set<fs::path> seen;
@@ -110,6 +159,10 @@ int main() {
   const std::vector<fs::path> candidates = discover_checkpoints();
   if (candidates.empty()) return 77;
   gpu::Stream stream = gpu::Stream::create(true);
-  for (const fs::path& p : candidates) verify_checkpoint(p, stream);
+  for (const fs::path& p : candidates) {
+    const auto cfg = model::LatentUpscaler::probe(p);
+    verify_checkpoint(p, stream);
+    if (cfg.lbh2d) verify_lbh2d_reference(p, stream);
+  }
   return 0;
 }

@@ -93,6 +93,66 @@ Shapes: `wqkv [21504,5376]` (q,k,v), `wo [5376,7168]`, `wup [28672,5376]` (val,g
   modulation relative difference vs a pure fl2va model. This is faithful to RH's file
   and is preserved by the conversion.
 
+## M3 — two-pass (low-res + upscale) & LBH-2D upscaler native port (done)
+
+### Sampling / schedule equivalence with RH
+
+- RH `euler()` returns `(state, clean)`; `_run_steps` recombines `tv = (1 - sigma') * clean + sigma' * noise`,
+  which is algebraically identical to tela `--sampler lcm` (`c_x = 0, w0 = 1 - sigma_t, c_eps = sigma_t`).
+- RH `KNOTS_4STEP = (1000, 500, 150, 50, 0)` with shift video 12 / audio 3 maps to tela
+  `--sampler lcm --shift 12/3 --knots 1.0,0.923077,0.679245,0.387097,0.0`.
+  Do **not** also pass `--steps`: `--steps` clears `--knots` and falls back to the shifted schedule
+  (s1 = 0.9730/0.9000), which does not match RH 4-step.
+- `--latent-upscaler <ckpt>:2+2:size=768x1344` on `--size 512x896` runs stage 1 for 2 steps at the low
+  resolution, lifts the video latent with `LatentUpscaler::upscale`, re-noises at the split sigma
+  (`noise_scaling`) and carries the audio state (`apply_split_audio_carry`), then runs stage 2 for 2 steps
+  at 768x1344. This matches RH `TWO_PASS_TIERS["2+2"]` (`split_idx=2`, `pass1_resolution 768x1344 -> 512x896`).
+
+### LBH-2D native port (`native/src/models/h3/latent_upscaler.{h,cpp}`)
+
+RH's original upscaler `minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors` (262 F16 tensors, 364 MB)
+is a 2D backbone (`VideoLatentResizer`) that the existing 3D-Conv parser rejected. `LatentUpscaler` now
+probes `resizer.conv_in.weight` (4D) and switches to `cfg.lbh2d`:
+
+| Component | LBH-2D definition | tela implementation |
+|---|---|---|
+| `resizer.conv_in` / `conv_out` | Conv2d 3x3, pad 1, 24 <-> 640 | `conv3d_bf16` with `kt=1`, c_in padded 24 -> 32 |
+| `resizer.embed.linear.0/2` | Fourier 16 freq x (scale_h, scale_w) + tier 32 -> Linear 96->128, SiLU, Linear 128->128 | host fp32 (`compute_lbh2d_embedding`), `scale_h=h2/h1`, `scale_w=w2/w1`, `tier=1` (t = tier - 1 = 0) |
+| `resizer.{in,out}_blocks.0..11` | ResBlockEmb: GroupNorm(32, eps 1e-5), SiLU, Conv2d 3x3; `emb_layers` SiLU + Linear(128->1280) -> (scale, shift) on `out_norm`; SiLU, zero-init Conv2d 3x3; identity skip | host folds `out_norm * (1 + scale) + shift` into the GN affine (`fold_adagn_host`, weight `* (1+gamma)`, bias `* (1+gamma) + beta`); 2D conv slabbed per frame |
+| GroupNorm statistics | per frame (`(b t) c h w`) | `group_norm_stats_bf16(frames=t, hw=hw)` (the 3D path uses global `frames=1, hw=t*hw`) |
+| `temporal_blocks.{0,1}` | per-frame GN -> SiLU -> dwconv k=5 (pad 2, groups=C) -> pwconv 1x1, residual | reused `temporal_dwconv_ndhwc_bf16` + `dense_gemm` (beta=1); applied after every even-index res block of in/out stage (`temporal_every=2`, same weights reused 6x per stage) |
+| mid upsample | `F.interpolate(bilinear, align_corners=False)` | `resize_bilinear_ndhwc_bf16` |
+| output | `conv_out(SiLU(norm_out(x)))` | per-frame GN -> SiLU -> `kt=1` conv |
+| double normalization | `(z_norm - mu) / sigma -> resizer -> * sigma + mu` | existing `renorm_video_to_ndhwc_bf16` / `unrenorm_ndhwc_bf16_to_video` with `k_default_latents_mean/std` (identical to LBH `LATENTS_MEAN/STD`; tela sampler space is already normalized) |
+
+Weights are read directly from `resizer.*` / `temporal_blocks.*` keys (no conversion). The file was copied
+to `C:/AI_Models/minimaxnative/models/latent_upscale_models/` (364 MB) so bare-name resolution works.
+
+Parity (`test_h3_latent_upscaler_parity`, env `TELA_LBH2D_REF_IN` / `TELA_LBH2D_REF_OUT` raw float32):
+
+- t=3, 4x6 -> 6x9, tier=1, input `randn(seed 7)`: tela vs PyTorch fp32 reference
+  `rel_l2 = 0.00923`, `cos = 0.999967`, `max_abs = 0.04292` (ref_max 3.87) — expected for bf16 compute
+  (PyTorch fp16 vs fp32 was rel 0.001).
+- resident vs streamed weights bitwise identical (0 ULP); SLAB16 vs SLAB4 `psnr = 61.77 dB`, `cos = 0.999989`.
+- Existing 3D checkpoints still pass the same test (`h3_upscaler_lms_v0.1`, `..._3d_conv_v1_bf16`,
+  `taomate_refvsr_upsampler`).
+
+End-to-end two-pass run (`converted/`, tela.exe rebuilt 2026-12-28):
+
+```
+./tela.exe render --checkpoint D:/AI/convert/RH-H3-Infinite/converted/rh_h3_infinite_exp4c_g080_tela_w4a4_native.safetensors \
+  --quant dit=w4a8 --quant text=int4 --quant vae-video-dec=int8 --lora none \
+  --sampler lcm --shift 12/3 --knots 1.0,0.923077,0.679245,0.387097,0.0 \
+  --size 512x896 --frames 73 --seed 1000 --audio generate --vram-budget 24gb \
+  --latent-upscaler minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors:2+2:size=768x1344 \
+  --prompt "<cafe prompt>" -o two_pass_2p2_lbh2d_768x1344_73f.mp4
+```
+
+Result: `two_pass_2p2_lbh2d_768x1344_73f.mp4` (4.27 MB, 768x1344 73f h264 + aac 32 kHz stereo,
+mean vol -40.4 dB), `latent_upscaler ms=331.0` (3D-conv version 520.6 ms), `sample_ms=10120.7`,
+total 111.1 s (load 96.6 s), peak VRAM 16.30 GiB. Extracted frames at 0.5/1.5/2.5 s are clean and match
+the theme/composition of the 3D-upscaler run (`two_pass_2p2_512to768_768x1344_73f.mp4`, 520.6 ms).
+
 ### Legacy direct encoder (kept for reference only)
 
 `convert_rh_to_tela.py` + `tela_w4a4.py` write a self-contained `tela_w4a4_v1`
@@ -110,5 +170,6 @@ Tools:
 - `build_bf16_from_rh.py` — RH NVFP4 -> BF16 tela source checkpoint (feeds `tela quantize`)
 - `make_hybrid.py`, `compare_checkpoints.py`, `verify_conversion.py` — debugging helpers
 
-Next: runtime direct-read of the RH NVFP4-RHT16 file (decode at load time, skipping the
-40 GB BF16 intermediate), RH sampling / 2-pass / LBH-2D upscaler work items.
+Next: M2 runtime direct-read of the RH NVFP4-RHT16 file (decode at load time, skipping the
+40 GB BF16 intermediate); remaining M3 items: 3+3 / 4+4 tiers (KNOTS_6STEP / 8STEP with shift),
+multi-window / history rows / mild_steps / fix_hist_euler, and performance baselines.

@@ -137,13 +137,14 @@ StaticDeviceWeights carve_weights(Bump& b, const LatentUpscalerConfig& cfg, bool
   StaticDeviceWeights w{};
   const int c = cfg.channels;
   const int c_in_pad = int(round_up(std::size_t(cfg.in_channels), 32));
+  const int conv_kt = cfg.lbh2d ? 1 : 3;
   w.latents_mean = b.alloc<float>(cfg.in_channels, 256);
   w.latents_std = b.alloc<float>(cfg.in_channels, 256);
-  w.conv_in_w = b.alloc<__nv_bfloat16>(std::size_t(3) * c * 9 * c_in_pad, 256);
+  w.conv_in_w = b.alloc<__nv_bfloat16>(std::size_t(conv_kt) * c * 9 * c_in_pad, 256);
   w.conv_in_b = b.alloc<float>(c, 256);
   w.norm_out_w = b.alloc<float>(c, 256);
   w.norm_out_b = b.alloc<float>(c, 256);
-  w.conv_out_w = b.alloc<__nv_bfloat16>(std::size_t(3) * cfg.in_channels * 9 * c, 256);
+  w.conv_out_w = b.alloc<__nv_bfloat16>(std::size_t(conv_kt) * cfg.in_channels * 9 * c, 256);
   w.conv_out_b = b.alloc<float>(cfg.in_channels, 256);
   if (cfg.has_spatial_residual) {
     w.sr_dw_w = b.alloc<float>(std::size_t(c) * 9, 256);
@@ -165,8 +166,12 @@ StaticDeviceWeights carve_weights(Bump& b, const LatentUpscalerConfig& cfg, bool
   }
 
   int n_tc = 0;
-  for (UpscalerBlockKind k : cfg.in_blocks) n_tc += (k == UpscalerBlockKind::temporal_conv) ? 1 : 0;
-  for (UpscalerBlockKind k : cfg.out_blocks) n_tc += (k == UpscalerBlockKind::temporal_conv) ? 1 : 0;
+  if (cfg.lbh2d) {
+    n_tc = 2;
+  } else {
+    for (UpscalerBlockKind k : cfg.in_blocks) n_tc += (k == UpscalerBlockKind::temporal_conv) ? 1 : 0;
+    for (UpscalerBlockKind k : cfg.out_blocks) n_tc += (k == UpscalerBlockKind::temporal_conv) ? 1 : 0;
+  }
   w.temp_blocks.resize(std::size_t(n_tc));
   for (int i = 0; i < n_tc; ++i) {
     auto& tc = w.temp_blocks[std::size_t(i)];
@@ -179,15 +184,152 @@ StaticDeviceWeights carve_weights(Bump& b, const LatentUpscalerConfig& cfg, bool
   }
 
   if (resident) {
-    const std::size_t conv_elems = std::size_t(3) * c * 9 * c;
+    const std::size_t conv_elems = std::size_t(conv_kt) * c * 9 * c;
     w.res_conv_w.resize(std::size_t(n_res) * 2);
     for (std::size_t i = 0; i < w.res_conv_w.size(); ++i) w.res_conv_w[i] = b.alloc<__nv_bfloat16>(conv_elems, 256);
   } else {
     const std::size_t slot_bytes = round_up(cfg.max_raw_conv_bytes, 256);
     w.stream_ring = b.alloc<std::byte>(std::size_t(k_ring_slots) * slot_bytes, 256);
-    w.stream_conv_w = b.alloc<__nv_bfloat16>(std::size_t(3) * c * 9 * c, 256);
+    w.stream_conv_w = b.alloc<__nv_bfloat16>(std::size_t(conv_kt) * c * 9 * c, 256);
   }
   return w;
+}
+
+inline std::string resizer_block_prefix(const char* stage, int idx) {
+  return std::string("resizer.") + block_prefix(stage, idx);
+}
+
+void validate_lbh2d_stage(const Safetensors& st, const char* stage, int channels, int embed_dim,
+                          std::vector<UpscalerBlockKind>& kinds, std::size_t& max_raw_conv_bytes) {
+  for (int idx = 0;; ++idx) {
+    const std::string pfx = resizer_block_prefix(stage, idx);
+    if (!st.has(pfx + "in_layers.0.weight")) break;
+    expect_float(st, pfx + "in_layers.0.weight", {channels});
+    expect_float(st, pfx + "in_layers.0.bias", {channels});
+    const TensorView& w1 = expect_float(st, pfx + "in_layers.2.weight", {channels, channels, 3, 3});
+    expect_float(st, pfx + "in_layers.2.bias", {channels});
+    expect_float(st, pfx + "emb_layers.1.weight", {channels * 2, embed_dim});
+    expect_float(st, pfx + "emb_layers.1.bias", {channels * 2});
+    expect_float(st, pfx + "out_norm.weight", {channels});
+    expect_float(st, pfx + "out_norm.bias", {channels});
+    const TensorView& w2 = expect_float(st, pfx + "out_layers.2.weight", {channels, channels, 3, 3});
+    expect_float(st, pfx + "out_layers.2.bias", {channels});
+    max_raw_conv_bytes = std::max(max_raw_conv_bytes, std::max(w1.bytes, w2.bytes));
+    kinds.push_back(UpscalerBlockKind::res_block);
+  }
+  if (kinds.empty()) {
+    throw std::runtime_error(std::string("latent_upscaler: no LBH-2D blocks found under resizer.") + stage);
+  }
+}
+
+LatentUpscalerConfig probe_lbh2d(const Safetensors& st) {
+  static constexpr const char* k_req[] = {"resizer.conv_in.weight",
+                                          "resizer.conv_in.bias",
+                                          "resizer.conv_out.weight",
+                                          "resizer.conv_out.bias",
+                                          "resizer.embed.linear.0.weight",
+                                          "resizer.embed.linear.0.bias",
+                                          "resizer.embed.linear.2.weight",
+                                          "resizer.embed.linear.2.bias",
+                                          "resizer.norm_out.weight",
+                                          "resizer.norm_out.bias",
+                                          "resizer.in_blocks.0.in_layers.0.weight",
+                                          "resizer.out_blocks.0.in_layers.0.weight",
+                                          "temporal_blocks.0.dwconv.weight",
+                                          "temporal_blocks.0.pwconv.weight",
+                                          "temporal_blocks.0.norm.weight",
+                                          "temporal_blocks.1.dwconv.weight",
+                                          "temporal_blocks.1.pwconv.weight",
+                                          "temporal_blocks.1.norm.weight"};
+  for (const char* k : k_req) {
+    if (!st.has(k)) throw std::runtime_error(std::string("latent_upscaler: missing required tensor '") + k + "'");
+  }
+
+  const TensorView& ci_w = st.at("resizer.conv_in.weight");
+  if (!is_float_dtype(ci_w.dtype) || ci_w.shape.size() != 4 || ci_w.shape[2] != 3 || ci_w.shape[3] != 3) {
+    throw std::runtime_error("latent_upscaler: invalid resizer.conv_in.weight shape " + format_shape(ci_w.shape));
+  }
+  const int channels = int(ci_w.shape[0]);
+  const int in_channels = int(ci_w.shape[1]);
+  if (in_channels != model::latent_channels) {
+    throw std::runtime_error(std::format("latent_upscaler: expected {} input channels, got {}",
+                                         model::latent_channels, in_channels));
+  }
+  if (channels <= 0 || (channels % 32) != 0) {
+    throw std::runtime_error("latent_upscaler: channels must be a positive multiple of 32");
+  }
+  expect_float(st, "resizer.conv_in.bias", {channels});
+  const TensorView& co_w = expect_float(st, "resizer.conv_out.weight", {in_channels, channels, 3, 3});
+  expect_float(st, "resizer.conv_out.bias", {in_channels});
+  expect_float(st, "resizer.norm_out.weight", {channels});
+  expect_float(st, "resizer.norm_out.bias", {channels});
+
+  const TensorView& e0_w = st.at("resizer.embed.linear.0.weight");
+  if (!is_float_dtype(e0_w.dtype) || e0_w.shape.size() != 2 || e0_w.shape[0] <= 0 || e0_w.shape[1] <= 0) {
+    throw std::runtime_error("latent_upscaler: invalid resizer.embed.linear.0.weight shape " +
+                             format_shape(e0_w.shape));
+  }
+  const int embed_dim = int(e0_w.shape[0]);
+  const int embed_in_dim = int(e0_w.shape[1]);
+  int embed_freq = 0, tier_dim = 0;
+  if (embed_in_dim == 96) {
+    embed_freq = 16;
+    tier_dim = 32;
+  } else if ((embed_in_dim % 4) == 0 && embed_in_dim >= 4) {
+    embed_freq = embed_in_dim / 4;
+    tier_dim = 0;
+  } else {
+    throw std::runtime_error("latent_upscaler: unsupported LBH-2D embed input dim " + std::to_string(embed_in_dim));
+  }
+  expect_float(st, "resizer.embed.linear.0.bias", {embed_dim});
+  expect_float(st, "resizer.embed.linear.2.weight", {embed_dim, embed_dim});
+  expect_float(st, "resizer.embed.linear.2.bias", {embed_dim});
+
+  int temporal_kernel = 0;
+  for (int tb = 0; tb < 2; ++tb) {
+    const std::string pfx = "temporal_blocks." + std::to_string(tb) + ".";
+    expect_float(st, pfx + "norm.weight", {channels});
+    expect_float(st, pfx + "norm.bias", {channels});
+    const TensorView& dw = st.at(pfx + "dwconv.weight");
+    if (!is_float_dtype(dw.dtype) || dw.shape.size() != 5 || dw.shape[0] != channels || dw.shape[1] != 1 ||
+        dw.shape[3] != 1 || dw.shape[4] != 1 || dw.shape[2] < 1 || (dw.shape[2] & 1) == 0) {
+      throw std::runtime_error("latent_upscaler: invalid " + pfx + "dwconv.weight shape " + format_shape(dw.shape));
+    }
+    const int k = int(dw.shape[2]);
+    if (temporal_kernel == 0) temporal_kernel = k;
+    else if (temporal_kernel != k)
+      throw std::runtime_error("latent_upscaler: inconsistent temporal_kernel across blocks");
+    expect_float(st, pfx + "dwconv.bias", {channels});
+    expect_float(st, pfx + "pwconv.weight", {channels, channels, 1, 1, 1});
+    expect_float(st, pfx + "pwconv.bias", {channels});
+  }
+
+  LatentUpscalerConfig cfg{};
+  cfg.in_channels = in_channels;
+  cfg.channels = channels;
+  cfg.emb_channels = embed_dim;
+  cfg.temporal_kernel = temporal_kernel;
+  cfg.groups = 32;
+  cfg.gn_eps = 1e-5f;
+  cfg.has_spatial_residual = false;
+  cfg.lbh2d = true;
+  cfg.embed_dim = embed_dim;
+  cfg.embed_freq = embed_freq;
+  cfg.tier_dim = tier_dim;
+  cfg.temporal_every = 2;
+  cfg.checkpoint_bytes = st.total_bytes();
+  cfg.max_raw_conv_bytes = std::max(ci_w.bytes, co_w.bytes);
+  validate_lbh2d_stage(st, "in_blocks", channels, embed_dim, cfg.in_blocks, cfg.max_raw_conv_bytes);
+  validate_lbh2d_stage(st, "out_blocks", channels, embed_dim, cfg.out_blocks, cfg.max_raw_conv_bytes);
+
+  Bump b_res = Bump::measure();
+  (void)carve_weights(b_res, cfg, true);
+  cfg.resident_weight_bytes = b_res.bytes();
+
+  Bump b_str = Bump::measure();
+  (void)carve_weights(b_str, cfg, false);
+  cfg.stream_weight_bytes = b_str.bytes();
+  return cfg;
 }
 
 struct ActivationBufs {
@@ -217,8 +359,11 @@ ActivationBufs carve_activations(nn::Ctx& c, const LatentUpscalerConfig& cfg, in
       c.alloc_ws(std::size_t(halo_frames) * max_hw * cfg.channels * sizeof(__nv_bfloat16)).data);
   a.dw_buf = static_cast<__nv_bfloat16*>(
       c.alloc_ws(std::size_t(eff_slab) * max_hw * cfg.channels * sizeof(__nv_bfloat16)).data);
-  a.stats = static_cast<float2*>(c.alloc_ws(std::size_t(cfg.groups) * sizeof(float2)).data);
-  const std::size_t gn_bytes = norm::group_norm_stats_workspace_bytes(1, int(std::size_t(t) * max_hw), cfg.groups);
+  a.stats = static_cast<float2*>(
+      c.alloc_ws(std::size_t(cfg.lbh2d ? t : 1) * std::size_t(cfg.groups) * sizeof(float2)).data);
+  const std::size_t gn_bytes =
+      cfg.lbh2d ? norm::group_norm_stats_workspace_bytes(t, int(max_hw), cfg.groups)
+                : norm::group_norm_stats_workspace_bytes(1, int(std::size_t(t) * max_hw), cfg.groups);
   a.gn_ws = c.alloc_ws(gn_bytes).data;
   a.blas_ws = c.alloc_ws(vae::k_blas_ws_bytes).data;
   return a;
@@ -266,12 +411,58 @@ void fold_adagn_host(const Safetensors& st, const std::string& pfx, std::span<co
   }
 }
 
+std::vector<float> compute_lbh2d_embedding(const Safetensors& st, const LatentUpscalerConfig& cfg, float scale_h,
+                                           float scale_w, float tier) {
+  const int e_dim = cfg.embed_dim;
+  const int freq = cfg.embed_freq;
+  const int tier_dim = cfg.tier_dim;
+  const int in_dim = 4 * freq + tier_dim;
+  const std::vector<float> w0 = read_as<float>(st, "resizer.embed.linear.0.weight");
+  const std::vector<float> b0 = read_as<float>(st, "resizer.embed.linear.0.bias");
+  const std::vector<float> w2 = read_as<float>(st, "resizer.embed.linear.2.weight");
+  const std::vector<float> b2 = read_as<float>(st, "resizer.embed.linear.2.bias");
+
+  std::vector<float> emb(std::size_t(in_dim), 0.0f);
+  for (int j = 0; j < freq; ++j) {
+    const float f = std::ldexp(1.0f, j);
+    emb[std::size_t(j)] = std::sin(scale_h * f);
+    emb[std::size_t(freq + j)] = std::cos(scale_h * f);
+    emb[std::size_t(2 * freq + j)] = std::sin(scale_w * f);
+    emb[std::size_t(3 * freq + j)] = std::cos(scale_w * f);
+  }
+  if (tier_dim > 0) {
+    const float t = tier - 1.0f;
+    for (int j = 0; j < tier_dim / 2; ++j) {
+      const float f = std::ldexp(1.0f, j);
+      emb[std::size_t(4 * freq + j)] = std::sin(t * f);
+      emb[std::size_t(4 * freq + tier_dim / 2 + j)] = std::cos(t * f);
+    }
+  }
+
+  std::vector<float> h0(std::size_t(e_dim), 0.0f);
+  for (int i = 0; i < e_dim; ++i) {
+    float acc = b0[std::size_t(i)];
+    const std::size_t row = std::size_t(i) * std::size_t(in_dim);
+    for (int j = 0; j < in_dim; ++j) acc += w0[row + std::size_t(j)] * emb[std::size_t(j)];
+    h0[std::size_t(i)] = silu_f32(acc);
+  }
+  // emb_layers = Sequential(SiLU(), Linear), so pre-activation includes a final SiLU.
+  std::vector<float> pre(std::size_t(e_dim), 0.0f);
+  for (int i = 0; i < e_dim; ++i) {
+    float acc = b2[std::size_t(i)];
+    const std::size_t row = std::size_t(i) * std::size_t(e_dim);
+    for (int j = 0; j < e_dim; ++j) acc += w2[row + std::size_t(j)] * h0[std::size_t(j)];
+    pre[std::size_t(i)] = silu_f32(acc);
+  }
+  return pre;
+}
+
 void upload_conv3d_raw_and_transpose(const Safetensors& st, std::string_view key, int c_out, int c_in, int c_in_pad,
-                                     __nv_bfloat16* dst, void* stage_dev, PinnedUploader& uploader,
+                                     int kt, __nv_bfloat16* dst, void* stage_dev, PinnedUploader& uploader,
                                      cudaStream_t stream) {
   const TensorView& tv = st.at(key);
   uploader.upload(stage_dev, st.slice(tv), stream);
-  latent_upscaler::transpose_conv3d_weight_to_bf16(stage_dev, tv.dtype, dst, c_out, c_in, c_in_pad, 3, stream);
+  latent_upscaler::transpose_conv3d_weight_to_bf16(stage_dev, tv.dtype, dst, c_out, c_in, c_in_pad, kt, stream);
 }
 
 struct StreamSchedule {
@@ -304,23 +495,104 @@ void load_latent_stats(const Safetensors& st, const std::filesystem::path& vae_c
   std_out.assign(vae::k_default_latents_std.begin(), vae::k_default_latents_std.begin() + c_in);
 }
 
-void upload_static_and_prepare(const Safetensors& st, const std::filesystem::path& vae_checkpoint,
-                               const LatentUpscalerConfig& cfg, float scale, bool resident, StaticDeviceWeights& w,
-                               StreamSchedule& sched, PinnedUploader& uploader, void* raw_stage_dev,
-                               cudaStream_t stream) {
+void upload_lbh2d_weights(const Safetensors& st, const LatentUpscalerConfig& cfg, std::span<const float> pre_emb,
+                          bool resident, StaticDeviceWeights& w, StreamSchedule& sched, PinnedUploader& uploader,
+                          void* raw_stage_dev, cudaStream_t stream) {
   const int c = cfg.channels;
   const int c_in = cfg.in_channels;
   const int c_in_pad = int(round_up(std::size_t(c_in), 32));
-  const std::vector<float> e_tilde = compute_scale_embedding(st, cfg, scale);
+
+  auto upload_f32 = [&](std::string_view key, float* dst) {
+    const std::vector<float> tmp = read_as<float>(st, key);
+    uploader.upload(dst, tmp.data(), tmp.size() * sizeof(float), stream);
+  };
+  auto upload_bf16 = [&](std::string_view key, __nv_bfloat16* dst) {
+    const std::vector<__nv_bfloat16> tmp = read_as<__nv_bfloat16>(st, key);
+    uploader.upload(dst, tmp.data(), tmp.size() * sizeof(__nv_bfloat16), stream);
+  };
+
+  upload_conv3d_raw_and_transpose(st, "resizer.conv_in.weight", c, c_in, c_in_pad, 1, w.conv_in_w, raw_stage_dev,
+                                  uploader, stream);
+  upload_conv3d_raw_and_transpose(st, "resizer.conv_out.weight", c_in, c, c, 1, w.conv_out_w, raw_stage_dev, uploader,
+                                  stream);
+  upload_f32("resizer.conv_in.bias", w.conv_in_b);
+  upload_f32("resizer.norm_out.weight", w.norm_out_w);
+  upload_f32("resizer.norm_out.bias", w.norm_out_b);
+  upload_f32("resizer.conv_out.bias", w.conv_out_b);
+
+  if (!resident) sched.pieces.slot_bytes = round_up(cfg.max_raw_conv_bytes, 256);
+
+  int res_idx = 0;
+  std::vector<float> folded_w, folded_b;
+  auto process_stage = [&](const char* stage, const std::vector<UpscalerBlockKind>& kinds) {
+    for (int idx = 0; idx < int(kinds.size()); ++idx) {
+      if (kinds[std::size_t(idx)] != UpscalerBlockKind::res_block) continue;
+      const std::string pfx = resizer_block_prefix(stage, idx);
+      auto& rb = w.res_blocks[std::size_t(res_idx)];
+      upload_f32(pfx + "in_layers.0.weight", rb.in_norm_w);
+      upload_f32(pfx + "in_layers.0.bias", rb.in_norm_b);
+      upload_f32(pfx + "in_layers.2.bias", rb.in_conv_b);
+      fold_adagn_host(st, pfx, pre_emb, c, folded_w, folded_b);
+      uploader.upload(rb.out_norm_w, folded_w.data(), folded_w.size() * sizeof(float), stream);
+      uploader.upload(rb.out_norm_b, folded_b.data(), folded_b.size() * sizeof(float), stream);
+      upload_f32(pfx + "out_layers.2.bias", rb.out_conv_b);
+      const std::string k1 = pfx + "in_layers.2.weight";
+      const std::string k2 = pfx + "out_layers.2.weight";
+      if (resident) {
+        upload_conv3d_raw_and_transpose(st, k1, c, c, c, 1, w.res_conv_w[std::size_t(res_idx) * 2], raw_stage_dev,
+                                        uploader, stream);
+        upload_conv3d_raw_and_transpose(st, k2, c, c, c, 1, w.res_conv_w[std::size_t(res_idx) * 2 + 1], raw_stage_dev,
+                                        uploader, stream);
+      } else {
+        const TensorView& tv1 = st.at(k1);
+        const TensorView& tv2 = st.at(k2);
+        sched.pieces.copies.push_back({Copy{tv1.data, 0, tv1.bytes, &st.shard(tv1.shard)}});
+        sched.dtypes.push_back(tv1.dtype);
+        sched.pieces.copies.push_back({Copy{tv2.data, 0, tv2.bytes, &st.shard(tv2.shard)}});
+        sched.dtypes.push_back(tv2.dtype);
+      }
+      ++res_idx;
+    }
+  };
+  process_stage("in_blocks", cfg.in_blocks);
+  process_stage("out_blocks", cfg.out_blocks);
+
+  for (int tb = 0; tb < 2; ++tb) {
+    auto& tc = w.temp_blocks[std::size_t(tb)];
+    const std::string pfx = "temporal_blocks." + std::to_string(tb) + ".";
+    upload_f32(pfx + "norm.weight", tc.norm_w);
+    upload_f32(pfx + "norm.bias", tc.norm_b);
+    upload_f32(pfx + "dwconv.weight", tc.dw_w);
+    upload_f32(pfx + "dwconv.bias", tc.dw_b);
+    upload_bf16(pfx + "pwconv.weight", tc.pw_w);
+    upload_bf16(pfx + "pwconv.bias", tc.pw_b);
+  }
+}
+
+void upload_static_and_prepare(const Safetensors& st, const std::filesystem::path& vae_checkpoint,
+                               const LatentUpscalerConfig& cfg, float scale, int h1, int w1, int h2, int w2,
+                               bool resident, StaticDeviceWeights& w, StreamSchedule& sched, PinnedUploader& uploader,
+                               void* raw_stage_dev, cudaStream_t stream) {
+  const int c = cfg.channels;
+  const int c_in = cfg.in_channels;
+  const int c_in_pad = int(round_up(std::size_t(c_in), 32));
 
   std::vector<float> lat_mean, lat_std;
   load_latent_stats(st, vae_checkpoint, c_in, lat_mean, lat_std);
   uploader.upload(w.latents_mean, lat_mean.data(), std::size_t(c_in) * sizeof(float), stream);
   uploader.upload(w.latents_std, lat_std.data(), std::size_t(c_in) * sizeof(float), stream);
 
-  upload_conv3d_raw_and_transpose(st, "conv_in.weight", c, c_in, c_in_pad, w.conv_in_w, raw_stage_dev, uploader,
+  if (cfg.lbh2d) {
+    const std::vector<float> pre_emb =
+        compute_lbh2d_embedding(st, cfg, float(h2) / float(h1), float(w2) / float(w1), 1.0f);
+    upload_lbh2d_weights(st, cfg, pre_emb, resident, w, sched, uploader, raw_stage_dev, stream);
+    return;
+  }
+  const std::vector<float> e_tilde = compute_scale_embedding(st, cfg, scale);
+
+  upload_conv3d_raw_and_transpose(st, "conv_in.weight", c, c_in, c_in_pad, 3, w.conv_in_w, raw_stage_dev, uploader,
                                   stream);
-  upload_conv3d_raw_and_transpose(st, "conv_out.weight", c_in, c, c, w.conv_out_w, raw_stage_dev, uploader, stream);
+  upload_conv3d_raw_and_transpose(st, "conv_out.weight", c_in, c, c, 3, w.conv_out_w, raw_stage_dev, uploader, stream);
 
   auto upload_f32 = [&](std::string_view key, float* dst) {
     const std::vector<float> tmp = read_as<float>(st, key);
@@ -360,9 +632,9 @@ void upload_static_and_prepare(const Safetensors& st, const std::filesystem::pat
         const std::string k1 = pfx + "in_layers.2.weight";
         const std::string k2 = pfx + "out_layers.2.weight";
         if (resident) {
-          upload_conv3d_raw_and_transpose(st, k1, c, c, c, w.res_conv_w[std::size_t(res_idx) * 2], raw_stage_dev,
+          upload_conv3d_raw_and_transpose(st, k1, c, c, c, 3, w.res_conv_w[std::size_t(res_idx) * 2], raw_stage_dev,
                                           uploader, stream);
-          upload_conv3d_raw_and_transpose(st, k2, c, c, c, w.res_conv_w[std::size_t(res_idx) * 2 + 1], raw_stage_dev,
+          upload_conv3d_raw_and_transpose(st, k2, c, c, c, 3, w.res_conv_w[std::size_t(res_idx) * 2 + 1], raw_stage_dev,
                                           uploader, stream);
         } else {
           const TensorView& tv1 = st.at(k1);
@@ -497,6 +769,119 @@ void run_stage_blocks(const LatentUpscalerConfig& cfg, const std::vector<Upscale
   }
 }
 
+void run_lbh2d_conv2d_slabbed_gn(const __nv_bfloat16* x_in, const float2* stats, const float* gn_w, const float* gn_b,
+                                 const __nv_bfloat16* conv_w, const float* conv_b, const __nv_bfloat16* residual_base,
+                                 __nv_bfloat16* y_out, __nv_bfloat16* norm_buf, int t, int h, int w, int c_in,
+                                 int c_out, int groups, int slab, cudaStream_t stream) {
+  const std::size_t frame_in = std::size_t(h) * w * c_in;
+  const std::size_t frame_out = std::size_t(h) * w * c_out;
+  const int hw = h * w;
+  for (int t0 = 0; t0 < t; t0 += slab) {
+    const int n = std::min(slab, t - t0);
+    norm::group_norm_apply_bf16(x_in + std::size_t(t0) * frame_in, stats + std::size_t(t0) * groups, gn_w, gn_b,
+                                norm_buf, n, hw, c_in, groups, true, stream);
+    conv::Conv3dParams cp{};
+    cp.x = norm_buf;
+    cp.weight = conv_w;
+    cp.bias = conv_b;
+    cp.residual = residual_base ? (residual_base + std::size_t(t0) * frame_out) : nullptr;
+    cp.out = y_out + std::size_t(t0) * frame_out;
+    cp.frames = n;
+    cp.frames_in = n;
+    cp.h_in = h;
+    cp.w_in = w;
+    cp.h_out = h;
+    cp.w_out = w;
+    cp.c_in = c_in;
+    cp.c_out = c_out;
+    cp.kt = 1;
+    cp.stride = 1;
+    cp.pad_top = 1;
+    cp.pad_left = 1;
+    cp.pad_t = 0;
+    cp.pad_t_back = 0;
+    conv::conv3d_bf16(cp, stream);
+  }
+}
+
+void run_lbh2d_temporal(const LatentUpscalerConfig& cfg, const TemporalConvStatic& tc, ActivationBufs& a, int t, int h,
+                        int w, int slab, cudaStream_t stream) {
+  const int c = cfg.channels;
+  const int hw = h * w;
+  const std::size_t frame_elems = std::size_t(hw) * c;
+  const int tc_radius = cfg.temporal_kernel / 2;
+  const bool single_slab = (slab >= t);
+  norm::group_norm_stats_bf16(a.x, a.stats, a.gn_ws, t, hw, c, cfg.groups, cfg.gn_eps, stream);
+  for (int t0 = 0; t0 < t; t0 += slab) {
+    const SlabBounds sb = upscaler_slab_bounds(t0, slab, t, tc_radius);
+    const int n_in = sb.b - sb.a;
+    const int n_out = sb.t1 - sb.t0;
+    norm::group_norm_apply_bf16(a.x + std::size_t(sb.a) * frame_elems,
+                                a.stats + std::size_t(sb.a) * std::size_t(cfg.groups), tc.norm_w, tc.norm_b, a.norm_buf,
+                                n_in, hw, c, cfg.groups, true, stream);
+    latent_upscaler::temporal_dwconv_ndhwc_bf16(a.norm_buf, tc.dw_w, tc.dw_b, a.dw_buf, n_in, n_out, sb.t_offset, hw,
+                                                c, cfg.temporal_kernel, stream);
+    __nv_bfloat16* y_slab = (single_slab ? a.x : a.h) + std::size_t(sb.t0) * frame_elems;
+    if (!single_slab) {
+      CUDA_CHECK(cudaMemcpyAsync(y_slab, a.x + std::size_t(sb.t0) * frame_elems,
+                                 std::size_t(n_out) * frame_elems * sizeof(__nv_bfloat16),
+                                 cudaMemcpyDeviceToDevice, stream));
+    }
+    linear::dense_gemm({.w = tc.pw_w,
+                        .x = a.dw_buf,
+                        .y = y_slab,
+                        .bias = tc.pw_b,
+                        .m = n_out * hw,
+                        .n = c,
+                        .k = c,
+                        .ab_type = CUDA_R_16BF,
+                        .cd_type = CUDA_R_16BF,
+                        .compute = CUBLAS_COMPUTE_32F,
+                        .beta = 1.0f,
+                        .workspace = a.blas_ws,
+                        .workspace_bytes = vae::k_blas_ws_bytes},
+                       stream);
+  }
+  if (!single_slab) std::swap(a.x, a.h);
+}
+
+void run_lbh2d_stage(const LatentUpscalerConfig& cfg, bool out_stage, const StaticDeviceWeights& wt,
+                     const StreamSchedule& sched, Ring* ring, int& res_idx, ActivationBufs& a, int t, int h, int w,
+                     int slab, const std::atomic<bool>* cancel_flag, cudaStream_t stream) {
+  const int c = cfg.channels;
+  const int hw = h * w;
+  const std::vector<UpscalerBlockKind>& kinds = out_stage ? cfg.out_blocks : cfg.in_blocks;
+  const TemporalConvStatic& tc = wt.temp_blocks[std::size_t(out_stage ? 1 : 0)];
+
+  auto fetch_conv_w = [&](int piece_idx) -> const __nv_bfloat16* {
+    if (!ring) return wt.res_conv_w[std::size_t(piece_idx)];
+    Ring::Guard guard = ring->lease(piece_idx);
+    latent_upscaler::transpose_conv3d_weight_to_bf16(guard.ptr, sched.dtypes[std::size_t(piece_idx)], wt.stream_conv_w,
+                                                     c, c, c, 1, stream);
+    guard.release();
+    return wt.stream_conv_w;
+  };
+
+  for (int idx = 0; idx < int(kinds.size()); ++idx) {
+    check_cancelled(cancel_flag);
+    if (kinds[std::size_t(idx)] != UpscalerBlockKind::res_block) continue;
+    const ResBlockStatic& rb = wt.res_blocks[std::size_t(res_idx)];
+    norm::group_norm_stats_bf16(a.x, a.stats, a.gn_ws, t, hw, c, cfg.groups, cfg.gn_eps, stream);
+    const __nv_bfloat16* w1 = fetch_conv_w(res_idx * 2);
+    run_lbh2d_conv2d_slabbed_gn(a.x, a.stats, rb.in_norm_w, rb.in_norm_b, w1, rb.in_conv_b, nullptr, a.h, a.norm_buf, t,
+                                h, w, c, c, cfg.groups, slab, stream);
+    norm::group_norm_stats_bf16(a.h, a.stats, a.gn_ws, t, hw, c, cfg.groups, cfg.gn_eps, stream);
+    const __nv_bfloat16* w2 = fetch_conv_w(res_idx * 2 + 1);
+    run_lbh2d_conv2d_slabbed_gn(a.h, a.stats, rb.out_norm_w, rb.out_norm_b, w2, rb.out_conv_b, a.x, a.x, a.norm_buf, t,
+                                h, w, c, c, cfg.groups, slab, stream);
+    ++res_idx;
+    if (cfg.temporal_every > 0 && (idx % cfg.temporal_every) == 0) {
+      check_cancelled(cancel_flag);
+      run_lbh2d_temporal(cfg, tc, a, t, h, w, slab, stream);
+    }
+  }
+}
+
 void run_spatial_residual(const LatentUpscalerConfig& cfg, const StaticDeviceWeights& wt, ActivationBufs& a, int t,
                           int h, int w, int slab, cudaStream_t stream) {
   const int c = cfg.channels;
@@ -608,6 +993,7 @@ bool LatentUpscaler::has_spatial_residual(const Safetensors& st) noexcept {
 }
 
 LatentUpscalerConfig LatentUpscaler::probe(const Safetensors& st) {
+  if (st.has("resizer.conv_in.weight")) return probe_lbh2d(st);
   static constexpr const char* k_req[] = {"conv_in.weight",           "conv_in.bias",
                                           "in_blocks.0.emb_layers.1.weight", "in_blocks.1.dwconv.weight",
                                           "conv_out.weight",          "conv_out.bias",
@@ -752,8 +1138,8 @@ std::vector<float> LatentUpscaler::upscale(const std::filesystem::path& checkpoi
   {
     auto stage_sc = ctx.scope();
     void* raw_stage = ctx.alloc_ws(std::max(cfg.max_raw_conv_bytes, std::size_t(1))).data;
-    upload_static_and_prepare(st, opts.vae_checkpoint, cfg, scale, plan.resident, wt, sched, uploader, raw_stage,
-                              stream);
+    upload_static_and_prepare(st, opts.vae_checkpoint, cfg, scale, h1, w1, h2, w2, plan.resident, wt, sched, uploader,
+                              raw_stage, stream);
   }
 
   const int c_in = cfg.in_channels;
@@ -768,28 +1154,54 @@ std::vector<float> LatentUpscaler::upscale(const std::filesystem::path& checkpoi
                                                 c_in, c_in_pad, stream);
     const std::size_t in_frame = std::size_t(h1) * w1 * c_in_pad;
     const std::size_t out_frame = std::size_t(h1) * w1 * cfg.channels;
-    for (int t0 = 0; t0 < t; t0 += plan.slab) {
-      const SlabBounds sb = upscaler_slab_bounds(t0, plan.slab, t, 1);
-      conv::Conv3dParams cp{};
-      cp.x = dev_in_bf16 + std::size_t(sb.a) * in_frame;
-      cp.weight = wt.conv_in_w;
-      cp.bias = wt.conv_in_b;
-      cp.out = act.x + std::size_t(sb.t0) * out_frame;
-      cp.frames = sb.t1 - sb.t0;
-      cp.frames_in = sb.b - sb.a;
-      cp.h_in = h1;
-      cp.w_in = w1;
-      cp.h_out = h1;
-      cp.w_out = w1;
-      cp.c_in = c_in_pad;
-      cp.c_out = cfg.channels;
-      cp.kt = 3;
-      cp.stride = 1;
-      cp.pad_top = 1;
-      cp.pad_left = 1;
-      cp.pad_t = sb.pad_t;
-      cp.pad_t_back = sb.pad_t_back;
-      conv::conv3d_bf16(cp, stream);
+    if (cfg.lbh2d) {
+      for (int t0 = 0; t0 < t; t0 += plan.slab) {
+        const int n = std::min(plan.slab, t - t0);
+        conv::Conv3dParams cp{};
+        cp.x = dev_in_bf16 + std::size_t(t0) * in_frame;
+        cp.weight = wt.conv_in_w;
+        cp.bias = wt.conv_in_b;
+        cp.out = act.x + std::size_t(t0) * out_frame;
+        cp.frames = n;
+        cp.frames_in = n;
+        cp.h_in = h1;
+        cp.w_in = w1;
+        cp.h_out = h1;
+        cp.w_out = w1;
+        cp.c_in = c_in_pad;
+        cp.c_out = cfg.channels;
+        cp.kt = 1;
+        cp.stride = 1;
+        cp.pad_top = 1;
+        cp.pad_left = 1;
+        cp.pad_t = 0;
+        cp.pad_t_back = 0;
+        conv::conv3d_bf16(cp, stream);
+      }
+    } else {
+      for (int t0 = 0; t0 < t; t0 += plan.slab) {
+        const SlabBounds sb = upscaler_slab_bounds(t0, plan.slab, t, 1);
+        conv::Conv3dParams cp{};
+        cp.x = dev_in_bf16 + std::size_t(sb.a) * in_frame;
+        cp.weight = wt.conv_in_w;
+        cp.bias = wt.conv_in_b;
+        cp.out = act.x + std::size_t(sb.t0) * out_frame;
+        cp.frames = sb.t1 - sb.t0;
+        cp.frames_in = sb.b - sb.a;
+        cp.h_in = h1;
+        cp.w_in = w1;
+        cp.h_out = h1;
+        cp.w_out = w1;
+        cp.c_in = c_in_pad;
+        cp.c_out = cfg.channels;
+        cp.kt = 3;
+        cp.stride = 1;
+        cp.pad_top = 1;
+        cp.pad_left = 1;
+        cp.pad_t = sb.pad_t;
+        cp.pad_t_back = sb.pad_t_back;
+        conv::conv3d_bf16(cp, stream);
+      }
     }
   }
 
@@ -799,17 +1211,25 @@ std::vector<float> LatentUpscaler::upscale(const std::filesystem::path& checkpoi
       ring.emplace(sched.pieces, k_ring_slots, wt.stream_ring, stream, &uploader);
       ring->prefetch();
     }
-    int res_idx = 0, tc_idx = 0;
+    int res_idx = 0;
     Ring* ring_ptr = ring ? &*ring : nullptr;
-    run_stage_blocks(cfg, cfg.in_blocks, wt, sched, ring_ptr, res_idx, tc_idx, act, t, h1, w1, plan.slab,
-                     opts.cancel_flag, stream);
+    if (cfg.lbh2d) {
+      run_lbh2d_stage(cfg, false, wt, sched, ring_ptr, res_idx, act, t, h1, w1, plan.slab, opts.cancel_flag, stream);
+      latent_upscaler::resize_bilinear_ndhwc_bf16(act.x, act.h, t, h1, w1, h2, w2, cfg.channels, stream);
+      std::swap(act.x, act.h);
+      run_lbh2d_stage(cfg, true, wt, sched, ring_ptr, res_idx, act, t, h2, w2, plan.slab, opts.cancel_flag, stream);
+    } else {
+      int tc_idx = 0;
+      run_stage_blocks(cfg, cfg.in_blocks, wt, sched, ring_ptr, res_idx, tc_idx, act, t, h1, w1, plan.slab,
+                       opts.cancel_flag, stream);
 
-    latent_upscaler::resize_bilinear_ndhwc_bf16(act.x, act.h, t, h1, w1, h2, w2, cfg.channels, stream);
-    std::swap(act.x, act.h);
-    if (cfg.has_spatial_residual) run_spatial_residual(cfg, wt, act, t, h2, w2, plan.slab, stream);
+      latent_upscaler::resize_bilinear_ndhwc_bf16(act.x, act.h, t, h1, w1, h2, w2, cfg.channels, stream);
+      std::swap(act.x, act.h);
+      if (cfg.has_spatial_residual) run_spatial_residual(cfg, wt, act, t, h2, w2, plan.slab, stream);
 
-    run_stage_blocks(cfg, cfg.out_blocks, wt, sched, ring_ptr, res_idx, tc_idx, act, t, h2, w2, plan.slab,
-                     opts.cancel_flag, stream);
+      run_stage_blocks(cfg, cfg.out_blocks, wt, sched, ring_ptr, res_idx, tc_idx, act, t, h2, w2, plan.slab,
+                       opts.cancel_flag, stream);
+    }
   }
 
   const std::size_t out_floats = std::size_t(c_in) * t * h2 * w2;
@@ -819,10 +1239,18 @@ std::vector<float> LatentUpscaler::upscale(const std::filesystem::path& checkpoi
     auto* dev_out_bf16 =
         static_cast<__nv_bfloat16*>(ctx.alloc_ws(std::size_t(t) * h2 * w2 * c_in * sizeof(__nv_bfloat16)).data);
     auto* dev_out_f32 = static_cast<float*>(ctx.alloc_ws(out_floats * sizeof(float)).data);
-    norm::group_norm_stats_bf16(act.x, act.stats, act.gn_ws, 1, t * h2 * w2, cfg.channels, cfg.groups, cfg.gn_eps,
-                                stream);
-    run_conv3d_slabbed_gn(act.x, act.stats, wt.norm_out_w, wt.norm_out_b, wt.conv_out_w, wt.conv_out_b, nullptr,
-                          dev_out_bf16, act.norm_buf, t, h2, w2, cfg.channels, c_in, cfg.groups, plan.slab, stream);
+    if (cfg.lbh2d) {
+      norm::group_norm_stats_bf16(act.x, act.stats, act.gn_ws, t, h2 * w2, cfg.channels, cfg.groups, cfg.gn_eps,
+                                  stream);
+      run_lbh2d_conv2d_slabbed_gn(act.x, act.stats, wt.norm_out_w, wt.norm_out_b, wt.conv_out_w, wt.conv_out_b,
+                                  nullptr, dev_out_bf16, act.norm_buf, t, h2, w2, cfg.channels, c_in, cfg.groups,
+                                  plan.slab, stream);
+    } else {
+      norm::group_norm_stats_bf16(act.x, act.stats, act.gn_ws, 1, t * h2 * w2, cfg.channels, cfg.groups, cfg.gn_eps,
+                                  stream);
+      run_conv3d_slabbed_gn(act.x, act.stats, wt.norm_out_w, wt.norm_out_b, wt.conv_out_w, wt.conv_out_b, nullptr,
+                            dev_out_bf16, act.norm_buf, t, h2, w2, cfg.channels, c_in, cfg.groups, plan.slab, stream);
+    }
     latent_upscaler::unrenorm_ndhwc_bf16_to_video(dev_out_bf16, wt.latents_mean, wt.latents_std, dev_out_f32, t, h2,
                                                   w2, c_in, stream);
     uploader.download(out_host.data(), dev_out_f32, out_floats * sizeof(float), stream);
