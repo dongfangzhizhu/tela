@@ -54,28 +54,61 @@ Shapes: `wqkv [21504,5376]` (q,k,v), `wo [5376,7168]`, `wup [28672,5376]` (val,g
 
 ## M2 — offline conversion (route C)
 
-`convert_rh_to_tela.py` writes a self-contained `tela_w4a4_v1` checkpoint (1332 tensors,
-11.77 GB) consumable by `tela render --checkpoint <abs path> --quant dit=w4a8`.
+### Validated path: decode NVFP4 -> BF16 source -> tela's own W4A4 quantizer
 
-Encoding per block linear (tela `tela_w4a4.py`):
-1. decode RH weights to float32 (`decode_linear`), swap halves for `wup -> mlp.fc1`
-2. `c = H256(W) / 16`, per-row per-256-group scale `s = max(pmax/7, nmax/8)` in fp16,
-   `q = clamp(rint(c/s), -8, 7)` stored two's complement, low nibble = even column
-3. rank-32 residual LoRA (`lora_up/lora_down`, BF16) from `torch.svd_lowrank(W - W_hat)`
-4. `smooth_scale = 1` (BF16); act-scale smoothing was tested and increased weight error
-   (act stats come from a different base checkpoint)
+1. `python tools/rh_h3/build_bf16_from_rh.py` decodes the RH file into a BF16 source
+   checkpoint (`rh_h3_infinite_exp4c_g080_bf16.safetensors`, 532 tensors, 40.22 GB,
+   ~31 min at ~28 MB/s disk write).
+2. `tela quantize --in <abs>/..._bf16.safetensors -o <abs>/..._tela_w4a4_native.safetensors \
+   --format int4 --act-scales C:/AI_Models/minimaxnative/assets/h3-act-scales.safetensors \
+   --device 0 --vram-budget 24gb` (10.97 GiB, 631 s; calibrator
+   `native_hsvd_diag_gptq`, smooth alpha 0.5, clip_w auto_10pt, group 256, rank 32).
+3. Render smoke test (probe + 4-step LCM) passed:
+   - `--stop-after-step 2`: eval=1 block 49 `amax=1.1534e7 rms=9524 nan=0 inf=0`
+     (REF fl2va-int4: `amax=1.1141e7 rms=9984`, same trajectory).
+   - Full 4-step lcm `768x1344, 73f` -> 3.19 MB mp4, visually clean frame.
 
-Measured block-0 weight rel error (vs RH decoded): ~0.119-0.120 for all four linears,
-rank-32 residual only improves to ~0.118-0.119 (residual is near white noise after the
-RHT16 rotation), act-smooth makes it worse (0.128-0.148).
+### Why naive requantization fails (diagnosis)
+
+`convert_rh_to_tela.py` (RTN + post-hoc SVD residual) is superseded. It produces
+~0.12 relative weight error per linear and a NaN/black render:
+- tela H3 hidden state legitimately grows per block (rms 2.15 -> 7259 over 50 blocks,
+  identical in REF), so tiny per-layer errors compound; the tail sits near an fp16
+  overflow threshold.
+- Probe (`TELA_DBG_PROBE=1`, print per-block hidden stats) showed the naive checkpoint
+  stayed finite through eval=0 and eval=1 block 44, then block 45 MLP produced 1 inf
+  (`amax 1.59e7`) and block 46+ went all-NaN. REF/quantized stay just under it.
+- tela's calibrator first extracts a rank-32 weighted SVD of W, subtracts it, then
+  GPTQ-quantizes the residual and refits 3 iterations; that is why its LoRA amplitude is
+  ~10x the naive residual fit (which fits white quantization noise instead of structure).
+
+### RH checkpoint structure notes (found during debugging)
+
+- RH single file is a **hybrid**: blocks 0-24 are from `minimax-h3-fl2va`, blocks 25-49
+  from `minimax-h3-ref2va` (verified: blocks 25-49 `adaln_proj` weights match
+  `minimax-h3-ref2va-int4` exactly).
+- fl2va and ref2va use opposite sign conventions (a curve-coordinate gauge) on
+  `adaln_t_table` columns 4-7 and matching `adaln_proj` weight columns; the RH file
+  stores fl2va's table with ref2va's block 25-49 weights, so those blocks see a ~2-4 %
+  modulation relative difference vs a pure fl2va model. This is faithful to RH's file
+  and is preserved by the conversion.
+
+### Legacy direct encoder (kept for reference only)
+
+`convert_rh_to_tela.py` + `tela_w4a4.py` write a self-contained `tela_w4a4_v1`
+checkpoint directly from decoded RH tensors: `c = H256(W)/16`, `s = max(pmax/7, nmax/8)`
+fp16, two's-complement int4 (low nibble = even col), rank-32 `torch.svd_lowrank`
+residual, `smooth_scale = 1`. Useful as a format oracle / experiment harness, but the
+output is not numerically stable for this model (black/NaN render).
 
 Tools:
 - `rh_nvfp4.py` — NVFP4-RHT16 decoder + encode replica + TensorStore reader
 - `verify_blocks0.py` — real-weight decode sanity on layer 0
 - `tela_w4a4.py` — tela int4 (de)quantization, FWHT256, smooth helper
 - `quant_eval.py` — conversion fidelity sweep on layer 0
-- `convert_rh_to_tela.py` — full checkpoint converter (streaming safetensors writer)
+- `convert_rh_to_tela.py` — legacy direct requantizer (deprecated, see above)
+- `build_bf16_from_rh.py` — RH NVFP4 -> BF16 tela source checkpoint (feeds `tela quantize`)
+- `make_hybrid.py`, `compare_checkpoints.py`, `verify_conversion.py` — debugging helpers
 
-Next: run `tela render --checkpoint <converted> --quant dit=w4a8 ...` smoke test on the
-4090, then implement runtime direct-read (decode NVFP4-RHT16 at load time) and the
-RH sampling / 2-pass / LBH-2D upscaler work items.
+Next: runtime direct-read of the RH NVFP4-RHT16 file (decode at load time, skipping the
+40 GB BF16 intermediate), RH sampling / 2-pass / LBH-2D upscaler work items.

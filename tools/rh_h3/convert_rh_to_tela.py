@@ -116,6 +116,8 @@ class StreamSafetensorsWriter:
         assert name == ename, f"write order mismatch: {name} != {ename}"
         assert tuple(arr.shape) == shape, f"{name}: shape {arr.shape} != {shape}"
         if dtype == "F16":
+            if arr.dtype in (np.uint16, np.int16):
+                arr = arr.view(np.float16)  # raw fp16 bit patterns
             b = np.ascontiguousarray(arr, dtype="<f2").tobytes()
         elif dtype == "BF16":
             b = np.ascontiguousarray(arr, dtype="<u2").tobytes()
@@ -209,14 +211,14 @@ def main() -> int:
     }
 
     print(f"plan: {len(entries)} tensors, "
-          f"{sum(int(np.prod(e[2])) * StreamSafetensorsWriter.DTYPE_SIZE[e[1]] for e in entries) / 1e9:.2f} GB")
+          f"{sum(int(np.prod(e[2])) * StreamSafetensorsWriter.DTYPE_SIZE[e[1]] for e in entries) / 1e9:.2f} GB", flush=True)
     if args.stats_only:
         return 0
 
-    writer = StreamSafetensorsWriter(args.out, entries, metadata)
+    writer = StreamSafetensorsWriter(args.out + ".part", entries, metadata)
     t_start = time.time()
     pending: dict[str, np.ndarray] = {}
-    pending_rel: dict[str, dict] = {}
+    current_lin = None
     rel_errs: list[float] = []
 
     def materialize_linear(key: tuple[int, str, bool]):
@@ -230,37 +232,39 @@ def main() -> int:
         del W
         if torch is not None and torch.cuda.is_available():
             torch.cuda.empty_cache()
-        rel = r.pop("rel_err")
-        rel_errs.append(float(rel))
+        rel = float(r.pop("rel_err"))
+        rel_errs.append(rel)
         out = {
             "q_weight": r["q_weight"].numpy().astype(np.uint8),
-            "w_scale": r["w_scale"].float().numpy().astype(np.float16).view(np.uint16),
+            "w_scale": r["w_scale"].float().numpy().astype(np.float16),
             "lora_up": bf16_from_f32(r["lora_up"].float().numpy()),
             "lora_down": bf16_from_f32(r["lora_down"].float().numpy()),
             "smooth_scale": bf16_from_f32(r["smooth_scale"].float().numpy()),
         }
-        return out, float(rel)
+        return out, rel
 
     n_lin = 0
     for i in range(len(entries)):
-        name, dtype, shape, extra = writer.next_entry
+        name, dtype, shape, _start, _end, extra = writer.next_entry
         if "src" in extra:
             arr = convert_nonblock_array(st, extra["src"], dtype)
             writer.write(name, arr)
         else:
             lk = extra["lin"]
-            if lk not in pending:
+            if lk != current_lin:
                 t0 = time.time()
                 pending, rel = materialize_linear(lk)
+                current_lin = lk
                 n_lin += 1
                 print(f"[{n_lin:3d}/{(len(blocks_to_do) * 4)}] blocks.{lk[0]}.{lk[1]:5s} -> {name.rsplit('.', 1)[0]}  rel_err={rel:.4f}  ({time.time() - t0:.1f}s, total {time.time() - t_start:.0f}s)", flush=True)
             suffix = name.rsplit(".", 1)[1]
             writer.write(name, pending.pop(suffix))
-        if (i & 63) == 0 and i:
+        if (i & 255) == 0 and i:
             print(f"  ... {i}/{len(entries)} tensors, {writer._written / 1e9:.2f} GB written", flush=True)
 
     writer.close()
     st.close()
+    Path(args.out + ".part").replace(args.out)
     print(f"done: {args.out}  ({writer.total_bytes / 1e9:.2f} GB) in {time.time() - t_start:.1f}s")
     print(f"relative weight error: mean={np.mean(rel_errs):.4f} min={np.min(rel_errs):.4f} max={np.max(rel_errs):.4f} over {len(rel_errs)} linears")
     return 0
