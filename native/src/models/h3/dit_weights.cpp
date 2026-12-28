@@ -2,6 +2,7 @@
 #include "models/h3/dit_weights_internal.h"
 #include "models/h3/dit_sampler_internal.h"
 #include "models/h3/lora_policy.h"
+#include "models/h3/rh_nvfp4.h"
 #include "models/common/quantize.h"
 
 #include "core/bump.h"
@@ -85,6 +86,12 @@ void upload_linear_stored(const Load& l, const lora::Linear& linear, Format stor
 }
 
 linear::Weight load_linear(const Load& l, const lora::Linear& linear, Format target) {
+  if (rh_nvfp4::is_checkpoint(l.file) &&
+      rh_nvfp4::has_linear(l.file, strip_diffusion_prefix(linear.key), linear.rows, linear.cols))
+    throw std::runtime_error(
+        l.path.string() +
+        ": RH NVFP4-RHT16 block linears are decoded at load time only by `tela quantize`; export a tela checkpoint "
+        "first (`tela quantize --in <rh_nvfp4.safetensors> --format int4 --act-scales <h3-act-scales> -o <out>`)");
   const Format stored = check_linear(l, linear);
   const bool is_patched = lora::factor_bytes(l.stack, lora::Apply::fold, linear.key) > 0;
   const bool is_copy = !is_patched && stored == target;
@@ -356,6 +363,8 @@ linear::Weight wrap_weight(void* memory, Format format, int rows, int cols) {
 
 Format check_linear(const Load& l, const lora::Linear& linear) {
   const std::string rel = strip_diffusion_prefix(linear.key);
+  if (rh_nvfp4::is_checkpoint(l.file) && rh_nvfp4::has_linear(l.file, rel, linear.rows, linear.cols))
+    return Format::bf16;
   const ResolvedTensor res = resolve_tensor(l, rel + ".weight", false);
   const std::string stem = res.name.substr(0, res.name.size() - std::string_view(".weight").size());
   const std::int64_t shape[2] = {linear.rows, linear.cols};
@@ -382,6 +391,15 @@ void check_counts(const Load& l) {
 }
 
 void load_folded_fp32(const Load& l, const lora::Linear& linear) {
+  const std::string rh_rel = strip_diffusion_prefix(linear.key);
+  if (rh_nvfp4::is_checkpoint(l.file) && rh_nvfp4::has_linear(l.file, rh_rel, linear.rows, linear.cols)) {
+    std::vector<float> host(std::size_t(linear.rows) * std::size_t(linear.cols));
+    rh_nvfp4::decode_linear_f32(l.file, rh_rel, linear.rows, linear.cols, host.data());
+    CUDA_CHECK(
+        cudaMemcpyAsync(l.values, host.data(), host.size() * sizeof(float), cudaMemcpyHostToDevice, l.stream));
+    CUDA_CHECK(cudaStreamSynchronize(l.stream));
+    return;
+  }
   const Format stored = check_linear(l, linear);
   linear::Weight in = wrap_weight(l.stage, stored, linear.rows, linear.cols);
   upload_linear_stored(l, linear, stored, in);
@@ -394,11 +412,23 @@ void load_folded_fp32(const Load& l, const lora::Linear& linear) {
 
 Bf16Materialized materialize_bf16_linear(const Load& l, const lora::Linear& lin, void* d_out,
                                          __nv_bfloat16* host_dst, std::vector<__nv_bfloat16>& host_tmp) {
+  const std::size_t count = std::size_t(lin.rows) * lin.cols;
+  const std::size_t bytes = count * sizeof(__nv_bfloat16);
+  const std::string rh_rel = strip_diffusion_prefix(lin.key);
+  if (rh_nvfp4::is_checkpoint(l.file) && rh_nvfp4::has_linear(l.file, rh_rel, lin.rows, lin.cols)) {
+    __nv_bfloat16* dst = host_dst;
+    if (!dst) {
+      host_tmp.resize(count);
+      dst = host_tmp.data();
+    }
+    std::vector<float> decoded(count);
+    rh_nvfp4::decode_linear_f32(l.file, rh_rel, lin.rows, lin.cols, decoded.data());
+    for (std::size_t i = 0; i < count; ++i) dst[i] = __float2bfloat16_rn(decoded[i]);
+    return {Bf16Source::host_buf, {}, nullptr, bytes};
+  }
   const Format stored = check_linear(l, lin);
   const std::string rel = strip_diffusion_prefix(lin.key);
   const bool is_patched = lora::factor_bytes(l.stack, lora::Apply::fold, lin.key) > 0;
-  const std::size_t count = std::size_t(lin.rows) * lin.cols;
-  const std::size_t bytes = count * sizeof(__nv_bfloat16);
   if (!is_patched && stored == Format::bf16) {
     const ResolvedTensor res = resolve_tensor(l, rel + ".weight");
     const TensorView& v = res.file->at(res.name);

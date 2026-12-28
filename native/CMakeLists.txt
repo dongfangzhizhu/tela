@@ -366,6 +366,7 @@ tela_apply_warnings(tela_engine_util)
 add_library(tela_h3_dit STATIC
   src/models/h3/adaln_prune.cpp
   src/models/h3/controlnet.cpp
+  src/models/h3/rh_nvfp4.cpp
   src/models/h3/layout.cpp
   src/models/h3/lora_policy.cpp
   src/models/h3/ref_lora.cpp
@@ -873,6 +874,7 @@ if(TELA_TESTS)
   tela_add_test(cpu model_refmod tests/cpu/models/model_refmod.cpp tela_h3_dit tela_engine)
   tela_add_test(cpu model_w4a4_checkpoint tests/cpu/models/model_w4a4_checkpoint.cpp tela_h3_dit)
   tela_add_test(cpu h3_unpruned_adaln tests/cpu/models/h3_unpruned_adaln.cpp tela_h3_dit)
+  tela_add_test(cpu h3_rh_nvfp4 tests/cpu/models/h3_rh_nvfp4.cpp tela_h3_dit)
   if(TELA_SANITIZER OR CMAKE_CXX_FLAGS MATCHES "-fsanitize=")
     set_tests_properties(h3_unpruned_adaln PROPERTIES TIMEOUT 300)
   else()

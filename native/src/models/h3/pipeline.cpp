@@ -1658,7 +1658,9 @@ const engine::Family& family() {
                               "model.diffusion_model.blocks.0.attn.qkv_proj.q_weight",
                               "diffusion_model.blocks.0.attn.qkv_proj.weight",
                               "diffusion_model.blocks.0.attn.qkv_proj.q_weight", "blocks.0.attn.qkv_proj.weight",
-                              "blocks.0.attn.qkv_proj.q_weight", "transformer_blocks.0.attn.to_qkv.weight",
+                              "blocks.0.attn.qkv_proj.q_weight", "blocks.0.wqkv.q",
+                              "model.diffusion_model.blocks.0.wqkv.q", "diffusion_model.blocks.0.wqkv.q",
+                              "transformer_blocks.0.attn.to_qkv.weight",
                               "transformer.transformer_blocks.0.attn.to_qkv.weight"}))
           return std::nullopt;
         const bool has_audio =

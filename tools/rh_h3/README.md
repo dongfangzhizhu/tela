@@ -93,6 +93,45 @@ Shapes: `wqkv [21504,5376]` (q,k,v), `wo [5376,7168]`, `wup [28672,5376]` (val,g
   modulation relative difference vs a pure fl2va model. This is faithful to RH's file
   and is preserved by the conversion.
 
+### M2 runtime direct-read of the RH NVFP4-RHT16 file (done)
+
+tela's tensor-core NVFP4 GEMM is sm_120/sm_121 only (`nvfp4_quant.cu: check_sm120_device`), so on the
+RTX 4090 (sm_89) the RH file is consumed by a native C++ decoder at `tela quantize` load time instead
+of at GEMM time. No 40 GB BF16 intermediate is written.
+
+- `native/src/models/h3/rh_nvfp4.{h,cpp}`: detects metadata `format=rh_h3_infinite_nvfp4_rht16_v1`,
+  maps tela block keys to RH stems (`attn.qkv_proj->wqkv`, `attn.out_proj->wo`, `mlp.fc1->wup` with
+  row-half swap, `mlp.fc2->wdown`), and decodes `q`/`sf`/`sg` on the host in float32 using the
+  swizzled `128x64x512` scale layout and the 16-point RHT transform (`std::jthread` row split).
+  Non-block tensors are read directly from the same file (root `""`, mixed F16/BF16/F32 supported by
+  the existing readers).
+- `dit_weights.cpp`: `is_checkpoint` + `has_linear` route block linears through `load_folded_fp32`
+  (and `materialize_bf16_linear`) into `l.values`; tela's existing calibrator then writes the usual
+  `tela_w4a4_v1` checkpoint. `load_linear` rejects the RH file at render time with a message pointing
+  at `tela quantize`.
+- `pipeline.cpp`: family probe also accepts `blocks.0.wqkv.q` so the CLI routes the file to H3.
+- Test `h3_rh_nvfp4` (`TELA_RH_NVFP4_CKPT` / `TELA_RH_NVFP4_REF` enable the real-file check):
+  synthetic round-trip + wup/fc1 swap + real `blocks.0.wo` vs Python `rh_nvfp4.decode_linear`
+  `rel_l2 = 7.26e-08`, `cos = 1.000000000`, `max_abs = 2.38e-07` (ref_max 1.86); transform
+  orthogonality checked to 1e-12.
+
+Direct export command and result:
+
+```
+tela.exe quantize --in D:/AI/convert/RH-H3-Infinite/models/rh_h3_infinite_exp4c_g080_nvfp4.safetensors \
+  -o .../rh_h3_infinite_exp4c_g080_tela_w4a4_direct.safetensors --format int4 \
+  --act-scales C:/AI_Models/minimaxnative/assets/h3-act-scales.safetensors --device 0 --vram-budget 24gb
+```
+
+`w4a4 exported self-contained (10.97 GiB · g=256 · r=32 · 570.31 s ...)` vs 631.24 s through the
+40.22 GB BF16 intermediate (the 31 min decode + 40 GB disk write are gone). Metadata and 1332 key
+sets are identical to the BF16-path checkpoint; per-layer dequantized weights have the same cosine
+vs the RH source (`blocks.0.wo` 0.8493, `blocks.0.mlp.fc1` 0.9812, `blocks.0.attn.qkv_proj` 0.9685,
+direct within 3e-5 of the BF16 path) — the bit-level GPTQ choices differ because the BF16 path
+quantized from bf16-rounded weights while the direct path uses the full fp32 decode. A 2+2
+LBH-2D render from the direct checkpoint succeeds (DiT 10.04 s, upscale 329.9 ms, 4.32 MB mp4,
+clean frame at 1.5 s).
+
 ## M3 — two-pass (low-res + upscale) & LBH-2D upscaler native port (done)
 
 ### Sampling / schedule equivalence with RH
@@ -153,6 +192,46 @@ mean vol -40.4 dB), `latent_upscaler ms=331.0` (3D-conv version 520.6 ms), `samp
 total 111.1 s (load 96.6 s), peak VRAM 16.30 GiB. Extracted frames at 0.5/1.5/2.5 s are clean and match
 the theme/composition of the 3D-upscaler run (`two_pass_2p2_512to768_768x1344_73f.mp4`, 520.6 ms).
 
+### Two-pass tiers 3+3 / 4+4 and 1-Pass Rollout
+
+tela's `--latent-upscaler <ckpt>:<S1>+<S2>:size=WxH` split mode already matches the other two RH
+tiers once the shifted knot list is passed explicitly (`--shift 12/3 --knots ...`, no `--steps`):
+
+| RH tier | RH knots | stage split | tela `--knots` (video shift 12) |
+|---|---|---|---|
+| `2+2` (`fast_draft`) | `KNOTS_4STEP=(1000,500,150,50,0)` | `split_idx=2` | `1,0.923076923,0.679245283,0.387096774,0` |
+| `3+3` (`balanced`) | `KNOTS_6STEP=(1000,750,500,250,100,40,0)` | `split_idx=3` | `1,0.972972973,0.923076923,0.8,0.571428571,0.333333333,0` |
+| `4+4` (`cinema_pro`) | `KNOTS_8STEP=(1000,850,700,500,350,200,100,40,0)` | `split_idx=4` | `1,0.985507246,0.965517241,0.923076923,0.865979381,0.75,0.571428571,0.333333333,0` |
+
+`split_idx` maps to `stage1_stop_after_step`; stage 2 receives the remaining knots and re-noises at
+`full[split_idx]` (`noise_scaling` + audio carry). Stage 1 resolution for `768x1344` is `512x896` for
+all three tiers (RH `pass1_resolution`). RH `mild_steps` / `fix_hist_euler` act only on history rows
+(`HISTORY_VIDEO=7`, `HISTORY_AUDIO=37`) of windows that have a previous window; tela's single-window
+path (`--frames`) has no history rows, so these flags are no-ops for window 0. tela has its own
+multi-window mode (`--window-frames/--window-overlap/--window-blend`), but it does not port RH's
+history-row pinning/mild sigma schedule.
+
+1-Pass Rollout (`two_pass=False`, 4-NFE direct) is the plain `--size 768x1344 --knots <4-step>` run.
+
+### Performance baseline (`tools/rh_h3/bench_tiers.py`, RTX 4090 24 GB, 2026-12-28)
+
+All cases: `--frames 73 --seed 1000 --audio generate --vram-budget 24gb`, checkpoint
+`rh_h3_infinite_exp4c_g080_tela_w4a4_native.safetensors` (11.0 GiB), LBH-2D upscaler,
+`dit=w4a8 text=int4 vae-video-dec=int8`, prompt "cafe / rainy window" (identical to the parity run).
+Each case is a cold process (weight load included); frame generation is 3.0 s output, 768x1344.
+
+| case | NFE (low/hi) | sample_ms | upscale_ms | decode_ms | DiT s | VAE s | load s | total s | peak VRAM |
+|---|---|---|---|---|---|---|---|---|---|
+| 1pass-4nfe (768x1344 direct) | 4 / 0 | 15185.1 | — | 4310.1 | 15.01 | 4.31 | 82.57 | 102.39 | 16.30 GiB |
+| 2+2 (512x896 -> 768x1344) | 2 / 2 | 10222.1 | 346.6 | 3468.9 | 10.09 | 3.47 | 79.00 | 93.35 | 16.30 GiB |
+| 3+3 (512x896 -> 768x1344) | 3 / 3 | 15070.1 | 328.3 | 3457.6 | 14.92 | 3.46 | 78.23 | 97.49 | 16.30 GiB |
+| 4+4 (512x896 -> 768x1344) | 4 / 4 | 19880.7 | 334.7 | 3598.8 | 19.75 | 3.60 | 78.65 | 102.86 | 16.30 GiB |
+
+2+2 cuts DiT time 32.8% vs full-resolution 4-NFE (10.09 s vs 15.01 s), matching RH's reported
+`-31.3%` DiT for 2+2. Outputs: `converted/_perf/perf_{1pass-4nfe,2+2,3+3,4+4}.mp4` (3.18 / 4.25 /
+4.76 / 3.83 MB) plus `perf_2+2_directckpt.mp4` from the direct-quantized checkpoint; frames at 1.5 s
+inspected clean.
+
 ### Legacy direct encoder (kept for reference only)
 
 `convert_rh_to_tela.py` + `tela_w4a4.py` write a self-contained `tela_w4a4_v1`
@@ -169,7 +248,9 @@ Tools:
 - `convert_rh_to_tela.py` — legacy direct requantizer (deprecated, see above)
 - `build_bf16_from_rh.py` — RH NVFP4 -> BF16 tela source checkpoint (feeds `tela quantize`)
 - `make_hybrid.py`, `compare_checkpoints.py`, `verify_conversion.py` — debugging helpers
+- `bench_tiers.py` — sequential 1-Pass / 2+2 / 3+3 / 4+4 render benchmark + log parser
 
-Next: M2 runtime direct-read of the RH NVFP4-RHT16 file (decode at load time, skipping the
-40 GB BF16 intermediate); remaining M3 items: 3+3 / 4+4 tiers (KNOTS_6STEP / 8STEP with shift),
-multi-window / history rows / mild_steps / fix_hist_euler, and performance baselines.
+Remaining gaps vs RH: RH's multi-window history-row schedule (mild sigmas, Fix A/B, 37/42-frame
+windows, audio limiter, tail blend) is not ported; tela uses its own windowing. RH's NVFP4-RHT16
+tensor-core GEMM is sm_120-only and not available on sm_89. Full-Hessian calibration
+(`--capture-hessians` -> `--hessians`) is available in tela but was not calibrated for this model.
